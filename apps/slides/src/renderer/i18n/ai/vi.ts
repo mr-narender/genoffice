@@ -18,6 +18,7 @@ export const vi = {
   aiQcStopped: 'Đã dừng kiểm tra bố cục',
   aiQcCapped: 'Còn {count} trang chưa được kiểm tra (đạt giới hạn mỗi lần chạy)',
   aiGskLoginBtn: 'Đăng nhập Genspark',
+  aiGskLoginOk: 'Đã đăng nhập Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'Mở trợ lý AI',
   aiFactCheckBtn: 'Kiểm chứng thông tin AI',
@@ -110,6 +111,8 @@ export const vi = {
   aiErrUnknown: 'Lỗi không xác định',
   aiErrStreamTimeout:
     'Yêu cầu AI đã hết thời gian chờ: không có phản hồi từ mạng, quá trình xử lý đã bị dừng. Vui lòng kiểm tra kết nối mạng và thử lại',
+  aiErrRegion:
+    'Nhà cung cấp của mô hình này không phục vụ khu vực hiện tại của bạn — hãy chọn mô hình khác hoặc đổi mạng',
   aiErrOverloaded: 'Dịch vụ AI hiện đang bận — vui lòng thử lại sau giây lát',
   aiErrNetwork:
     'Sự cố mạng: không thể kết nối tới dịch vụ AI. Vui lòng kiểm tra kết nối và thử lại',
@@ -142,6 +145,7 @@ export const vi = {
   aiStageStyle: 'Kế hoạch phong cách',
   aiStageStyleRunning: 'Đang tạo kế hoạch phong cách…',
   aiStageStyleDone: 'Kế hoạch phong cách đã sẵn sàng',
+  aiStageStyleFailed: 'Lập kế hoạch phong cách thất bại',
   aiStagePlan: 'Dàn ý',
   aiStagePlanRunning: 'Đang lập dàn ý…',
   aiStagePlanProgress: 'Đã lập dàn ý {done}/{total} trang…',
@@ -190,7 +194,6 @@ export const vi = {
   aiFailInsertImage: 'Chèn hình ảnh',
   aiFailReplaceImage: 'Thay thế hình ảnh',
   aiFailClarify: 'Bảng câu hỏi',
-  aiFailPlan: 'Lập kế hoạch',
   aiFailGenSlides: 'Tạo trang chiếu',
   aiFailRegen: 'Làm lại trang chiếu',
   aiFailGenDeck: 'Tạo bài thuyết trình',
@@ -213,7 +216,6 @@ export const vi = {
   aiSumReplaceImage: 'Đã thay thế hình ảnh trên trang chiếu {n}',
   aiSumClarifySkipped: 'Người dùng đã bỏ qua bảng câu hỏi',
   aiSumClarifyDone: 'Đã thu thập câu trả lời bảng câu hỏi',
-  aiSumPlan: 'Đã lập kế hoạch {count} trang | Điểm nhấn chính: {hook}',
   aiSumHtmlAppend: 'Đã thêm {count} trang HTML (tổng cộng {total})',
   aiSumHtmlGenerate: 'Đã tạo {count} trang từ HTML',
   aiSumRegen: 'Đã tạo lại trang chiếu {n}',
@@ -223,5 +225,4 @@ export const vi = {
   aiSumSaveTemplate: 'Đã lưu mẫu phong cách "{name}"',
   aiSumTemplatesEmpty: 'Mẫu phong cách (trống)',
   aiSumListTemplates: 'Đã liệt kê {count} mẫu phong cách',
-  aiPageCloudToLocal: 'đám mây không khả dụng — đã tạo cục bộ',
 } satisfies Record<keyof typeof zh, string>

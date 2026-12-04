@@ -1,3 +1,5 @@
+import { pictureCropOf } from '@genoffice/docx-engine'
+
 /**
  * DrawingML picture transform (pic a:xfrm rot / flipH / flipV) as CSS.
  * Flips mirror the source and rot turns the result; CSS applies functions
@@ -74,4 +76,101 @@ export function foldQuarterTurnMargins(inset: number, declarations: string): str
     }
   }
   return [...rest, ...SIDES.map((side) => `margin-${side}:${margins[side]}`)].join(';')
+}
+
+export interface PictureLayer {
+  dataUrl: string
+  x: number
+  y: number
+  w: number
+  h: number
+  crop?: { l: number; t: number; r: number; b: number }
+  aspect?: number
+}
+
+/**
+ * A cropped layer as an image of its own: the bitmap inside an SVG whose
+ * viewBox is the kept window (a background cannot clip one layer). The SVG
+ * carries the placed picture's proportions, which print keeps over the
+ * background size.
+ */
+function layerUrl(layer: PictureLayer): string {
+  const { crop } = layer
+  // an SVG image loads nothing but inline data
+  if (!crop || !layer.dataUrl.startsWith('data:')) return layer.dataUrl
+  const h = 1000
+  const w = Math.round(h * (layer.aspect ?? 1) * 100) / 100
+  const fullW = w / (1 - crop.l - crop.r)
+  const fullH = h / (1 - crop.t - crop.b)
+  const n = (v: number) => String(Math.round(v * 100) / 100)
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${n(w)}" height="${h}" ` +
+    `viewBox="${n(crop.l * fullW)} ${n(crop.t * fullH)} ${n(w)} ${h}" preserveAspectRatio="none">` +
+    `<image href="${layer.dataUrl}" width="${n(fullW)}" height="${n(fullH)}" preserveAspectRatio="none"/></svg>`
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`
+}
+
+/**
+ * A picture-only group paints its pictures bottom first as stacked background
+ * images of one <img>, each at its fraction of the box. The src stays the
+ * first picture so the element is a real image for every other path (the
+ * engine keeps the group bytes); the pixels come from the backgrounds and the
+ * src itself is shifted out of the box.
+ */
+export function pictureLayerDecls(layers: PictureLayer[] | null | undefined): string[] {
+  if (!layers || layers.length === 0) return []
+  const pct = (v: number) => `${(v * 100).toFixed(2)}%`
+  const top = [...layers].reverse()
+  return [
+    `background-image:${top.map((l) => `url("${layerUrl(l)}")`).join(',')}`,
+    `background-size:${top.map((l) => `${pct(l.w)} ${pct(l.h)}`).join(',')}`,
+    // percentage positions place against the free space, so solve for the
+    // offset that lands the layer's left/top edge at its fraction
+    `background-position:${top.map((l) => `${edge(l.x, l.w)} ${edge(l.y, l.h)}`).join(',')}`,
+    'background-repeat:no-repeat',
+    // the layers are the picture: print must keep them like any bitmap
+    '-webkit-print-color-adjust:exact',
+    'print-color-adjust:exact',
+    // natural size shifted out of the box: a percent offset would resolve to
+    // zero under the default fill and leave the src painting over the layers
+    'object-fit:none',
+    'object-position:-100000px -100000px',
+  ]
+}
+
+/**
+ * The crop its file gives a picture in a line of text (a:srcRect, or the VML
+ * crop attributes), as declarations of its <img>: the kept window is drawn
+ * over the whole extent, a negative side leaves that share of it empty, and
+ * the box itself stays what the file says. A picture of layers has none (each
+ * layer carries its own).
+ */
+export function runPictureCropDecls(image: { xml?: string | null; layers?: unknown }): string[] {
+  const crop = image.layers ? null : pictureCropOf(image.xml ?? '')
+  if (!crop) return []
+  const { l, t, r, b } = crop
+  // Word draws nothing once the crop leaves no part of the picture
+  if (l + r >= 1 || t + b >= 1) return ['object-fit:none', 'object-position:-100000px -100000px']
+  const pct = (v: number) => `${Number((v * 100).toFixed(3))}%`
+  // the window is stretched over the extent, also where the host's pictures keep their proportions
+  return [`object-view-box:inset(${pct(t)} ${pct(r)} ${pct(b)} ${pct(l)})`, 'object-fit:fill']
+}
+
+/** runPictureCropDecls as a style object (the header / footer strips are drawn through React too) */
+export function runPictureCropStyle(image: {
+  xml?: string | null
+  layers?: unknown
+}): Record<string, string> {
+  return Object.fromEntries(
+    runPictureCropDecls(image).map((decl) => {
+      const at = decl.indexOf(':')
+      const name = decl.slice(0, at).replace(/-(\w)/g, (_, ch: string) => ch.toUpperCase())
+      return [name, decl.slice(at + 1)]
+    }),
+  )
+}
+
+function edge(start: number, size: number): string {
+  const free = 1 - size
+  return Math.abs(free) < 1e-6 ? '0%' : `${((start / free) * 100).toFixed(2)}%`
 }
