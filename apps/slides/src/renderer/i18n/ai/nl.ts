@@ -18,6 +18,7 @@ export const nl = {
   aiQcStopped: 'Lay-outcontrole gestopt',
   aiQcCapped: 'Nog {count} pagina(’s) niet gecontroleerd (limiet per run)',
   aiGskLoginBtn: 'Aanmelden bij Genspark',
+  aiGskLoginOk: 'Aangemeld bij Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'AI-assistent openen',
   aiFactCheckBtn: 'AI-factcheck',
@@ -112,6 +113,8 @@ export const nl = {
   aiErrUnknown: 'Onbekende fout',
   aiErrStreamTimeout:
     'AI-verzoek verlopen: geen reactie van het netwerk, uitvoering gestopt. Controleer je verbinding en probeer het opnieuw',
+  aiErrRegion:
+    'De aanbieder van dit model bedient uw huidige regio niet — kies een ander model of wissel van netwerk',
   aiErrOverloaded: 'De AI-service is momenteel overbelast — probeer het zo opnieuw',
   aiErrNetwork:
     'Netwerkprobleem: kan de AI-service niet bereiken. Controleer je verbinding en probeer het opnieuw',
@@ -144,6 +147,7 @@ export const nl = {
   aiStageStyle: 'Stijlplan',
   aiStageStyleRunning: 'Stijlplan genereren…',
   aiStageStyleDone: 'Stijlplan gereed',
+  aiStageStyleFailed: 'Stijlplan mislukt',
   aiStagePlan: 'Overzicht',
   aiStagePlanRunning: 'Overzicht plannen…',
   aiStagePlanProgress: "{done}/{total} pagina's gepland…",
@@ -192,7 +196,6 @@ export const nl = {
   aiFailInsertImage: 'Afbeelding invoegen',
   aiFailReplaceImage: 'Afbeelding vervangen',
   aiFailClarify: 'Vragenlijst',
-  aiFailPlan: 'Planning',
   aiFailGenSlides: "Dia's genereren",
   aiFailRegen: 'Dia opnieuw genereren',
   aiFailGenDeck: 'Presentatie genereren',
@@ -215,7 +218,6 @@ export const nl = {
   aiSumReplaceImage: 'Afbeelding vervangen op dia {n}',
   aiSumClarifySkipped: 'Gebruiker heeft de vragenlijst overgeslagen',
   aiSumClarifyDone: 'Antwoorden op de vragenlijst verzameld',
-  aiSumPlan: "{count} pagina's gepland | Core Hook: {hook}",
   aiSumHtmlAppend: "{count} HTML-pagina's toegevoegd ({total} in totaal)",
   aiSumHtmlGenerate: "{count} pagina's gegenereerd uit HTML",
   aiSumRegen: 'Dia {n} opnieuw gegenereerd',
@@ -225,5 +227,4 @@ export const nl = {
   aiSumSaveTemplate: 'Stijlsjabloon "{name}" opgeslagen',
   aiSumTemplatesEmpty: 'Stijlsjablonen (leeg)',
   aiSumListTemplates: '{count} stijlsjablonen weergegeven',
-  aiPageCloudToLocal: 'Cloud niet beschikbaar — lokaal gegenereerd',
 } satisfies Record<keyof typeof zh, string>

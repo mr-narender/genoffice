@@ -18,6 +18,7 @@ export const th = {
   aiQcStopped: 'หยุดการตรวจสอบเลย์เอาต์แล้ว',
   aiQcCapped: 'อีก {count} หน้าไม่ได้ตรวจสอบ (ขีดจำกัดต่อครั้ง)',
   aiGskLoginBtn: 'ลงชื่อเข้าใช้ Genspark',
+  aiGskLoginOk: 'ลงชื่อเข้าใช้ Genspark แล้ว',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'เปิดผู้ช่วย AI',
   aiFactCheckBtn: 'ตรวจสอบข้อเท็จจริง AI',
@@ -108,6 +109,8 @@ export const th = {
   aiErrUnknown: 'ข้อผิดพลาดที่ไม่รู้จัก',
   aiErrStreamTimeout:
     'คำขอ AI หมดเวลา: เครือข่ายไม่ตอบสนอง จึงหยุดการทำงาน โปรดตรวจสอบการเชื่อมต่อแล้วลองใหม่',
+  aiErrRegion:
+    'ผู้ให้บริการของโมเดลนี้ไม่ให้บริการในภูมิภาคปัจจุบันของคุณ — โปรดเลือกโมเดลอื่นหรือเปลี่ยนเครือข่าย',
   aiErrOverloaded: 'บริการ AI มีผู้ใช้งานจำนวนมากในขณะนี้ โปรดลองอีกครั้งในอีกสักครู่',
   aiErrNetwork:
     'เครือข่ายมีปัญหา ไม่สามารถเชื่อมต่อบริการ AI ได้ โปรดตรวจสอบการเชื่อมต่อแล้วลองใหม่',
@@ -140,6 +143,7 @@ export const th = {
   aiStageStyle: 'สร้างแนวทางสไตล์',
   aiStageStyleRunning: 'กำลังสร้างแนวทางสไตล์…',
   aiStageStyleDone: 'กำหนดแนวทางสไตล์แล้ว',
+  aiStageStyleFailed: 'สร้างแนวทางสไตล์ล้มเหลว',
   aiStagePlan: 'วางโครงร่าง',
   aiStagePlanRunning: 'กำลังวางโครงร่าง…',
   aiStagePlanProgress: 'วางโครงร่างแล้ว {done}/{total} หน้า…',
@@ -188,7 +192,6 @@ export const th = {
   aiFailInsertImage: 'แทรกรูปภาพ',
   aiFailReplaceImage: 'แทนที่รูปภาพ',
   aiFailClarify: 'แบบสอบถาม',
-  aiFailPlan: 'วางแผน',
   aiFailGenSlides: 'สร้างสไลด์',
   aiFailRegen: 'ทำหน้าใหม่',
   aiFailGenDeck: 'สร้างงานนำเสนอ',
@@ -211,7 +214,6 @@ export const th = {
   aiSumReplaceImage: 'แทนที่รูปภาพในสไลด์ {n}',
   aiSumClarifySkipped: 'ผู้ใช้ข้ามแบบสอบถาม',
   aiSumClarifyDone: 'รวบรวมคำตอบแบบสอบถามแล้ว',
-  aiSumPlan: 'วางแผน {count} หน้า | Core Hook: {hook}',
   aiSumHtmlAppend: 'เพิ่มหน้า HTML {count} หน้า (รวม {total} หน้า)',
   aiSumHtmlGenerate: 'สร้าง {count} หน้าจาก HTML',
   aiSumRegen: 'ทำสไลด์ {n} ใหม่',
@@ -221,5 +223,4 @@ export const th = {
   aiSumSaveTemplate: 'บันทึกเทมเพลตสไตล์ "{name}"',
   aiSumTemplatesEmpty: 'รายการเทมเพลตสไตล์ (ว่าง)',
   aiSumListTemplates: 'แสดงเทมเพลตสไตล์ {count} รายการ',
-  aiPageCloudToLocal: 'คลาวด์ไม่พร้อมใช้ — สร้างในเครื่อง',
 } satisfies Record<keyof typeof zh, string>

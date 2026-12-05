@@ -18,6 +18,7 @@ export const ru = {
   aiQcStopped: 'Проверка макета остановлена',
   aiQcCapped: 'Ещё {count} стр. не проверено (лимит за один запуск)',
   aiGskLoginBtn: 'Войти в Genspark',
+  aiGskLoginOk: 'Выполнен вход в Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'Открыть ИИ-помощника',
   aiFactCheckBtn: 'ИИ-фактчекинг',
@@ -106,11 +107,13 @@ export const ru = {
   aiTooManyImages:
     'В одном сообщении можно отправить не более {max} изображений; лишние были пропущены',
   aiErrStopped: 'Остановлено',
-  aiErrTimeout: 'Превышено время ожидания ({ms}ms)',
+  aiErrTimeout: 'Превышено время ожидания ({ms} мс)',
   aiErrEmptyOutput: 'Пустой вывод',
   aiErrUnknown: 'Неизвестная ошибка',
   aiErrStreamTimeout:
     'Тайм-аут запроса ИИ: сеть не отвечает, выполнение остановлено. Проверьте подключение и повторите попытку',
+  aiErrRegion:
+    'Поставщик этой модели не обслуживает ваш текущий регион — выберите другую модель или смените сеть',
   aiErrOverloaded: 'Сервис ИИ сейчас перегружен — повторите попытку чуть позже',
   aiErrNetwork:
     'Проблема с сетью: не удалось подключиться к сервису ИИ. Проверьте подключение и повторите попытку',
@@ -143,6 +146,7 @@ export const ru = {
   aiStageStyle: 'Концепция стиля',
   aiStageStyleRunning: 'Создание концепции стиля…',
   aiStageStyleDone: 'Концепция стиля готова',
+  aiStageStyleFailed: 'Ошибка создания концепции стиля',
   aiStagePlan: 'Структура',
   aiStagePlanRunning: 'Составление структуры…',
   aiStagePlanProgress: 'Спланировано страниц: {done}/{total}…',
@@ -191,7 +195,6 @@ export const ru = {
   aiFailInsertImage: 'Вставка изображения',
   aiFailReplaceImage: 'Заменить изображение',
   aiFailClarify: 'Опрос',
-  aiFailPlan: 'Планирование',
   aiFailGenSlides: 'Создание слайдов',
   aiFailRegen: 'Переделка страницы',
   aiFailGenDeck: 'Создание презентации',
@@ -214,7 +217,6 @@ export const ru = {
   aiSumReplaceImage: 'Изображение заменено на слайде {n}',
   aiSumClarifySkipped: 'Пользователь пропустил опрос',
   aiSumClarifyDone: 'Ответы на опрос собраны',
-  aiSumPlan: 'Спланировано страниц: {count} | Core Hook: {hook}',
   aiSumHtmlAppend: 'Добавлено HTML-страниц: {count} (всего {total})',
   aiSumHtmlGenerate: 'Создано страниц из HTML: {count}',
   aiSumRegen: 'Слайд {n} переделан',
@@ -224,5 +226,4 @@ export const ru = {
   aiSumSaveTemplate: 'Сохранён шаблон стиля «{name}»',
   aiSumTemplatesEmpty: 'Шаблоны стиля (пусто)',
   aiSumListTemplates: 'Показано шаблонов стиля: {count}',
-  aiPageCloudToLocal: 'Облако недоступно — создано локально',
 } satisfies Record<keyof typeof zh, string>

@@ -18,6 +18,7 @@ export const ar = {
   aiQcStopped: 'تم إيقاف فحص التخطيط',
   aiQcCapped: '{count} صفحة أخرى لم تُفحص (حد لكل تشغيل)',
   aiGskLoginBtn: 'تسجيل الدخول إلى Genspark',
+  aiGskLoginOk: 'تم تسجيل الدخول إلى Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'فتح مساعد الذكاء الاصطناعي',
   aiFactCheckBtn: 'تدقيق حقائق AI',
@@ -108,6 +109,8 @@ export const ar = {
   aiErrUnknown: 'خطأ غير معروف',
   aiErrStreamTimeout:
     'انتهت مهلة طلب الذكاء الاصطناعي: لا توجد استجابة من الشبكة وتم الإيقاف. تحقق من الاتصال وحاول مجددًا',
+  aiErrRegion:
+    'مزوّد هذا النموذج لا يقدم الخدمة في منطقتك الحالية — اختر نموذجًا آخر أو غيّر الشبكة',
   aiErrOverloaded: 'خدمة الذكاء الاصطناعي مشغولة حاليًا — يرجى المحاولة مرة أخرى بعد قليل',
   aiErrNetwork:
     'مشكلة في الشبكة: تعذّر الوصول إلى خدمة الذكاء الاصطناعي. تحقق من الاتصال وحاول مجددًا',
@@ -140,6 +143,7 @@ export const ar = {
   aiStageStyle: 'إعداد خطة النمط',
   aiStageStyleRunning: 'جارٍ إنشاء خطة النمط…',
   aiStageStyleDone: 'تم اعتماد خطة النمط',
+  aiStageStyleFailed: 'فشل إعداد خطة النمط',
   aiStagePlan: 'تخطيط المخطط التفصيلي',
   aiStagePlanRunning: 'جارٍ تخطيط المخطط التفصيلي…',
   aiStagePlanProgress: 'تم تخطيط {done}/{total} من الصفحات…',
@@ -188,7 +192,6 @@ export const ar = {
   aiFailInsertImage: 'إدراج صورة',
   aiFailReplaceImage: 'استبدال الصورة',
   aiFailClarify: 'استبيان',
-  aiFailPlan: 'التخطيط',
   aiFailGenSlides: 'إنشاء الشرائح',
   aiFailRegen: 'إعادة إنشاء الصفحة',
   aiFailGenDeck: 'إنشاء العرض التقديمي',
@@ -211,7 +214,6 @@ export const ar = {
   aiSumReplaceImage: 'تم استبدال الصورة في الشريحة {n}',
   aiSumClarifySkipped: 'تخطى المستخدم الاستبيان',
   aiSumClarifyDone: 'تم جمع إجابات الاستبيان',
-  aiSumPlan: 'تخطيط {count} صفحة | Core Hook: {hook}',
   aiSumHtmlAppend: 'إضافة {count} صفحة HTML (الإجمالي {total})',
   aiSumHtmlGenerate: 'إنشاء {count} صفحة من HTML',
   aiSumRegen: 'إعادة إنشاء الشريحة {n}',
@@ -221,5 +223,4 @@ export const ar = {
   aiSumSaveTemplate: 'حفظ قالب النمط "{name}"',
   aiSumTemplatesEmpty: 'قوالب الأنماط (فارغ)',
   aiSumListTemplates: 'سرد {count} من قوالب الأنماط',
-  aiPageCloudToLocal: 'السحابة غير متاحة — تم التوليد محليًا',
 } satisfies Record<keyof typeof zh, string>

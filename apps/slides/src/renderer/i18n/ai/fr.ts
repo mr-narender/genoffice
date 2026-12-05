@@ -18,6 +18,7 @@ export const fr = {
   aiQcStopped: 'Vérification de la mise en page arrêtée',
   aiQcCapped: '{count} page(s) restante(s) non vérifiée(s) (limite par exécution)',
   aiGskLoginBtn: 'Se connecter à Genspark',
+  aiGskLoginOk: 'Connecté à Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: "Ouvrir l'assistant IA",
   aiFactCheckBtn: 'Vérification IA',
@@ -112,6 +113,8 @@ export const fr = {
   aiErrUnknown: 'Erreur inconnue',
   aiErrStreamTimeout:
     "Délai de la requête IA dépassé : aucune réponse du réseau, l'exécution a été interrompue. Vérifiez votre connexion et réessayez",
+  aiErrRegion:
+    'Le fournisseur de ce modèle ne dessert pas votre région actuelle — choisissez un autre modèle ou changez de réseau',
   aiErrOverloaded: "Le service d'IA est actuellement surchargé — réessayez dans un instant",
   aiErrNetwork:
     'Problème réseau : impossible de joindre le service IA. Vérifiez votre connexion et réessayez',
@@ -144,6 +147,7 @@ export const fr = {
   aiStageStyle: 'Plan de style',
   aiStageStyleRunning: 'Génération du plan de style…',
   aiStageStyleDone: 'Plan de style prêt',
+  aiStageStyleFailed: 'Échec du plan de style',
   aiStagePlan: 'Plan',
   aiStagePlanRunning: 'Élaboration du plan…',
   aiStagePlanProgress: '{done}/{total} pages planifiées…',
@@ -192,7 +196,6 @@ export const fr = {
   aiFailInsertImage: 'Insérer une image',
   aiFailReplaceImage: "Remplacer l'image",
   aiFailClarify: 'Questionnaire',
-  aiFailPlan: 'Planification',
   aiFailGenSlides: 'Générer des diapositives',
   aiFailRegen: 'Refaire la diapositive',
   aiFailGenDeck: 'Générer la présentation',
@@ -215,7 +218,6 @@ export const fr = {
   aiSumReplaceImage: 'Image remplacée sur la diapositive {n}',
   aiSumClarifySkipped: "L'utilisateur a ignoré le questionnaire",
   aiSumClarifyDone: 'Réponses au questionnaire collectées',
-  aiSumPlan: '{count} pages planifiées | Core Hook : {hook}',
   aiSumHtmlAppend: '{count} pages HTML ajoutées ({total} au total)',
   aiSumHtmlGenerate: '{count} pages générées à partir du HTML',
   aiSumRegen: 'Diapositive {n} refaite',
@@ -225,5 +227,4 @@ export const fr = {
   aiSumSaveTemplate: 'Modèle de style « {name} » enregistré',
   aiSumTemplatesEmpty: 'Modèles de style (vide)',
   aiSumListTemplates: '{count} modèles de style listés',
-  aiPageCloudToLocal: 'Cloud indisponible — généré localement',
 } satisfies Record<keyof typeof zh, string>

@@ -18,6 +18,7 @@ export const id = {
   aiQcStopped: 'Pemeriksaan tata letak dihentikan',
   aiQcCapped: '{count} halaman lagi tidak diperiksa (batas per proses)',
   aiGskLoginBtn: 'Masuk ke Genspark',
+  aiGskLoginOk: 'Berhasil masuk ke Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'Buka asisten AI',
   aiFactCheckBtn: 'Cek Fakta AI',
@@ -111,6 +112,8 @@ export const id = {
   aiErrUnknown: 'Kesalahan tidak dikenal',
   aiErrStreamTimeout:
     'Permintaan AI habis waktu: jaringan tidak merespons sehingga proses dihentikan. Periksa koneksi Anda lalu coba lagi',
+  aiErrRegion:
+    'Penyedia model ini tidak melayani wilayah Anda saat ini — pilih model lain atau ganti jaringan',
   aiErrOverloaded: 'Layanan AI sedang sibuk — silakan coba lagi sebentar lagi',
   aiErrNetwork:
     'Masalah jaringan: tidak dapat terhubung ke layanan AI. Periksa koneksi Anda lalu coba lagi',
@@ -143,6 +146,7 @@ export const id = {
   aiStageStyle: 'Rencana gaya',
   aiStageStyleRunning: 'Membuat rencana gaya…',
   aiStageStyleDone: 'Rencana gaya sudah ditetapkan',
+  aiStageStyleFailed: 'Rencana gaya gagal',
   aiStagePlan: 'Menyusun kerangka',
   aiStagePlanRunning: 'Menyusun kerangka…',
   aiStagePlanProgress: '{done}/{total} halaman kerangka disusun…',
@@ -191,7 +195,6 @@ export const id = {
   aiFailInsertImage: 'Sisipkan gambar',
   aiFailReplaceImage: 'Ganti gambar',
   aiFailClarify: 'Kuesioner',
-  aiFailPlan: 'Perencanaan',
   aiFailGenSlides: 'Buat slide',
   aiFailRegen: 'Buat ulang halaman',
   aiFailGenDeck: 'Buat presentasi',
@@ -214,7 +217,6 @@ export const id = {
   aiSumReplaceImage: 'Mengganti gambar di slide {n}',
   aiSumClarifySkipped: 'Pengguna melewati kuesioner',
   aiSumClarifyDone: 'Jawaban kuesioner terkumpul',
-  aiSumPlan: 'Merencanakan {count} halaman | Core Hook: {hook}',
   aiSumHtmlAppend: 'Menambahkan {count} halaman HTML (total {total})',
   aiSumHtmlGenerate: 'Membuat {count} halaman dari HTML',
   aiSumRegen: 'Membuat ulang slide {n}',
@@ -224,5 +226,4 @@ export const id = {
   aiSumSaveTemplate: 'Menyimpan templat gaya "{name}"',
   aiSumTemplatesEmpty: 'Daftar templat gaya (kosong)',
   aiSumListTemplates: 'Menampilkan {count} templat gaya',
-  aiPageCloudToLocal: 'Awan tidak tersedia — dibuat secara lokal',
 } satisfies Record<keyof typeof zh, string>

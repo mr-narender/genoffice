@@ -19,6 +19,7 @@ export const cs = {
   aiQcStopped: 'Kontrola rozložení zastavena',
   aiQcCapped: 'Dalších {count} stránek nebylo zkontrolováno (limit na jedno spuštění)',
   aiGskLoginBtn: 'Přihlásit se ke Genspark',
+  aiGskLoginOk: 'Přihlášeno ke Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'Otevřít asistenta AI',
   aiFactCheckBtn: 'Ověření faktů AI',
@@ -111,6 +112,8 @@ export const cs = {
   aiErrUnknown: 'Neznámá chyba',
   aiErrStreamTimeout:
     'Požadavek na AI vypršel: ze sítě nepřišla žádná odpověď, běh byl zastaven. Zkontrolujte připojení a zkuste to znovu',
+  aiErrRegion:
+    'Poskytovatel tohoto modelu neposkytuje služby ve vaší aktuální oblasti — vyberte jiný model nebo změňte síť',
   aiErrOverloaded: 'Služba AI je momentálně zaneprázdněná — zkuste to prosím za chvíli znovu',
   aiErrNetwork:
     'Problém se sítí: službu AI se nepodařilo kontaktovat. Zkontrolujte připojení a zkuste to znovu',
@@ -143,6 +146,7 @@ export const cs = {
   aiStageStyle: 'Plán stylu',
   aiStageStyleRunning: 'Generování plánu stylu…',
   aiStageStyleDone: 'Plán stylu připraven',
+  aiStageStyleFailed: 'Plán stylu se nezdařil',
   aiStagePlan: 'Osnova',
   aiStagePlanRunning: 'Plánování osnovy…',
   aiStagePlanProgress: 'Naplánováno {done}/{total} stránek…',
@@ -191,7 +195,6 @@ export const cs = {
   aiFailInsertImage: 'Vložení obrázku',
   aiFailReplaceImage: 'Nahrazení obrázku',
   aiFailClarify: 'Dotazník',
-  aiFailPlan: 'Plánování',
   aiFailGenSlides: 'Generování snímků',
   aiFailRegen: 'Přepracování snímku',
   aiFailGenDeck: 'Generování prezentace',
@@ -214,7 +217,6 @@ export const cs = {
   aiSumReplaceImage: 'Nahrazen obrázek na snímku {n}',
   aiSumClarifySkipped: 'Uživatel přeskočil dotazník',
   aiSumClarifyDone: 'Shromážděny odpovědi z dotazníku',
-  aiSumPlan: 'Naplánováno {count} stránek | Hlavní myšlenka: {hook}',
   aiSumHtmlAppend: 'Přidáno {count} stránek HTML (celkem {total})',
   aiSumHtmlGenerate: 'Vygenerováno {count} stránek z HTML',
   aiSumRegen: 'Přepracován snímek {n}',
@@ -224,5 +226,4 @@ export const cs = {
   aiSumSaveTemplate: 'Uložena šablona stylu „{name}“',
   aiSumTemplatesEmpty: 'Šablony stylu (prázdné)',
   aiSumListTemplates: 'Vypsáno šablon stylu: {count}',
-  aiPageCloudToLocal: 'Cloud není dostupný — vygenerováno lokálně',
 } satisfies Record<keyof typeof zh, string>

@@ -19,6 +19,7 @@ export const de = {
   aiQcStopped: 'Layoutprüfung gestoppt',
   aiQcCapped: '{count} weitere Seite(n) nicht geprüft (Limit pro Lauf)',
   aiGskLoginBtn: 'Bei Genspark anmelden',
+  aiGskLoginOk: 'Bei Genspark angemeldet',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'KI-Assistenten öffnen',
   aiFactCheckBtn: 'KI-Faktencheck',
@@ -114,6 +115,8 @@ export const de = {
   aiErrUnknown: 'Unbekannter Fehler',
   aiErrStreamTimeout:
     'Zeitüberschreitung der KI-Anfrage: keine Antwort vom Netzwerk, der Vorgang wurde abgebrochen. Prüfe deine Verbindung und versuche es erneut',
+  aiErrRegion:
+    'Der Anbieter dieses Modells bedient Ihre aktuelle Region nicht — wählen Sie ein anderes Modell oder wechseln Sie das Netzwerk',
   aiErrOverloaded: 'Der KI-Dienst ist derzeit überlastet — bitte gleich erneut versuchen',
   aiErrNetwork:
     'Netzwerkproblem: Der KI-Dienst ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut',
@@ -146,6 +149,7 @@ export const de = {
   aiStageStyle: 'Stilkonzept',
   aiStageStyleRunning: 'Stilkonzept wird erstellt…',
   aiStageStyleDone: 'Stilkonzept steht fest',
+  aiStageStyleFailed: 'Stilkonzept fehlgeschlagen',
   aiStagePlan: 'Gliederung',
   aiStagePlanRunning: 'Gliederung wird erstellt…',
   aiStagePlanProgress: '{done}/{total} Seiten gegliedert…',
@@ -194,7 +198,6 @@ export const de = {
   aiFailInsertImage: 'Bild einfügen',
   aiFailReplaceImage: 'Bild ersetzen',
   aiFailClarify: 'Fragebogen',
-  aiFailPlan: 'Planung',
   aiFailGenSlides: 'Folien generieren',
   aiFailRegen: 'Folie neu erstellen',
   aiFailGenDeck: 'Präsentation generieren',
@@ -217,7 +220,6 @@ export const de = {
   aiSumReplaceImage: 'Bild auf Folie {n} ersetzt',
   aiSumClarifySkipped: 'Fragebogen vom Benutzer übersprungen',
   aiSumClarifyDone: 'Fragebogenantworten gesammelt',
-  aiSumPlan: '{count} Seiten geplant | Core Hook: {hook}',
   aiSumHtmlAppend: '{count} HTML-Seiten angefügt (insgesamt {total})',
   aiSumHtmlGenerate: '{count} Seiten aus HTML generiert',
   aiSumRegen: 'Folie {n} neu erstellt',
@@ -227,5 +229,4 @@ export const de = {
   aiSumSaveTemplate: 'Stilvorlage „{name}“ gespeichert',
   aiSumTemplatesEmpty: 'Stilvorlagen (leer)',
   aiSumListTemplates: '{count} Stilvorlagen aufgelistet',
-  aiPageCloudToLocal: 'Cloud nicht verfügbar — lokal generiert',
 } satisfies Record<keyof typeof zh, string>

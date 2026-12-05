@@ -18,6 +18,7 @@ export const es = {
   aiQcStopped: 'Comprobación de diseño detenida',
   aiQcCapped: '{count} página(s) más sin comprobar (límite por ejecución)',
   aiGskLoginBtn: 'Iniciar sesión en Genspark',
+  aiGskLoginOk: 'Sesión iniciada en Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'Abrir el asistente de IA',
   aiFactCheckBtn: 'Verificación IA',
@@ -112,6 +113,8 @@ export const es = {
   aiErrUnknown: 'Error desconocido',
   aiErrStreamTimeout:
     'La solicitud de IA agotó el tiempo de espera: no hubo respuesta de la red y se detuvo. Comprueba tu conexión e inténtalo de nuevo',
+  aiErrRegion:
+    'El proveedor de este modelo no da servicio en tu región actual — elige otro modelo o cambia de red',
   aiErrOverloaded:
     'El servicio de IA está saturado en este momento; inténtalo de nuevo en unos instantes',
   aiErrNetwork:
@@ -145,6 +148,7 @@ export const es = {
   aiStageStyle: 'Propuesta de estilo',
   aiStageStyleRunning: 'Generando propuesta de estilo…',
   aiStageStyleDone: 'Propuesta de estilo lista',
+  aiStageStyleFailed: 'Error al crear la propuesta de estilo',
   aiStagePlan: 'Esquema',
   aiStagePlanRunning: 'Planificando el esquema…',
   aiStagePlanProgress: '{done}/{total} páginas planificadas…',
@@ -193,7 +197,6 @@ export const es = {
   aiFailInsertImage: 'Insertar imagen',
   aiFailReplaceImage: 'Reemplazar imagen',
   aiFailClarify: 'Cuestionario',
-  aiFailPlan: 'Planificación',
   aiFailGenSlides: 'Generar diapositivas',
   aiFailRegen: 'Rehacer diapositiva',
   aiFailGenDeck: 'Generar presentación',
@@ -216,7 +219,6 @@ export const es = {
   aiSumReplaceImage: 'Imagen reemplazada en la diapositiva {n}',
   aiSumClarifySkipped: 'El usuario omitió el cuestionario',
   aiSumClarifyDone: 'Respuestas del cuestionario recopiladas',
-  aiSumPlan: '{count} páginas planificadas | Core Hook: {hook}',
   aiSumHtmlAppend: '{count} páginas HTML añadidas ({total} en total)',
   aiSumHtmlGenerate: '{count} páginas generadas desde HTML',
   aiSumRegen: 'Diapositiva {n} rehecha',
@@ -226,5 +228,4 @@ export const es = {
   aiSumSaveTemplate: 'Plantilla de estilo "{name}" guardada',
   aiSumTemplatesEmpty: 'Plantillas de estilo (vacío)',
   aiSumListTemplates: 'Se enumeraron {count} plantillas de estilo',
-  aiPageCloudToLocal: 'Nube no disponible — generado localmente',
 } satisfies Record<keyof typeof zh, string>
