@@ -15,7 +15,12 @@ import { isMathTypeProgId, oleBytesToOmml } from './mtef'
 import { equationNumberFields, mayHaveMathTypeNumbering } from './equation-number-fields'
 import { readMathPr, type MathLimits, type MathPr } from './math-pr'
 import { splitXmlChildren } from './generate'
-import { dropStoryOwnedRecords, readPropChangeXml, readTrackedChangeRecords } from './revision-xml'
+import {
+  dropStoryOwnedRecords,
+  liveTextOfDeletedBlock,
+  readPropChangeXml,
+  readTrackedChangeRecords,
+} from './revision-xml'
 import {
   NOTE_PART_PATH,
   parseNoteSeparator,
@@ -301,6 +306,7 @@ import {
   parseNumbering,
   parseProtection,
   parseRels,
+  parseRemoveDateAndTime,
   parseRemovePersonalInfo,
   parseWriteProtection,
   resolveMainDocumentPath,
@@ -487,6 +493,7 @@ export async function parseDocx(
   const protection = await parseProtection(zip)
   const writeProtection = await parseWriteProtection(zip)
   const removePersonalInfo = await parseRemovePersonalInfo(zip)
+  const removeDateAndTime = await parseRemoveDateAndTime(zip)
   const { sources, style: citationStyle } = await parseSources(zip)
   // a damaged docProps/custom.xml must not keep the document from opening
   const zoteroDocumentData = await readZoteroDocumentData(zip).catch(() => '')
@@ -844,6 +851,7 @@ export async function parseDocx(
     protection,
     writeProtection,
     removePersonalInfo,
+    ...(removeDateAndTime ? { removeDateAndTime } : {}),
     footnotes,
     endnotes,
     ...(footnoteSeparator ? { footnoteSeparator } : {}),
@@ -1236,11 +1244,13 @@ async function buildBlock(
       (entry) => entry.name === 'w:p' || entry.name === 'w:tbl',
     )
     if (child) {
+      // the wrapper is the deletion: the text it holds reads as the block's own
+      const childXml = el.name === 'w:del' ? liveTextOfDeletedBlock(child.xml) : child.xml
       // wrapper offsets keep sectionAt on the right section for the inner block
       const inner = await buildBlock(
         { name: child.name, start: el.start, end: el.end },
         index,
-        child.xml,
+        childXml,
         ctx,
       )
       let revisionAttrs: Record<string, string> = {}
