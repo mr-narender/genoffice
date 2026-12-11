@@ -1,10 +1,13 @@
 import { describe, it, expect } from 'vitest'
 import {
   animClassOf,
+  animGalleryItem,
+  animGalleryKind,
   animStateKey,
   buildSteps,
   computeMediaCommands,
   computeNodeStates,
+  resolveAnimState,
   parseParaStateKey,
   pointAtPath,
   samplePathPoints,
@@ -111,7 +114,37 @@ describe('new effects (P2 additions)', () => {
     expect(computeNodeStates(steps, 1, null, H, W).get('a')!.clip).toBeNull()
 
     const split = buildSteps([item({ sourceId: 'a', effect: 'splitIn' })])
-    expect(computeNodeStates(split, 0, 250, H, W).get('a')!.clip!.mode).toBe('mid')
+    // Split plays PowerPoint's own behaviours: the default closes in from left and right
+    const state = computeNodeStates(split, 0, 250, H, W).get('a')!
+    const box = { x: 0, y: 0, w: 100, h: 100 }
+    expect(resolveAnimState(state, box, W, H).masks![0]!.filter).toBe('barn(inVertical)')
+  })
+
+  // The engine models the wipe direction, so a presetSubtype-4 (top) wipe comes
+  // back as effect 'wipe' + direction 'top'. Before this, that played bottom-up.
+  it('plays a wipe with direction top from the top edge', () => {
+    const steps = buildSteps([item({ sourceId: 'a', effect: 'wipe', direction: 'top' })])
+    const mid = computeNodeStates(steps, 0, 250, H, W).get('a')!
+    expect(mid.hidden).toBe(false)
+    expect(mid.clip!.mode).toBe('top')
+    expect(computeNodeStates(steps, 1, null, H, W).get('a')!.clip).toBeNull()
+  })
+
+  it('still plays a plain wipe bottom-up and keeps wipeDown as the top alias', () => {
+    const plain = buildSteps([item({ sourceId: 'a', effect: 'wipe' })])
+    expect(computeNodeStates(plain, 0, 250, H, W).get('a')!.clip!.mode).toBe('btm')
+
+    const alias = buildSteps([item({ sourceId: 'a', effect: 'wipeDown' })])
+    expect(computeNodeStates(alias, 0, 250, H, W).get('a')!.clip!.mode).toBe('top')
+  })
+
+  it('folds the Wipe Down gallery entry into wipe + top in both directions', () => {
+    expect(animGalleryItem('wipeDown')).toEqual({ effect: 'wipe', direction: 'top' })
+    expect(animGalleryItem('wipe')).toEqual({ effect: 'wipe' })
+    expect(animGalleryKind({ effect: 'wipe', direction: 'top' })).toBe('wipeDown')
+    expect(animGalleryKind({ effect: 'wipe' })).toBe('wipe')
+    expect(animGalleryKind({ effect: 'wipe', direction: 'bottom' })).toBe('wipe')
+    expect(animGalleryKind({ effect: 'wipeDown' })).toBe('wipeDown')
   })
 
   it('bounce drops in from above and settles at 0', () => {
@@ -214,9 +247,21 @@ describe('motion paths', () => {
     expect(mid.dx).toBeGreaterThan(0)
     expect(mid.dx).toBeLessThan(0.5 * W)
     expect(mid.dy).toBe(0)
+    // eased in over the first half and out over the second, as PowerPoint writes a path of its own
+    expect(mid.dx).toBeCloseTo(0.25 * W, 5)
+    expect(computeNodeStates(steps, 0, 250, H, W).get('a')!.dx).toBeCloseTo(0.0625 * W, 5)
+    expect(computeNodeStates(steps, 0, 750, H, W).get('a')!.dx).toBeCloseTo(0.4375 * W, 5)
     // When finished, it rests at the path end (0.5 × canvas width)
     const done = computeNodeStates(steps, 1, null, H, W).get('a')!
     expect(done.dx).toBeCloseTo(0.5 * W, 5)
+  })
+
+  it('a path that starts away from the node, as a reversed one does, starts the node there and ends where it sits', () => {
+    const steps = buildSteps([
+      item({ sourceId: 'a', effect: 'motionPath', motionPath: 'M 0.25 0 L 0 0', durationMs: 1000 }),
+    ])
+    expect(computeNodeStates(steps, 0, 0.001, H, W).get('a')!.dx).toBeCloseTo(0.25 * W, 2)
+    expect(computeNodeStates(steps, 1, null, H, W).get('a')!.dx).toBeCloseTo(0, 5)
   })
 
   it('legacy items without motionPath fall back to the default path (no crash)', () => {
