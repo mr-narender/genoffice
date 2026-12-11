@@ -25,6 +25,7 @@ function cacheModeState(): LazyWorkbookState {
     editJournal: { structuralOps: new Map(), cells: new Map() },
     closure: { status: 'idle', pinned: new Map() },
     formulaText: new Map(),
+    sharedFormulaGroups: new Map(),
     cachedFormulaValues: new Map(),
     recalc: {
       timer: null,
@@ -49,8 +50,8 @@ function stubDesktopApi(small: FormulaCell[], truncated: FormulaCell[]): void {
     desktopApi: {
       readWorkbookFormulas: async ({ sheetId }: { sheetId: string }) =>
         sheetId === 'sheet-1'
-          ? { truncated: false, indexingComplete: true, cells: small }
-          : { truncated: true, indexingComplete: false, cells: truncated },
+          ? { truncated: false, indexingComplete: true, cells: small, sharedGroups: [] }
+          : { truncated: true, indexingComplete: false, cells: truncated, sharedGroups: [] },
     },
   }
 }
@@ -99,6 +100,7 @@ describe('activateFormulaClosure over a truncated formula index', () => {
 
     expect(state.closure.status).toBe('unavailable')
     expect(state.recalc.engineOverBudget).toBe(false)
+    expect(state.recalc.formulaIndexRetired).toBeUndefined()
     // the fallback recalc is queued right away, not at the first edit
     expect(state.recalc.timer).not.toBeNull()
   })
@@ -113,7 +115,7 @@ describe('activateFormulaClosure over a truncated formula index', () => {
     await activateFormulaClosure(runtime, { current: state }, () => undefined)
 
     expect(state.closure.status).toBe('unavailable')
-    expect(state.recalc.engineOverBudget).toBe(true)
+    expect(state.recalc.formulaIndexRetired).toBe(true)
     expect(state.recalc.timer).toBeNull()
   })
 
@@ -126,7 +128,7 @@ describe('activateFormulaClosure over a truncated formula index', () => {
 
     await activateFormulaClosure(runtime, { current: state }, () => undefined)
 
-    expect(state.recalc.engineOverBudget).toBe(true)
+    expect(state.recalc.formulaIndexRetired).toBe(true)
   })
 
   it('a size-gated workbook stays over budget regardless of caches', async () => {

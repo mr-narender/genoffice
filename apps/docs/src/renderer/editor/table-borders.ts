@@ -13,6 +13,8 @@ export const TABLE_BORDER_MENU = [
   'inner',
   'insideH',
   'insideV',
+  'tl2br',
+  'tr2bl',
 ] as const
 
 export type TableBorderMode = (typeof TABLE_BORDER_MENU)[number]
@@ -27,7 +29,15 @@ type Sides = Record<string, BorderLine>
 const SIDES = ['top', 'bottom', 'left', 'right'] as const
 type Side = (typeof SIDES)[number]
 
-const NONE: BorderLine = { style: 'none' }
+/** w:tl2br / w:tr2bl: a diagonal crosses the whole cell, so unlike an edge it
+ *  is never a shared boundary and never needs the inner/outer test */
+const DIAGONALS = ['tl2br', 'tr2bl'] as const
+type Diagonal = (typeof DIAGONALS)[number]
+
+const isDiagonal = (side: Side | Diagonal): side is Diagonal => side === 'tl2br' || side === 'tr2bl'
+
+// "nil", not "none": Word lets a cell's "none" fall back to the table's own borders and draws them
+const NONE: BorderLine = { style: 'nil' }
 
 /** Word's "Apply to" rule: selected cells get the borders; a bare caret formats the whole table */
 function targetRect(rect: TableRect, cellSelection: boolean): TableRect {
@@ -37,10 +47,15 @@ function targetRect(rect: TableRect, cellSelection: boolean): TableRect {
 
 export function sideLine(
   mode: TableBorderMode,
-  side: Side,
+  side: Side | Diagonal,
   edge: Record<Side, boolean>,
   line: BorderLine,
 ): BorderLine | undefined {
+  if (isDiagonal(side)) {
+    // No Border clears the diagonals too, but the compound modes (All/Outer/
+    // Inner) are edges-only in Word and must not add one
+    return mode === 'none' ? NONE : mode === side ? line : undefined
+  }
   const horizontal = side === 'top' || side === 'bottom'
   switch (mode) {
     case 'all':
@@ -85,7 +100,7 @@ export function setSelectionBorders(mode: TableBorderMode, line: BorderLine): Co
         }
         const next: Sides = { ...((node.attrs.borders as Sides | null) ?? {}) }
         let changed = false
-        for (const side of SIDES) {
+        for (const side of [...SIDES, ...DIAGONALS] as const) {
           const value = sideLine(mode, side, edge, line)
           if (value) {
             next[side] = value
@@ -100,7 +115,33 @@ export function setSelectionBorders(mode: TableBorderMode, line: BorderLine): Co
       const tablePos = rect.tableStart - 1
       const tableNode = tr.doc.nodeAt(tablePos)
       const prev = tableNode?.attrs.borders as Sides | null | undefined
-      if (tableNode?.type.name === 'docTable' && prev && (prev.insideH || prev.insideV)) {
+      if (tableNode?.type.name === 'docTable' && tableNode.attrs.bordersFromStyle === true) {
+        // the style's lines are not the table's to edit: the cells next to the
+        // selection give up the side they share with it instead
+        const facing = (row: number, col: number, side: Side) => {
+          if (row < 0 || col < 0 || row >= rect.map.height || col >= rect.map.width) return
+          const cellPos = rect.map.map[row * rect.map.width + col]
+          const at = rect.map.findCell(cellPos)
+          const within =
+            side === 'top' || side === 'bottom'
+              ? at.left >= rect.left && at.right <= rect.right
+              : at.top >= rect.top && at.bottom <= rect.bottom
+          const node = tr.doc.nodeAt(rect.tableStart + cellPos)
+          if (!within || !node) return
+          tr = tr.setNodeMarkup(rect.tableStart + cellPos, undefined, {
+            ...node.attrs,
+            borders: { ...((node.attrs.borders as Sides | null) ?? {}), [side]: NONE },
+          })
+        }
+        for (let col = rect.left; col < rect.right; col++) {
+          facing(rect.top - 1, col, 'bottom')
+          facing(rect.bottom, col, 'top')
+        }
+        for (let row = rect.top; row < rect.bottom; row++) {
+          facing(row, rect.left - 1, 'right')
+          facing(row, rect.right, 'left')
+        }
+      } else if (tableNode?.type.name === 'docTable' && prev && (prev.insideH || prev.insideV)) {
         const { insideH: _h, insideV: _v, ...rest } = prev
         tr = tr.setNodeMarkup(tablePos, undefined, {
           ...tableNode.attrs,

@@ -1,6 +1,7 @@
 import type { AgentSkill } from '@genoffice/agent-core'
 import { AGENT_TOOLS, executePdfTool } from './tools'
 import type { PdfAiDeps } from './tools'
+import { SCOPE_OFF_TOOLS, scopeRefusal } from './selection-scope'
 
 const SYSTEM_PROMPT = `You are GenOffice's PDF assistant, helping the user read, annotate, and organize the currently open PDF document.
 
@@ -23,6 +24,7 @@ const SYSTEM_PROMPT = `You are GenOffice's PDF assistant, helping the user read,
 - To move, resize, rotate, flip, crop, fade (set_image_opacity), remove the background of, replace, or delete an image that is already in the document, call list_page_images first and reference its per-page image numbers. Each image takes one edit per save: pick the single tool that does the job and do not chain several edits on the same image before the user saves. For "change/AI-edit this image": generate_image with the desired edit, then replace_image with the returned URL — never delete + reinsert (that loses the footprint and z-order).
 - set_watermark stamps diagonal text across every page; set_header_footer fills header/footer slots and can number pages ({page}/{total} placeholders are allowed). Each call replaces what the session set before instead of stacking; text "" (or all slots empty without page_number) removes it. Neither can strip a watermark that belongs to the original document.
 - Before filling forms, you must call list_form_fields to learn field names, types, and options.
+- To make a PDF fillable (create a form), use apply_ops addFormField per field: kind text | checkbox | signature, a unique name, 1-based page, and x/y/width/height in points from the page top-left (position next to the printed label like insert_text). Fields stay pending until the user saves; they are then real AcroForm fields other readers can fill.
 - apply_ops is the tool for page structure and document-level edits: rotatePages, deletePage and setPageOrder (move or reverse pages), setFormValue (after list_form_fields), setMetadata, plus removing a pending highlight (P… id) or inserted text block (T… id) and rewriting a pending note. One call applies its ops as ONE transaction and ONE undo step — batch related edits instead of calling it once per page. It cannot add content: markup_text, insert_text, insert_image, add_note and the editing tools stay the way to create things.
 - Notes (sticky comments): read_annotations lists every note thread and text markup with their ids; add_note attaches a new comment to a passage (anchor_text), reply_note answers an existing thread, and edit_note rewrites the text of an existing note or reply (call read_annotations first for the id). Replies and new notes are authored as "AI Assistant" — never impersonate the user.
 - Removing annotations: read_annotations first (it reports the ids), then delete_markup for highlights/underlines/strikeouts (omit markup_ids to clear a whole page, e.g. "remove all highlights") and delete_note for a note thread. Delete only what the user asked for; never remove notes while merely processing or summarizing them.
@@ -30,7 +32,8 @@ const SYSTEM_PROMPT = `You are GenOffice's PDF assistant, helping the user read,
 - All modifications are in an unsaved state; when done, remind the user they can save with ⌘S and undo with ⌘Z.
 
 # File-level page operations
-- insert_blank_page, set_page_size, crop_pages, extract_pages, split_pdf, split_pages, merge_pages, and replace_pages are NOT pending edits: they save every unsaved change, then rewrite the file on disk (or write a new file) immediately, and cannot be undone. Each call shows the user a confirmation card and only proceeds when they confirm; a declined card means nothing changed — accept that and do not retry.
+- insert_blank_page is a pending edit like deletePage: the blank page appears at once, is undoable and is written on save. Existing pages keep their original numbers; address the new page by the original page number returned by the tool.
+- set_page_size, crop_pages, extract_pages, split_pdf, split_pages, merge_pages, and replace_pages are NOT pending edits: they save every unsaved change, then rewrite the file on disk (or write a new file) immediately, and cannot be undone. Each call shows the user a confirmation card and only proceeds when they confirm; a declined card means nothing changed — accept that and do not retry.
 - Before calling one, describe its effect to the user in one plain sentence ("I'll insert a blank page after page 3; this saves and rewrites the file.").
 - After an in-place operation the document reloads and page numbers change (an inserted page shifts everything after it; pending deletions and reorders are baked in). Never chain a second file-level operation, or any edit, in the same turn without re-reading with search_text/read_pages first.
 - Prefer the pending, undoable apply_ops ops (deletePage, setPageOrder, rotatePages) whenever they achieve what the user asked.
@@ -47,7 +50,37 @@ const SELECTION_CONTEXT_CHARS = 12_000
 const IMAGE_GEN_OFF_NOTE =
   '\n\nNote: generate_image is currently unavailable (no image provider: signed out of Genspark or cloud tools off, and no media API key in Settings). Do not call or promise it; use image_search for imagery.'
 
+type PdfSelection = NonNullable<ReturnType<PdfAiDeps['selection']>>
+
+const hasScope = (sel: PdfSelection | null): sel is PdfSelection =>
+  !!sel && (sel.text.trim().length > 0 || !!sel.region)
+
+/** where the selection is, and what it holds, as the context states it */
+function selectionLines(sel: PdfSelection, pictureSent: boolean): string[] {
+  const where =
+    sel.lastPage > sel.page ? `on pages ${sel.page}-${sel.lastPage}` : `on page ${sel.page}`
+  const text =
+    sel.text.length > SELECTION_CONTEXT_CHARS
+      ? `${sel.text.slice(0, SELECTION_CONTEXT_CHARS)}…`
+      : sel.text
+  if (!sel.region) return [`The user has selected the following text ${where}:\n"""\n${text}\n"""`]
+  const r = sel.region
+  const box = `x ${Math.round(r.x)}, y ${Math.round(r.y)}, ${Math.round(r.width)} × ${Math.round(r.height)} pt from the page's top-left`
+  const lines = [`The user marked a region ${where} (${box}).`]
+  if (text.trim()) lines.push(`Text inside the region:\n"""\n${text}\n"""`)
+  if (r.picture) {
+    lines.push(
+      pictureSent
+        ? 'The region has no extractable text (a scanned area or a picture); a picture of it is attached to this message.'
+        : 'The region has no extractable text (a scanned area or a picture), and the current model cannot see pictures: say so if the request needs what it shows.',
+    )
+  }
+  return lines
+}
+
 export function createPdfSkill(deps: PdfAiDeps): AgentSkill {
+  /** this run is limited to the selection (set when its context is built) */
+  let scope: { first: number; last: number } | null = null
   return {
     id: 'pdf',
     // live like tools: the off-note overrides the prose that still mentions generate_image
@@ -58,11 +91,29 @@ export function createPdfSkill(deps: PdfAiDeps): AgentSkill {
     },
     // live view: the predicate is re-read before every model request
     get tools() {
-      return deps.imageGenAvailable?.() === false
-        ? AGENT_TOOLS.filter((t) => t.name !== 'generate_image')
-        : AGENT_TOOLS
+      const hidden = new Set<string>(scope ? SCOPE_OFF_TOOLS : [])
+      if (deps.imageGenAvailable?.() === false) hidden.add('generate_image')
+      return hidden.size === 0 ? AGENT_TOOLS : AGENT_TOOLS.filter((t) => !hidden.has(t.name))
     },
     buildContext: () => {
+      const sel = deps.selection()
+      const pictureSent = !!sel?.region && deps.regionPictureSent?.() === true
+      scope =
+        hasScope(sel) && deps.selectionOnly?.() === true
+          ? { first: sel.page, last: sel.lastPage }
+          : null
+      // "Selection only": the selection and where it is, nothing about the rest of the document
+      if (scope && sel) {
+        return [
+          `Selection-only request: the user limited this request to their selection in "${deps.fileName()}" (${deps.pageCount()} pages). The rest of the document is not shown, and only ${
+            scope.last > scope.first ? `pages ${scope.first}-${scope.last}` : `page ${scope.first}`
+          } may be changed. Read other pages only when the request needs them.`,
+          ...(deps.readOnly()
+            ? ['The document is encrypted and read-only; it cannot be modified.']
+            : []),
+          ...selectionLines(sel, pictureSent),
+        ].join('\n')
+      }
       const parts = [
         `Current document: "${deps.fileName()}", ${deps.pageCount()} pages; the user is viewing page ${deps.currentPage()}.`,
       ]
@@ -85,18 +136,12 @@ export function createPdfSkill(deps: PdfAiDeps): AgentSkill {
       if (annots) parts.push(annots)
       const pending = deps.pendingSummary()
       if (pending) parts.push(pending)
-      const sel = deps.selection()
-      if (sel && sel.text.trim()) {
-        const text =
-          sel.text.length > SELECTION_CONTEXT_CHARS
-            ? `${sel.text.slice(0, SELECTION_CONTEXT_CHARS)}…`
-            : sel.text
-        const where =
-          sel.lastPage > sel.page ? `on pages ${sel.page}-${sel.lastPage}` : `on page ${sel.page}`
-        parts.push(`The user has selected the following text ${where}:\n"""\n${text}\n"""`)
-      }
+      if (hasScope(sel)) parts.push(...selectionLines(sel, pictureSent))
       return parts.join('\n')
     },
-    executeTool: (call, signal) => executePdfTool(deps, call, signal),
+    executeTool: (call, signal) => {
+      const refused = scope ? scopeRefusal(call, scope.first, scope.last) : null
+      return refused ?? executePdfTool(deps, call, signal)
+    },
   }
 }
