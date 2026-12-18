@@ -6,6 +6,7 @@ export const es = {
   aiEmptyBuildBody:
     'Describe la tabla, los datos o el gráfico que necesitas: la IA los crea directamente.',
   aiGskLoginBtn: 'Iniciar sesión en Genspark',
+  aiGskLoginOk: 'Sesión iniciada en Genspark',
   aiUndelivered: 'No enviado',
   aiRetry: 'Reintentar',
   aiOpenAssistant: 'Abrir el asistente de IA',
@@ -20,7 +21,7 @@ export const es = {
   aiSetUp: 'Configurar IA',
   aiNewChat: 'Nueva conversación',
   aiCollapsePanel: 'Contraer el panel de IA',
-  aiHistorySep: '—— Conversación anterior ——',
+  aiHistorySep: 'Conversación anterior',
   aiEmptyTitle: 'Pregunta a la IA sobre este libro',
   aiEmptyBodyLine1: 'Describe un cambio o pregunta sobre los datos.',
   aiThinkingAria: 'Pensando',
@@ -63,6 +64,8 @@ export const es = {
   aiUnknownError: 'Error desconocido',
   aiTimeoutError:
     'La solicitud de IA agotó el tiempo de espera: no hubo respuesta de la red y se detuvo. Comprueba tu conexión e inténtalo de nuevo',
+  aiRegionError:
+    'El proveedor de este modelo no da servicio en tu región actual — elige otro modelo o cambia de red',
   aiOverloadedError:
     'El servicio de IA está saturado en este momento; inténtalo de nuevo en unos instantes',
   aiNetworkError:

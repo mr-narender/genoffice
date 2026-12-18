@@ -1,6 +1,7 @@
-import { BooleanNumber, type IStyleData, WrapStrategy } from '@univerjs/core'
+import { BaselineOffset, BooleanNumber, type IStyleData, WrapStrategy } from '@univerjs/core'
 
 import { isAccountingPattern } from './numfmt-dialog'
+import { isCurrencyLiteral } from './regional-format'
 
 /// One OOXML indent step rendered as left cell padding, in px — roughly the
 /// width of three spaces at the default 11pt font.
@@ -24,7 +25,9 @@ export interface SelectionFormat {
   readonly bold: boolean
   readonly italic: boolean
   readonly underline: boolean
+  readonly doubleUnderline: boolean
   readonly strike: boolean
+  readonly vertAlign: 'superscript' | 'subscript' | null
   readonly wrap: boolean
   /// Neutral (wire) alignment names, or null when unset.
   readonly horizontalAlignment: string | null
@@ -88,7 +91,14 @@ export function toSelectionFormat(
     bold: style.bl === BooleanNumber.TRUE,
     italic: style.it === BooleanNumber.TRUE,
     underline: style.ul?.s === BooleanNumber.TRUE,
+    doubleUnderline: style.ul?.s === BooleanNumber.TRUE && style.ul.t === 10,
     strike: style.st?.s === BooleanNumber.TRUE,
+    vertAlign:
+      style.va === BaselineOffset.SUPERSCRIPT
+        ? 'superscript'
+        : style.va === BaselineOffset.SUBSCRIPT
+          ? 'subscript'
+          : null,
     wrap: style.tb === WrapStrategy.WRAP,
     horizontalAlignment: (style.ht != null && HORIZONTAL_NAMES[style.ht]) || null,
     verticalAlignment: (style.vt != null && VERTICAL_NAMES[style.vt]) || null,
@@ -112,7 +122,9 @@ export function selectionFormatEquals(
     a.bold === b.bold &&
     a.italic === b.italic &&
     a.underline === b.underline &&
+    a.doubleUnderline === b.doubleUnderline &&
     a.strike === b.strike &&
+    a.vertAlign === b.vertAlign &&
     a.wrap === b.wrap &&
     a.horizontalAlignment === b.horizontalAlignment &&
     a.verticalAlignment === b.verticalAlignment &&
@@ -134,8 +146,11 @@ export function numberFormatLabel(pattern: string): string {
   if (bare.includes('%')) return 'Percentage'
   if (isAccountingPattern(pattern)) return 'Accounting'
   // Accounting is currency plus the aligning fill/padding tokens (_( and *).
-  const quoted = pattern.match(/"[^"]*"/g)?.join('') ?? ''
-  const currency = /[$¥€£]/.test(bare + quoted) || /\[\$[^\-\]]/.test(pattern)
+  const quoted = pattern.match(/"[^"]*"/g) ?? []
+  const currency =
+    isCurrencyLiteral(bare) ||
+    quoted.some((literal) => isCurrencyLiteral(literal.slice(1, -1))) ||
+    /\[\$[^\-\]]/.test(pattern)
   if (currency && bare.includes('_(') && bare.includes('*')) return 'Accounting'
   // Currency symbols appear bare ($#,##0), quoted ("$"#,##0), or as a
   // [$<symbol>-<locale>] prefix — a plain [$-409] locale tag is not one.
@@ -147,4 +162,40 @@ export function numberFormatLabel(pattern: string): string {
   if (bare.includes('@')) return 'Text'
   if (/[0#?]/.test(bare)) return 'Number'
   return 'Custom'
+}
+
+/**
+ * Which alignment buttons read as pressed, as on Excel's Home tab. A cell
+ * without a vertical alignment draws its text at the bottom, so Bottom Align
+ * reads pressed; one without a horizontal alignment is General, which none of
+ * Left, Center and Right stands for. Nothing is pressed without a selection.
+ */
+export function alignmentEcho(format: SelectionFormat | null): {
+  vertical: string | null
+  horizontal: string | null
+} {
+  if (!format) return { vertical: null, horizontal: null }
+  return {
+    vertical: format.verticalAlignment ?? 'bottom',
+    horizontal: format.horizontalAlignment,
+  }
+}
+
+/// Home's split Underline button, as Excel draws it: pressed for either
+/// underline, the glyph doubled for a double one, the face repeating (and so
+/// toggling off) the kind the cell has, the menu marking the current kind.
+export function underlineEcho(format: SelectionFormat | null): {
+  readonly pressed: boolean
+  readonly double: boolean
+  readonly command: 'underline' | 'underline:double'
+  readonly menuValue: '' | 'underline:on' | 'underline:double'
+} {
+  const double = format?.doubleUnderline === true
+  const pressed = double || format?.underline === true
+  return {
+    pressed,
+    double,
+    command: double ? 'underline:double' : 'underline',
+    menuValue: double ? 'underline:double' : pressed ? 'underline:on' : '',
+  }
 }

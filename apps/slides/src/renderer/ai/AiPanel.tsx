@@ -1,27 +1,71 @@
-import { aiPanelWidthAtPointer, AiPanelSideButton } from '@genoffice/ui'
-import React, { useEffect, useRef, useState, useCallback } from 'react'
+import {
+  aiPanelWidthAtPointer,
+  AiPanelSideButton,
+  AiModelPicker,
+  type AiModelPickerBridge,
+  AiSkillChips,
+  AiSkillsMenu,
+  useImeEnterGuard,
+  AiWorkSession,
+  GensparkRetryIcon,
+  planWorkSessions,
+} from '@genoffice/ui'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AgentLoop,
   composeSkills,
+  withAttachedSkills,
   IPC_STREAM_SILENCE_TIMEOUT_MS,
   type AgentImage,
   type ToolDisplay,
 } from '@genoffice/agent-core'
 import type { RenderSlide } from '@genoffice/pptx-render'
 import {
-  cloudToolsEnabled,
+  activeMediaConfig,
   imageGenerationAvailable,
   mediaAnalysisAvailable,
 } from '@genoffice/ai-provider/browser'
+import { generatedImageDisplayUrl } from '@genoffice/electron-utils/generated-image-url'
 import type { AiSettings, AttachmentAddResult, AttachmentMeta } from '../../shared/ipc'
 import { ATTACHMENT_IMAGE_EXTS } from '../../shared/ipc'
+import {
+  AI_PANEL_WIDTH_DEFAULT,
+  AttachmentCardIcon,
+  clampAiPanelWidth,
+  fileImageIcon,
+  formatAttachmentSize,
+  SentAttachments,
+  truncateCardName,
+} from '@genoffice/ui'
 import {
   createSlidesSkill,
   type DeckAccess,
   type ClarifyQuestion,
   type DeckProgressEvent,
 } from './slides-skill'
-import { extractJsonObject, parseOutlineJson } from './outline-json'
+import {
+  imagePickRequest,
+  outlineRequest,
+  pageRejectedFollowUp,
+  pageRequest,
+  parseImagePick,
+  parseImagePickSearch,
+  styleRequest,
+} from '@genoffice/pipelines/slides/prompts'
+import { parseDeckStyle } from '@genoffice/pipelines/slides/deck-style'
+import { generatePage, pagePromptVariant } from './page-generate'
+import { createPageDraftBoard, createPageDraftFeed, type PageDraft } from './page-draft'
+import {
+  buildFontMenu,
+  withNamedFamilies,
+  prepareStyleFonts,
+  rewriteSpecFonts,
+  scriptOfText,
+  type FontOption,
+  type StyleFonts,
+} from './style-fonts'
+import { loadSystemFontFamilies } from '../system-fonts'
+import { generateOutline } from './outline-generate'
 import { EditQueueCard } from './EditQueueCard'
 import { deriveDeckProgressView, type DeckProgressSnapshot } from './deck-progress-view'
 import {
@@ -38,26 +82,35 @@ import {
   isQcEnabled,
   isUnsupportedImageInputError,
   mergeQcPages,
+  NO_SCREENSHOT_NOTE,
+  qcGaveNoVerdict,
   qcSlidePage,
-  QC_MAX_PAGES,
+  QC_MAX_TRUNCATED_IN_A_ROW,
+  screenshotAllowed,
   settingsSupportVision,
 } from './slide-qc'
-import { useI18n, t as tGlobal, aiLangDirective, type TFunc } from '../i18n/locale'
-import { AiScopeQuote, Markdown, useAiPanelPrefs, type AiScopeQuoteData } from '@genoffice/ui'
+import { useI18n, t as tGlobal, aiLangDirective, getLang, type TFunc } from '../i18n/locale'
+import {
+  AiQueueStrip,
+  AI_QUEUE_LABELS,
+  AiScopeQuote,
+  AiUsageChip,
+  Markdown,
+  addTokenUsage,
+  useAiPanelPrefs,
+  useChatRunQueue,
+  type AiScopeQuoteData,
+  type AiTokenUsageView,
+  AiRollbackButton,
+  AiRolledBackNote,
+  markRolledBack,
+  settleRolledBack,
+  unmarkRolledBack,
+  IconComposerEnter,
+  IconComposerStop,
+} from '@genoffice/ui'
 import { GensparkMark } from '../components/icons'
-import sendEnterOn from '../assets/send-enter-on.png'
-import sendEnterOff from '../assets/send-enter-off.png'
-import sendStop from '../assets/send-stop.png'
-import attachIcon from '../assets/attach-icon.png'
-import filePdfIcon from '../assets/file-pdf.png'
-import fileWordIcon from '../assets/file-word.png'
-import fileExcelIcon from '../assets/file-excel.png'
-import filePptIcon from '../assets/file-ppt.png'
-import fileImageIcon from '../assets/file-image.png'
-import fileVideoIcon from '../assets/file-video.png'
-import fileVoiceIcon from '../assets/file-voice.png'
-import fileDocumentIcon from '../assets/file-document.png'
-import fileGeneralIcon from '../assets/file-general.png'
+import { showToast } from '../components/toast-bus'
 import { IconNewChat, IconSidebarCollapseLeft } from '../components/icons'
 
 interface ToolActivity {
@@ -88,121 +141,6 @@ const PASTE_MIME_EXT: Record<string, string> = {
 
 /** File-type icons for attachment cards (Genspark attachment icon set); exts the
  *  attachment allowlist doesn't accept yet are mapped ahead so they light up when added */
-const ATTACHMENT_CARD_ICON_GROUPS: [icon: string, exts: string[]][] = [
-  [fileWordIcon, ['doc', 'docx']],
-  [fileExcelIcon, ['xls', 'xlsx', 'xlsm', 'csv', 'tsv']],
-  [filePptIcon, ['ppt', 'pptx']],
-  [filePdfIcon, ['pdf']],
-  [fileImageIcon, ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'tiff', 'heic']],
-  [fileVideoIcon, ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v']],
-  [fileVoiceIcon, ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus']],
-  [
-    fileDocumentIcon,
-    [
-      'txt',
-      'md',
-      'markdown',
-      'rtf',
-      'log',
-      'json',
-      'yaml',
-      'yml',
-      'xml',
-      'html',
-      'htm',
-      'js',
-      'ts',
-      'tsx',
-      'jsx',
-      'py',
-      'java',
-      'c',
-      'h',
-      'cpp',
-      'go',
-      'rs',
-      'rb',
-      'sh',
-      'sql',
-      'css',
-    ],
-  ],
-]
-
-const ATTACHMENT_CARD_ICONS: Record<string, string> = Object.fromEntries(
-  ATTACHMENT_CARD_ICON_GROUPS.flatMap(([icon, exts]) => exts.map((ext) => [ext, icon])),
-)
-
-function AttachmentCardIcon({ ext }: { ext: string }) {
-  return <img src={ATTACHMENT_CARD_ICONS[ext] ?? fileGeneralIcon} alt="" aria-hidden />
-}
-
-/** Card name slot width: 190 card - 2 border - 8/14 padding - 40 icon - 10 gap */
-const CARD_NAME_MAX_WIDTH = 116
-let cardNameCtx: CanvasRenderingContext2D | null = null
-
-/** Ellipsize like the design: cut at the limit, strip trailing -_./spaces so
- *  punctuation never sits against the …; CSS text-overflow stays as fallback */
-function truncateCardName(name: string): string {
-  cardNameCtx ??= document.createElement('canvas').getContext('2d')
-  if (!cardNameCtx) return name
-  // must match the stack the card name actually renders with (body font in styles.css)
-  cardNameCtx.font =
-    "500 13px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif"
-  if (cardNameCtx.measureText(name).width <= CARD_NAME_MAX_WIDTH) return name
-  let lo = 1
-  let hi = name.length
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (cardNameCtx.measureText(`${name.slice(0, mid)}…`).width <= CARD_NAME_MAX_WIDTH) lo = mid
-    else hi = mid - 1
-  }
-  return `${name.slice(0, lo).replace(/[-_.\s]+$/, '')}…`
-}
-
-/** Read-only echo of the attachments a user message consumed from the composer
- *  (image previews when the file is still readable; otherwise the placeholder icon) */
-function SentAttachments({
-  atts,
-  previews,
-}: {
-  atts: AttachmentMeta[]
-  previews: Record<string, string>
-}) {
-  return (
-    <div className="ai-msg-attachments">
-      {atts.map((a) =>
-        ATTACHMENT_IMAGE_EXTS.has(a.ext) ? (
-          <span key={a.path} className="ai-attachment-thumb" title={a.name}>
-            {previews[a.path] ? (
-              <img src={previews[a.path]} alt={a.name} />
-            ) : (
-              <span className="ai-attachment-thumb-pending" aria-hidden>
-                <img src={fileImageIcon} alt="" />
-              </span>
-            )}
-          </span>
-        ) : (
-          <span key={a.path} className="ai-attachment-card" title={a.name}>
-            <span className="ai-attachment-card-icon">
-              <AttachmentCardIcon ext={a.ext} />
-            </span>
-            <span className="ai-attachment-card-meta">
-              <span className="ai-attachment-card-name">{truncateCardName(a.name)}</span>
-              <span className="ai-attachment-card-size">{formatAttachmentSize(a.sizeBytes)}</span>
-            </span>
-          </span>
-        ),
-      )}
-    </div>
-  )
-}
-
-function formatAttachmentSize(bytes: number): string {
-  return bytes >= 1024 * 1024
-    ? `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-    : `${(bytes / 1024).toFixed(2)} KB`
-}
 
 /** Cap on tool args/output persisted to the transcript (the store layer has another 16k truncation fallback) */
 const PERSIST_TOOL_FIELD_MAX = 16_000
@@ -227,13 +165,24 @@ interface ChatEntry {
   tools?: ToolActivity[]
   /** Generation progress card (only one per turn, replaced in real time) */
   deckProgress?: DeckProgressSnapshot
-  /** Main-process rollback point for this turn's deck edits — rendered as an inline roll-back action */
-  snapshotId?: number
+  /** Id of the main-process rollback point for this turn's deck edits — rendered as an inline roll-back action */
+  snapshot?: number
+  /** this turn's edits were rolled back: the footer says so where it has no action to offer */
+  rolledBack?: boolean
+  /** the roll-back was started from this reply and can still be undone from it: the footer offers that instead */
+  rollbackUndo?: boolean
   /** attachments consumed from the composer by this user message (read-only echo chips) */
   attachments?: AttachmentMeta[]
+  /** skills the user attached to this message from the composer menu */
+  skills?: string[]
   /** the selection this user message targeted, frozen at send */
   scope?: AiScopeQuoteData
+  /** tokens the provider billed for this reply, summed across its turns (absent when unreported) */
+  usage?: AiTokenUsageView
 }
+
+/** The deck as text: two decks that render the same compare equal */
+const deckKey = (deck: RenderSlide[]): string => JSON.stringify(deck)
 
 /** Empty deck → generation starters; deck with content → polish starters */
 const starterPrompts = (t: TFunc, deckEmpty: boolean): string[] =>
@@ -267,6 +216,8 @@ interface AiPanelProps {
   } | null
   /** false shows only the collapsed rail; the component stays mounted so panel state survives */
   open?: boolean
+  /** the sidebar setting is off: render nothing while collapsed instead of the rail */
+  hideRail?: boolean
   /** expand from the collapsed rail */
   onExpand?: () => void
   onCollapse?: () => void
@@ -274,6 +225,8 @@ interface AiPanelProps {
   onUndo?: () => void
   /** Callback to update the path after AI generation lands on disk (title bar sync) */
   onPathChange?: (path: string) => void
+  /** The page being written, as far as it is; null when none is */
+  onPageDraft?: (draft: PageDraft | null) => void
   /** Flush pending editor state (e.g. the speaker-notes draft) right before an AI run edits the deck, so a stale draft cannot overwrite what the run writes */
   onBeforeRun?: () => Promise<void> | void
   /** Generation progress callback (for the canvas top progress bar) */
@@ -334,21 +287,21 @@ function AiTypingIndicator({ label }: { readonly label: string }) {
   )
 }
 
-/** Resizable panel width: always opens at the default (drag-resize lasts for
- * the session only); min/max match the Excel panel */
-const PANEL_WIDTH_DEFAULT = 360
-const PANEL_WIDTH_MIN = 280
-
-// A persisted width used to be restored here; drop the stale key so old
-// (possibly bug-shrunken) values never come back
+// Resizable panel width: always opens at the default (drag-resize lasts for
+// the session only). A persisted width used to be restored here; the stale
+// key is dropped so old (possibly bug-shrunken) values never come back.
 localStorage.removeItem('slides-ai-panel-width')
 
-function clampPanelWidth(w: number): number {
-  // The viewport can be transiently tiny (a WebContentsView is 0×0 until the
-  // shell lays it out), so never let the ceiling drop below the minimum
-  const max = Math.max(PANEL_WIDTH_MIN, Math.min(720, Math.round(window.innerWidth * 0.6)))
-  return Math.min(Math.max(w, PANEL_WIDTH_MIN), max)
+const MODEL_BRIDGE: AiModelPickerBridge = {
+  getSettings: () => window.slidesApi.getAiSettings(),
+  setSettings: (settings) => window.slidesApi.setAiSettings(settings),
+  onSettingsChanged: (handler) => window.slidesApi.onAiSettingsChanged(handler),
+  gskLoggedIn: () => window.slidesApi.aiGskStatus().then((s) => !!s?.loggedIn),
+  openModelSettings: () => window.slidesApi.openAiModelSettings().catch(() => {}),
 }
+
+const IMAGE_PICK_SILENCE_MS = 30000
+const PAGE_DRAFT_INTERVAL_MS = 250
 
 export function AiPanel({
   slides,
@@ -362,9 +315,11 @@ export function AiPanel({
   settings,
   preset,
   open = true,
+  hideRail = false,
   onExpand,
   onCollapse,
   onPathChange,
+  onPageDraft,
   onBeforeRun,
   onDeckProgress,
   currentFilePath,
@@ -383,11 +338,31 @@ export function AiPanel({
   // must honor it like the shared AiComposer does.
   const { spellcheck } = useAiPanelPrefs()
   const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    if (!busy) pageDraftsRef.current?.clear()
+  }, [busy])
+  useEffect(() => () => pageDraftsRef.current?.clear(), [])
+  /** messages queued while a reply runs; the pump re-runs them through runWith on settle */
+  const msgQueue = useChatRunQueue<{
+    attachments: AttachmentMeta[]
+    scope: AiScopeQuoteData | undefined
+  }>({
+    busy,
+    submit: (text, meta) => {
+      // the QC pass edits the deck with busy=false: refuse and let the pump retry
+      if (qcRunningRef.current || runStartingRef.current) return false
+      const loop = loopRef.current
+      if (!loop || loop.busy) return false
+      runWith(text, text, { attachments: meta.attachments, scope: meta.scope })
+      return true
+    },
+  })
   const [chat, setChat] = useState<ChatEntry[]>([])
   /** Past conversation restored from JSONL (read-only transcript, not fed to the model) */
   const [historicChat, setHistoricChat] = useState<ChatEntry[]>([])
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
   const [attachments, setAttachments] = useState<AttachmentMeta[]>([])
+  const [attachedSkills, setAttachedSkills] = useState<string[]>([])
   const [attachNotice, setAttachNotice] = useState<string | null>(null)
   /** data-URL previews for image attachments, keyed by path (Genspark composer thumbnails) */
   const [attachmentPreviews, setAttachmentPreviews] = useState<Record<string, string>>({})
@@ -451,8 +426,8 @@ export function AiPanel({
   // preferred = the user's chosen width (session only); panelWidth = what fits
   // the current window. Deriving the display width from the preference means a
   // transiently small window never permanently shrinks the panel.
-  const preferredWidthRef = useRef(PANEL_WIDTH_DEFAULT)
-  const [panelWidth, setPanelWidth] = useState(() => clampPanelWidth(preferredWidthRef.current))
+  const preferredWidthRef = useRef(AI_PANEL_WIDTH_DEFAULT)
+  const [panelWidth, setPanelWidth] = useState(() => clampAiPanelWidth(preferredWidthRef.current))
   const asideRef = useRef<HTMLElement>(null)
 
   // The .ai-dock wrapper owns the animated width (Excel-parity 180ms slide);
@@ -467,7 +442,7 @@ export function AiPanel({
   // Re-derive the display width on window resize (max is 60% of the window);
   // growing the window back restores the preferred width
   useEffect(() => {
-    const onResize = () => setPanelWidth(clampPanelWidth(preferredWidthRef.current))
+    const onResize = () => setPanelWidth(clampAiPanelWidth(preferredWidthRef.current))
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
@@ -477,6 +452,7 @@ export function AiPanel({
   >([])
   const logRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const ime = useImeEnterGuard()
   /** Stop following once the user scrolls up; re-attach when near the bottom */
   const stickToBottomRef = useRef(true)
   /** Current chat's projectId/chatId, set after resolve succeeds */
@@ -497,6 +473,11 @@ export function AiPanel({
   onBeforeRunRef.current = onBeforeRun
   const onPathChangeRef = useRef(onPathChange)
   onPathChangeRef.current = onPathChange
+  const onPageDraftRef = useRef(onPageDraft)
+  onPageDraftRef.current = onPageDraft
+  const pageDraftsRef = useRef<ReturnType<typeof createPageDraftBoard> | null>(null)
+  pageDraftsRef.current ??= createPageDraftBoard((draft) => onPageDraftRef.current?.(draft))
+  const pageDrafts = pageDraftsRef.current
   const onDeckProgressRef = useRef(onDeckProgress)
   onDeckProgressRef.current = onDeckProgress
   const settingsRef = useRef(settings)
@@ -521,8 +502,27 @@ export function AiPanel({
       window.removeEventListener('focus', refresh)
     }
   }, [])
+
+  // A browser-approved Genspark login landed (from this panel's sign-in button
+  // or any other surface): confirm it where the user is and retire the inline
+  // sign-in buttons — nothing else in an editor view changes visibly on login.
+  useEffect(
+    () =>
+      window.slidesApi?.onGskLoginLanded?.(() => {
+        gskLoggedInRef.current = true
+        setChat((prev) =>
+          prev.some((e) => e.loginRequired)
+            ? prev.map((e) => (e.loginRequired ? { ...e, loginRequired: false } : e))
+            : prev,
+        )
+        showToast(tGlobal('aiGskLoginOk'), 'success')
+      }),
+    [],
+  )
   const imagesRef = useRef(images)
   imagesRef.current = images
+  const attachedSkillsRef = useRef(attachedSkills)
+  attachedSkillsRef.current = attachedSkills
   const attachmentsRef = useRef(attachments)
   attachmentsRef.current = attachments
   /** attachments consumed by the most recent send — retry resends the same set */
@@ -553,6 +553,10 @@ export function AiPanel({
   >([])
   /** Last streamed text of the current turn: the only copy left when a run dies before onDone */
   const streamedTextRef = useRef('')
+  /** tokens billed so far in the in-flight run (summed across turns) */
+  const runUsageRef = useRef<AiTokenUsageView | undefined>(undefined)
+  /** tokens billed across the panel's session (the composer chip) */
+  const [sessionUsage, setSessionUsage] = useState<AiTokenUsageView | undefined>(undefined)
 
   // ── Chat history persistence ──────────────────────────────────────────────
   /** Resolve chatId and load history on first mount (AiPanel resets by key; no need to watch currentFilePath changes) */
@@ -706,11 +710,18 @@ export function AiPanel({
   const accessRef = useRef<DeckAccess | null>(null)
   /** Wall-clock start of the current run, drives the elapsed badge */
   const runStartedAtRef = useRef(0)
+  /** the same start as render state: the running work-session row counts up from it */
+  const [workSince, setWorkSince] = useState<number | null>(null)
   const historyBatchActiveRef = useRef(false)
   const inputEditedSinceRunRef = useRef(false)
   /** This run's rollback batch — carried onto the QC entry when a QC pass
       follows (mid-turn segments never show the action toolbar) */
   const runSnapshotIdRef = useRef<number | null>(null)
+  /** the last roll-back while it can still be undone: the deck it replaced and the one it left, as text to compare */
+  const rollbackUndoRef = useRef<{ before: string; after: string } | null>(null)
+  /** a revert or a reapply is on its way through the main process: the two never overlap, so
+      each one sees the deck and the pending record the other left behind */
+  const rollbackInFlightRef = useRef(false)
 
   const patchLastAssistant = (
     patch: Partial<ChatEntry> | ((last: ChatEntry) => Partial<ChatEntry>),
@@ -743,53 +754,96 @@ export function AiPanel({
     const id = await window.slidesApi.endHistoryBatch()
     if (typeof id !== 'number') return
     runSnapshotIdRef.current = id
-    patchLastAssistant({ snapshotId: id })
+    patchLastAssistant({ snapshot: id })
   }
 
   const rollback = async (snapshotId: number) => {
-    const restored = await window.slidesApi.aiSnapshotRestore(snapshotId)
-    if (!restored) {
-      // Evicted from the main-process snapshot ring — retire the dead action
-      setChat((prev) =>
-        prev.map((e) => (e.snapshotId === snapshotId ? { ...e, snapshotId: undefined } : e)),
-      )
-      return
+    if (rollbackInFlightRef.current) return
+    rollbackInFlightRef.current = true
+    try {
+      const before = deckKey(slidesRef.current)
+      const restored = await window.slidesApi.aiSnapshotRestore(snapshotId)
+      if (!restored) {
+        // Evicted from the main-process snapshot ring — retire the dead action. The deck did
+        // not move, so an earlier roll-back is still the newest undo step and stays undoable.
+        setChat((prev) =>
+          prev.map((e) => (e.snapshot === snapshotId ? { ...e, snapshot: undefined } : e)),
+        )
+        return
+      }
+      applyDeckRef.current(restored, Math.min(currentRef.current, restored.length - 1))
+      // this roll-back starts from the deck as it was, so it replaces an earlier one that could
+      // still be undone (markRolledBack settles that one's replies below)
+      rollbackUndoRef.current = { before, after: deckKey(restored) }
+      // The deck rewound to before this batch: this reply and every later one say so
+      setChat((prev) => {
+        const at = prev.findIndex((e) => e.snapshot === snapshotId)
+        return at < 0 ? prev : markRolledBack(prev, at)
+      })
+    } finally {
+      rollbackInFlightRef.current = false
     }
-    applyDeckRef.current(restored, Math.min(currentRef.current, restored.length - 1))
-    // The deck rewound to before this batch, so this and every later rollback
-    // point now describe discarded futures (ids are monotonic across batches)
-    setChat((prev) =>
-      prev.map((e) =>
-        e.snapshotId != null && e.snapshotId >= snapshotId ? { ...e, snapshotId: undefined } : e,
-      ),
-    )
   }
+
+  /** Put back the deck the last roll-back replaced: the roll-back is the newest undo step */
+  const undoRollback = async () => {
+    const pending = rollbackUndoRef.current
+    if (busy || !pending || rollbackInFlightRef.current) return
+    rollbackInFlightRef.current = true
+    try {
+      rollbackUndoRef.current = null
+      // changed since without this panel hearing of it: too late to undo from here
+      const restored =
+        deckKey(slidesRef.current) === pending.after ? await window.slidesApi.undo() : null
+      if (!restored) {
+        setChat((prev) => settleRolledBack(prev))
+        return
+      }
+      applyDeckRef.current(restored, Math.min(currentRef.current, restored.length - 1))
+      // The step undone has to be the roll-back itself. If another change landed while the call
+      // was in flight, the deck that came back is not the one the roll-back replaced: the edits
+      // are not back, so the replies keep saying they were rolled back.
+      const reapplied = deckKey(restored) === pending.before
+      setChat((prev) => (reapplied ? unmarkRolledBack(prev) : settleRolledBack(prev)))
+    } finally {
+      rollbackInFlightRef.current = false
+    }
+  }
+
+  // A roll-back stays undoable from its reply until the deck changes again. Undo in the
+  // editor takes the roll-back back as well, so the reply follows that; any other change
+  // retires the offer.
+  useEffect(() => {
+    const pending = rollbackUndoRef.current
+    if (!pending) return
+    const now = deckKey(slides)
+    if (now === pending.after) return
+    rollbackUndoRef.current = null
+    const undone = now === pending.before
+    setChat((prev) => (undone ? unmarkRolledBack(prev) : settleRolledBack(prev)))
+  }, [slides])
 
   const loopRef = useRef<AgentLoop | null>(null)
   if (!loopRef.current) {
-    // The three slides generation steps (style/planning/per-page HTML) force the high-quality model (only with the anthropic provider;
-    // other providers keep the user setting, avoiding passing nonexistent model names). Chat/fine-tuning still uses the user's configured model.
-    const SLIDES_GEN_MODEL = 'claude-opus-4-7'
-    // Return on demand a settings copy with the generation model overridden (deep copy, doesn't pollute settingsRef).
-    const settingsForGen = (): AiSettings => {
-      const cur = settingsRef.current
-      if (cur.provider !== 'anthropic') return cur
-      const ap = cur.providers.anthropic
-      return {
-        ...cur,
-        providers: { ...cur.providers, anthropic: { ...ap, model: SLIDES_GEN_MODEL } },
-      }
-    }
     // Send one LLM request, aggregating streaming deltas into complete text. Shared by in-tool per-page/planning.
     // - On timeout/user stop (signal abort) call aiStreamCancel to cancel the main-process stream, leaving no orphan requests.
-    // - useGenModel=true uses SLIDES_GEN_MODEL first; on request errors (non-timeout) automatically falls back to the
-    //   user-configured model and retries once, so generation isn't wiped out when the key lacks access to that model.
-    // errKind marks failure categories that shouldn't retry with another model (timeout/empty output/user stop)
+    // errKind marks failures a retry will not help (timeout/empty output/user stop)
     type LlmResult = {
       ok: boolean
       text?: string
       error?: string
       errKind?: 'timeout' | 'empty' | 'stopped'
+      /** the turn stopped at the output cap: `text` is cut off, or was never begun */
+      truncated?: boolean
+    }
+    type LlmRequestOptions = {
+      /** How much of the start of `user` other requests repeat word for word */
+      cachePrefixChars?: number
+      /** The model has begun to answer */
+      onStarted?: () => void
+      /** The answer so far, on every piece of it that arrives */
+      onText?: (text: string) => void
+      images?: AgentImage[]
     }
     const runLlmAttempt = (
       settings: AiSettings,
@@ -798,6 +852,7 @@ export function AiPanel({
       timeoutMs: number,
       signal?: AbortSignal,
       maxTokens?: number,
+      opts: LlmRequestOptions = {},
     ): Promise<LlmResult> =>
       new Promise((resolve) => {
         if (signal?.aborted) {
@@ -842,14 +897,25 @@ export function AiPanel({
         const unsub = window.slidesApi.onAiStream((chunk) => {
           if (chunk.requestId !== requestId) return
           armTimeout() // any chunk (including pings) proves the turn is alive
-          if (chunk.type === 'delta') buf += chunk.text ?? ''
-          else if (chunk.type === 'done')
+          // a ping can be the proxy's headers alone, sent before the model has the request
+          if (chunk.type !== 'ping') opts.onStarted?.()
+          if (chunk.type === 'delta') {
+            buf += chunk.text ?? ''
+            opts.onText?.(buf)
+          } else if (chunk.type === 'done') {
+            const truncated = chunk.stopReason === 'max_tokens' ? { truncated: true } : {}
             finish(
               buf.trim()
-                ? { ok: true, text: buf }
-                : { ok: false, text: buf, error: tGlobal('aiErrEmptyOutput'), errKind: 'empty' },
+                ? { ok: true, text: buf, ...truncated }
+                : {
+                    ok: false,
+                    text: buf,
+                    error: tGlobal('aiErrEmptyOutput'),
+                    errKind: 'empty',
+                    ...truncated,
+                  },
             )
-          else if (chunk.type === 'error')
+          } else if (chunk.type === 'error')
             finish({
               ok: false,
               error: chunk.error ?? tGlobal('aiErrUnknown'),
@@ -866,7 +932,14 @@ export function AiPanel({
             requestId,
             settings,
             system,
-            messages: [{ role: 'user', text: user }],
+            messages: [
+              {
+                role: 'user',
+                text: user,
+                ...(opts.cachePrefixChars ? { cachePrefixChars: opts.cachePrefixChars } : {}),
+                ...(opts.images?.length ? { images: opts.images } : {}),
+              },
+            ],
             ...(maxTokens ? { maxTokens } : {}),
           })
           .catch((e) =>
@@ -878,34 +951,53 @@ export function AiPanel({
             }),
           )
       })
-    const runLlmOnce = async (
+    const runLlmOnce = (
       system: string,
       user: string,
       timeoutMs = IPC_STREAM_SILENCE_TIMEOUT_MS,
-      useGenModel = true,
       signal?: AbortSignal,
       maxTokens?: number,
-    ): Promise<LlmResult> => {
-      const first = await runLlmAttempt(
-        useGenModel ? settingsForGen() : settingsRef.current,
-        system,
-        user,
-        timeoutMs,
-        signal,
-        maxTokens,
+      opts?: LlmRequestOptions,
+    ): Promise<LlmResult> =>
+      runLlmAttempt(settingsRef.current, system, user, timeoutMs, signal, maxTokens, opts)
+
+    // Fonts a generated deck may name: loaded once, then every Style Skill is settled onto them
+    // (names mapped, catalog families downloaded) before a page is measured in its fonts.
+    let fontMenu: Promise<FontOption[]> | null = null
+    const loadFontMenu = (): Promise<FontOption[]> =>
+      (fontMenu ??= Promise.all([
+        Promise.resolve(window.slidesApi.fontCatalog?.() ?? []).catch(() => []),
+        loadSystemFontFamilies(),
+      ]).then(([catalog, system]) => buildFontMenu(catalog, system)))
+    const fontMenuFor = (said: string): Promise<FontOption[]> =>
+      Promise.all([loadFontMenu(), loadSystemFontFamilies()]).then(([menu, system]) =>
+        withNamedFamilies(menu, system, said, getLang()),
       )
-      if (first.ok || !useGenModel || signal?.aborted) return first
-      // Only "request errors" fall back to the user's model for a retry; timeouts/empty output don't switch models (mostly network/output problems, switching won't help)
-      if (first.errKind) return first
-      const cur = settingsRef.current
-      if (cur.provider !== 'anthropic') return first // The gen-model override only applies with anthropic
-      if (cur.providers.anthropic?.model === SLIDES_GEN_MODEL) return first
-      return runLlmAttempt(cur, system, user, timeoutMs, signal, maxTokens)
+    const settledStyles = new Map<string, Promise<StyleFonts & { menu: FontOption[] }>>()
+    const settleStyleFonts = (style: string, deckText: string) => {
+      let settled = settledStyles.get(style)
+      if (!settled) {
+        if (settledStyles.size > 20) settledStyles.clear()
+        // The style's own text counts: a family it names that this machine has is kept
+        settled = fontMenuFor(`${deckText} ${style}`).then(async (menu) => {
+          const fonts = await prepareStyleFonts(
+            style,
+            menu,
+            scriptOfText(deckText, getLang()),
+            (family) =>
+              Promise.resolve(window.slidesApi.fontDownload?.(family)).then((r) => r?.ok === true),
+          )
+          return { ...fonts, menu }
+        })
+        settledStyles.set(style, settled)
+      }
+      return settled
     }
 
     const access: DeckAccess = {
       getSlides: () => slidesRef.current,
       getCurrent: () => currentRef.current,
+      getDeckSize: () => window.slidesApi.getSlideSize().catch(() => null),
       // A queue run names its targets explicitly; whatever is selected on the
       // canvas right now is unrelated and would only compete with them
       getSelectedIds: () => (queueRunResolverRef.current ? [] : selectedRef.current),
@@ -966,6 +1058,8 @@ export function AiPanel({
           }
         } catch (e) {
           return { ok: false, error: e instanceof Error ? e.message : String(e) }
+        } finally {
+          pageDrafts.dropWritten()
         }
       },
       regenerateSlide: async (slideIndex: number, marker: string) => {
@@ -1000,6 +1094,8 @@ export function AiPanel({
           }
         } catch (e) {
           return { ok: false, error: e instanceof Error ? e.message : String(e) }
+        } finally {
+          pageDrafts.dropWritten()
         }
       },
       askClarification: (questions: ClarifyQuestion[]) => {
@@ -1008,216 +1104,128 @@ export function AiPanel({
           setActiveClarify(questions)
         })
       },
-      isCloudPageGenEnabled: async () => {
-        // Cloud page generation runs on Genspark's own slide model and spends
-        // Genspark credits, so it is gated by the "Genspark cloud tools" toggle
-        // plus the main-process account status only — the chat provider does not
-        // gate it (search/media gate per capability, not per chat provider). A
-        // free-plan or credits-exhausted account is covered by the mid-run
-        // fallback to the local pipeline instead of disabling cloud up front.
-        const cur = settingsRef.current
-        if (!cloudToolsEnabled(cur)) return false
-        try {
-          return !!(await window.slidesApi.cloudGenStatus())?.enabled
-        } catch {
-          return false
-        }
-      },
-      // Local single-page generation (no gsk needed, e.g. BYOK): one LLM request through the
-      // app's own AI transport writes a structured JSON slide spec, and the main process builds
-      // it directly into a one-slide pptx with pptx-engine primitives — no HTML intermediate.
+      // Single-page generation: one LLM request through the app's own AI transport writes a
+      // structured JSON slide spec, and the main process builds it directly into a one-slide
+      // pptx with pptx-engine primitives.
       generatePageLocal: async (args) => {
-        const W = args.canvasW
-        const H = args.canvasH
-        const sys =
-          'You are a professional slide visual designer. Output exactly ONE JSON object describing one slide; no explanations/markdown/code fences.\n' +
-          '\n' +
-          '## Canvas\n' +
-          `${W}x${H} px, origin top-left. All x/y/w/h are integers in px. Nothing may cross the canvas edges; negative coordinates forbidden. Elements paint in array order: background/decor shapes first, then images, text last (text must never end up underneath a shape).\n` +
-          '\n' +
-          '## Format\n' +
-          '{"background":"#RRGGBB","elements":[...]}\n' +
-          'Element types:\n' +
-          '- Shape: {"type":"shape","shape":"roundRect","x":80,"y":120,"w":360,"h":200,"fill":"#RRGGBB or #RRGGBBAA (AA=alpha, 00 transparent)","stroke":{"color":"#RRGGBB","widthPt":1},"paragraphs":[...optional label text, vertically centered...]}\n' +
-          '  Allowed shape values: rect, roundRect, ellipse, triangle, rightArrow, leftArrow, upArrow, downArrow, chevron, diamond, parallelogram, trapezoid, hexagon, pentagon, pie, donut, star5, heart, cloud, line, lineArrow. line/lineArrow draw the diagonal of their box from top-left to bottom-right and need a stroke (a horizontal rule = a box with h:1).\n' +
-          '- Text: {"type":"text","x":80,"y":60,"w":800,"h":90,"valign":"top","paragraphs":[{"align":"left","lineSpacingPct":110,"spaceAfterPt":6,"bullet":false,"runs":[{"text":"...","sizePt":18,"bold":true,"italic":false,"color":"#RRGGBB","font":"Font Name"}]}]}\n' +
-          '  A paragraph may mix runs of different weight/color/size (e.g. a big number run + a small unit run in one line).\n' +
-          '- Image: {"type":"image","url":"https://...","x":660,"y":80,"w":540,"h":560} — center-cropped to fill its box (object-fit: cover).\n' +
-          '\n' +
-          '## Hard layout rules\n' +
-          '- Text boxes have ZERO inner padding: the box top-left is exactly where the first glyph starts. Size every box from its content: one line is about sizePt*1.8 px tall at lineSpacingPct 110; a CJK character is about sizePt*1.35 px wide, a Latin character about sizePt*0.7 px. Text wraps at the box width — count the wrapped lines and make the box tall enough, plus one spare line.\n' +
-          '- Text must never overflow its box or overlap other text. Keep >=8px between text and card edges, >=20px between a big title and its subtitle, >=5px between stacked text blocks in the same column — self-check every pair before output.\n' +
-          '- Font sizes in pt: big titles 32-48, subtitles 18-24, body 12-15, hero KPI numbers up to 80.\n' +
-          '- Spread content across the whole page; do not cram it into the top half leaving large blank areas; make text and images as large as the layout allows.\n' +
-          '\n' +
-          '## Visuals and assets\n' +
-          '- Photos may only use URLs from the "available images" list, at most as many image elements as URLs. With no available images, fill with typography/color blocks/shapes — never fake photos.\n' +
-          '- Icon-like decoration uses the allowed shapes only (at most 4-5 per page, strongly content-related). **Never use emoji**.\n' +
-          '- Data visuals: compose bars/rings/timelines from rect/donut/line shapes with sizes proportional to the real values from the brief.\n' +
-          '- Solid colors only (alpha allowed) — no gradients. **No placeholders of any kind**: all copy comes from the brief’s real content.\n' +
-          '\n' +
-          '## Anti-AI design rules (violation = unacceptable)\n' +
-          '- No thin vertical accent bar on the left of cards, no colored bar on top of cards, no small bar left of titles — express hierarchy with background color/font weight/size contrast.\n' +
-          '- One primary + one secondary accent color for the whole page; even when comparing multiple entities, do not give each a different color (no rainbow cards).\n' +
-          '- No decorative corner blocks/short lines; decorative elements must be consistent in position and style across the deck.\n' +
-          '- Do not turn every page into a "shape + bold subtitle + description" list; the cover must not be a flat one-line title + subtitle layout — it needs a visual anchor (large color block/geometric composition/huge number/hero image).'
-        const imgBlock = args.images.length
-          ? `\nAvailable image URLs (put them into image elements; do not invent placeholder blocks):\n${args.images.map((u, i) => `${i + 1}. ${u}`).join('\n')}`
-          : ''
-        const ctxBlock = args.context
-          ? `\n\nReference material (all real names/figures/facts come from here; do not invent):\n${args.context.slice(0, 4000)}`
-          : ''
-        const userMsg =
-          `This is the deck's unified style (this page must follow it strictly to stay consistent across pages):\n${args.style}\n\n` +
-          (args.topic ? `Deck topic: ${args.topic}\n` : '') +
-          `Deck-wide narrative Core Hook: ${args.coreHook}\n\n` +
-          `Now design page ${args.pageIndex}/${args.totalPages}.\n` +
-          `Title: ${args.title}\nLayout: ${args.layout}\nContent brief (use real data/facts): ${args.brief}${imgBlock}${ctxBlock}\n\n` +
-          "Return only this page's spec JSON."
-        // One repair round: feed the exact validation error back so the model can fix its JSON
-        let lastErr = ''
-        for (let attempt = 0; attempt < 2; attempt++) {
-          if (args.signal?.aborted) break
-          const msg =
-            attempt === 0
-              ? userMsg
-              : `${userMsg}\n\nYour previous output was rejected: ${lastErr}. Output the corrected JSON object only.`
-          // Text-heavy spec JSON can exceed the default 8192 tokens; single-page requests get a higher cap
-          const r = await runLlmOnce(sys, msg, 120000, true, args.signal, 16384)
-          if (!r.ok || !r.text) {
-            lastErr = r.error ?? tGlobal('aiErrEmptyOutput')
-            continue
-          }
-          try {
-            const res = await window.slidesApi.localGeneratePage({ specJson: r.text })
-            if (res?.ok && res.marker) return res
-            lastErr = res?.error ?? tGlobal('aiErrUnknown')
-          } catch (e) {
-            lastErr = e instanceof Error ? e.message : String(e)
-          }
+        const fonts = await settleStyleFonts(
+          args.style,
+          `${args.topic ?? ''} ${args.title} ${args.brief}`,
+        )
+        const variant = pagePromptVariant()
+        const {
+          system: sys,
+          user: userMsg,
+          sharedChars,
+        } = pageRequest({
+          ...args,
+          style: fonts.style,
+          variant,
+        })
+        const pageOp = {
+          style: fonts.style,
+          ...(args.slideSize ? { size: args.slideSize } : {}),
         }
-        return { ok: false, error: lastErr || tGlobal('aiErrUnknown') }
-      },
-      // Cloud single-page generation (gsk slide_generate): the cloud service owns HTML writing +
-      // pptx conversion; the deck-level style/outline stay local.
-      generatePageCloud: async (args) => {
+        const specFonts = (spec: string) =>
+          rewriteSpecFonts(spec, fonts.menu, fonts.body, fonts.slots)
+        const draft = createPageDraftFeed({
+          build: async (partial, have) =>
+            (await window.slidesApi.localPageDraft?.({
+              partial: specFonts(partial),
+              have,
+              fitWidthPx,
+              ...pageOp,
+            })) ?? null,
+          show: (slide) =>
+            pageDrafts.show(args.pageIndex, {
+              slide,
+              ...(args.draftAt !== undefined ? { at: args.draftAt } : {}),
+            }),
+          intervalMs: PAGE_DRAFT_INTERVAL_MS,
+        })
+        // only the first spec that builds is drawn as it arrives: a repair replaces the page whole
+        let built = false
+        let written = false
         try {
-          const briefParts = [args.brief]
-          if (args.layout) briefParts.push(`Layout intent: ${args.layout}`)
-          if (args.context)
-            briefParts.push(
-              `Reference material (all real names/figures/facts come from here; do not invent):\n${args.context.slice(0, 4000)}`,
-            )
-          const res = await window.slidesApi.cloudGeneratePage({
-            brief: briefParts.join('\n\n'),
-            title: args.title,
-            styleSkill: args.style,
-            deckContext: {
-              ...(args.topic ? { topic: args.topic } : {}),
-              core_hook: args.coreHook,
-              page_index: args.pageIndex,
-              total_pages: args.totalPages,
+          const res = await generatePage(userMsg, {
+            variant,
+            // No cap of its own: a page takes the output cap of the settings, as the style and the outline do
+            llm: (user) => {
+              if (!built) draft.restart()
+              return runLlmOnce(sys, user, 120000, args.signal, undefined, {
+                cachePrefixChars: sharedChars,
+                ...(args.onResponseStarted ? { onStarted: args.onResponseStarted } : {}),
+                ...(built ? {} : { onText: draft.push }),
+              })
             },
-            images: args.images.map((u) => ({ url: u })),
-            width: args.canvasW,
-            height: args.canvasH,
+            build: async (specJson) => {
+              const page = await window.slidesApi.localGeneratePage({
+                specJson: specFonts(specJson),
+                ...pageOp,
+                ...(args.imageAlternates ? { imageAlternates: args.imageAlternates } : {}),
+              })
+              if (page.ok && page.marker) built = true
+              return page
+            },
+            aborted: () => args.signal?.aborted === true,
+            failedRequestDelayMs: 2000,
+            emptyOutputError: tGlobal('aiErrEmptyOutput'),
+            unknownError: tGlobal('aiErrUnknown'),
           })
-          return res ?? { ok: false, error: tGlobal('aiErrUnknown') }
-        } catch (e) {
-          return { ok: false, error: e instanceof Error ? e.message : String(e) }
+          written = res.ok && !!res.marker
+          return res
+        } finally {
+          draft.close()
+          if (written) pageDrafts.written(args.pageIndex)
+          else pageDrafts.drop(args.pageIndex)
         }
       },
       // ── In-tool planning: given topic+page count, the LLM produces a structured outline (batched recursion scheduled by the skill).
       // Fixes "missing pages at the input side" at the root: the main agent doesn't hand-write dozens of pages of pages JSON.
       // In-tool independent Style Skill generation: one focused LLM call thinking only about the design system.
       generateStyleSkill: async (a) => {
-        const sys =
-          'You are a professional deck visual designer. Given the presentation topic and style preferences, produce a complete Style Skill (visual style guide). Output strictly in the structure below, only the Style Skill content, no explanations/markdown/code fences.\n\n' +
-          'Color rules (must use concrete hex values)\n' +
-          '  Main background: #hex\n' +
-          '  Per-page-type backgrounds:\n    cover: #hex\n    content: #hex\n    data: #hex\n    closing: #hex\n' +
-          '  (Background selection principles, highest priority first):\n' +
-          '   1) Style preference first: when a tone is explicit (dark theme, a brand color family, a certain texture), the background must honor it — do not fall back to a safe light color.\n' +
-          "   2) Then topic mood: serve the content's emotion and tone (serious/playful/artistic/tech/traditional); different topics should have clearly different backgrounds. Dark colors, brand colors, and saturated light colors are all legitimate choices.\n" +
-          '   3) Light neutral backgrounds are only a fallback: use only when the topic is neutral and the style expresses no clear preference.\n' +
-          '   Constraints: content pages share one background within a deck; the main background and main text color must have sufficient contrast (light text on dark, dark text on light).\n' +
-          '  Main text color: #hex\n  Primary accent: #hex\n  Secondary accent: #hex\n' +
-          '  (Iron rule: one accent color system across the whole deck — even when comparing multiple companies/products/options, do not assign each entity a different color; distinguish entities by name and typography. Never exceed the primary + secondary accents)\n' +
-          '  Card background: #hex\n  Border color: #hex\n\n' +
-          'Fonts\n  CJK title font: [font name]\n  Latin title font: [font name]\n  Body font: [font name]\n  Title size: [range]px\n  Body size: [range]px\n\n' +
-          'Layout variants per page type (list at least 2 variants each, format: variant name: description)\n' +
-          '  cover variants:\n    cover_full_image_overlay: full-bleed photo background + dark overlay, centered white title, bottom metadata bar\n    cover_split_color: two color blocks side by side (60/40)\n    cover_typography_hero: pure typography, no photo, huge title (100px+)\n    cover_dark_minimal: dark background, centered large title + a little accent color\n    cover_magazine: magazine-style title taking 60% + partial imagery\n    cover_split_image: title on the left half + hero image on the right half\n' +
-          '  content variants:\n    left_text_right_image | three_column_cards | hero_big_number | two_column_comparison | timeline_horizontal | full_image_text_overlay (give each a one-line description)\n' +
-          '  data variants:\n    kpi_cards_row: horizontal KPI cards\n    chart_with_insight: chart left + insight right\n    two_by_two_grid: 2x2 quadrants\n' +
-          '  closing variants:\n    closing_cta: centered title + contact info\n    closing_thank_you: full-bleed thank-you page\n\n' +
-          'Overall style: [one sentence describing the overall design language]'
-        const q = a.questionnaire ? `\nUser questionnaire answers: ${a.questionnaire}` : ''
-        const hint = a.styleHint ? `\nStyle preference: ${a.styleHint}` : ''
-        const userMsg = `Topic and style preferences: ${a.topic}${hint}${q}\nOutput the Style Skill.`
-        const r = await runLlmOnce(sys, userMsg, undefined, true, a.signal)
-        return r.ok && r.text
-          ? { ok: true, styleSkill: r.text.trim() }
-          : { ok: false, error: r.error ?? tGlobal('aiErrEmptyOutput') }
+        const said = `${a.topic} ${a.styleHint ?? ''} ${a.questionnaire ?? ''} ${a.context ?? ''}`
+        const { system: sys, user: userMsg } = styleRequest({
+          ...a,
+          fonts: await fontMenuFor(said),
+        })
+        // The style is a JSON object; one that does not read gets its error back once. Text
+        // that still is not one is kept as it is: a deck can be designed from a style in prose.
+        let text = ''
+        let followUp = ''
+        for (let attempt = 0; attempt < 2 && !a.signal?.aborted; attempt++) {
+          const r = await runLlmOnce(sys, userMsg + followUp, undefined, a.signal)
+          if (!r.ok || !r.text) {
+            if (text) break
+            // A request that failed outright, or whose reasoning used up the whole answer, gets
+            // one more try; a timeout or a stop does not
+            const final = r.errKind === 'timeout' || r.errKind === 'stopped'
+            if (final || attempt > 0)
+              return { ok: false, error: r.error ?? tGlobal('aiErrEmptyOutput') }
+            continue
+          }
+          text = r.text.trim()
+          const parsed = parseDeckStyle(text)
+          if (parsed.ok) break
+          followUp = pageRejectedFollowUp(parsed.error)
+        }
+        if (!text) return { ok: false, error: tGlobal('aiErrStopped') }
+        const fonts = await settleStyleFonts(text, said)
+        return { ok: true, styleSkill: fonts.style }
       },
       planDeckOutline: async (a) => {
         // style is already produced independently by generateStyleSkill; this function only outputs core_hook + per-page outlines (layout chosen per the Style Skill).
-        const sys =
-          'You are a professional deck planner. Given the confirmed design style, plan the content page by page. Output only one JSON object, no explanations/markdown/code fences.\n' +
-          'Format: {"core_hook":"...","pages":[{"title":"","type":"cover|content|data|closing","brief":"","layout":"","image_queries":[]}]}\n' +
-          '\n' +
-          '## core_hook\n' +
-          "The deck's narrative anchor: one sentence, with tension, containing a number or counter-intuitive contrast, at most 20 characters.\n" +
-          '\n' +
-          "## layout (choose from the Style Skill's per-page-type variant library; content pages within one deck must not repeat the same variant)\n" +
-          'cover: cover_typography_hero (huge pure typography) | cover_dark_minimal (dark background, centered large title) | cover_split_color (side-by-side color blocks) | cover_full_image_overlay (full-bleed photo + dark overlay) | cover_magazine (magazine-style large title + partial imagery) | cover_split_image (text left, image right)\n' +
-          'content: left_text_right_image | three_column_cards | hero_big_number | two_column_comparison | timeline_horizontal | full_image_text_overlay\n' +
-          'data: kpi_cards_row | chart_with_insight | two_by_two_grid\n' +
-          'closing: closing_cta | closing_thank_you\n' +
-          'Selection criteria: 3 parallel points → three_column_cards; a key number → hero_big_number; comparison/categories → two_column_comparison/two_by_two_grid; sequence → timeline_horizontal; image+text → left_text_right_image/full_image_text_overlay; metrics → kpi_cards_row.\n' +
-          '\n' +
-          '## brief\n' +
-          'Describe in detail what goes in each region of the layout; prefer real data/facts from the reference material, no "XX%" placeholders; cover gives main/sub titles and mood; data gives metric names + concrete values + changes.\n' +
-          '\n' +
-          '## image_queries\n' +
-          'Array: one entry per photo slot on the page. If the reference material contains ready image URLs (starting with http), use them directly; otherwise put English image-search keywords (describing a concrete scene, e.g. "summer palace kunming lake", not generic words like "park") — the system auto-searches and fills real URLs back. Travel/product/people/brand pages get images by default; give [] only when the page truly needs no photos (fill with typography/icons; never count on CSS-drawn fake images).'
-        const styleBlock = a.styleSkill
-          ? `\n[Confirmed design style Style Skill; choose layout accordingly while planning]:\n${a.styleSkill}`
-          : ''
-        const contHint = a.continueFrom
-          ? `\nThis continues the earlier plan starting at page ${a.startPage}, ${a.count} pages in total; stay narratively coherent with what came before. Core Hook: ${a.continueFrom.coreHook}. Return only these ${a.count} pages' pages (core_hook identical to before).`
-          : `\nPlan ${a.count} pages in total.`
-        const userMsg = `Topic: ${a.topic}${a.context ? `\nReference material/requirements: ${a.context}` : ''}${styleBlock}${contHint}\nOutput the JSON.`
-        // On parse failure, silently re-request once with the same args (prompt unchanged); local quote/trailing-comma fixes run first.
-        const parseOutline = (text: string) => {
-          const obj = parseOutlineJson(text)
-          if (obj) return { ok: true as const, outline: obj }
-          // Keep the native parse error for log correlation (e.g. position 671)
-          let detail = 'output is not valid JSON'
-          try {
-            JSON.parse(extractJsonObject(text))
-          } catch (e) {
-            detail = e instanceof Error ? e.message : String(e)
-          }
-          return { ok: false as const, error: 'outline JSON parse failed: ' + detail }
-        }
-        const maxAttempts = 2
-        let lastErr = tGlobal('aiErrEmptyOutput')
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          if (a.signal?.aborted) return { ok: false, error: tGlobal('aiErrStopped') }
-          const r = await runLlmOnce(sys, userMsg, undefined, true, a.signal)
-          if (!r.ok || !r.text) {
-            lastErr = r.error ?? tGlobal('aiErrEmptyOutput')
-            // Empty output/timeout doesn't burn another attempt; request-level errors may retry
-            if (r.errKind === 'timeout' || r.errKind === 'empty' || r.errKind === 'stopped') break
-            continue
-          }
-          const parsed = parseOutline(r.text)
-          if (parsed.ok) return parsed
-          lastErr = parsed.error
-        }
-        return { ok: false, error: lastErr }
+        const { system: sys, user: userMsg } = outlineRequest(a)
+        return generateOutline(userMsg, {
+          llm: (user) => runLlmOnce(sys, user, undefined, a.signal),
+          aborted: () => a.signal?.aborted === true,
+          laterBatch: a.continueFrom !== undefined,
+          emptyOutputError: tGlobal('aiErrEmptyOutput'),
+          stoppedError: tGlobal('aiErrStopped'),
+        })
       },
       fitWidthPx,
+      layoutCheckFollows: isQcEnabled,
       onProgress: (event: DeckProgressEvent) => {
         // Notify the App layer to update the canvas top progress bar
         onDeckProgressRef.current?.(event)
@@ -1278,10 +1286,31 @@ export function AiPanel({
           return prev
         })
       },
+      // An answer takes seconds; a look that stalls gives up and the search order stands
+      pickImages: async ({ title, brief, query, candidates, signal }) => {
+        if (!settingsSupportVision(settingsRef.current)) return null
+        const thumbs = await window.slidesApi.imageThumbs([...candidates]).catch(() => [])
+        // the model numbers what it is shown: `shown[n]` is the candidate picture n+1 is
+        const shown = candidates.flatMap((_, i) => (thumbs[i] ? [i] : []))
+        if (shown.length === 0) return null
+        const { system, user } = imagePickRequest({ title, brief, query, count: shown.length })
+        const r = await runLlmOnce(system, user, IMAGE_PICK_SILENCE_MS, signal, undefined, {
+          images: shown.map((i) => thumbs[i]!),
+        })
+        const picked = r.ok && r.text ? parseImagePick(r.text, shown.length) : null
+        if (!picked) return null
+        const searchAgain = picked.length ? null : parseImagePickSearch(r.text!)
+        return { suited: picked.map((n) => shown[n]!), ...(searchAgain ? { searchAgain } : {}) }
+      },
       searchImages: async (query: string, maxResults: number) => {
         try {
           const r = await window.slidesApi.imageSearch(query, maxResults)
-          return r.images.map((im) => im.imageUrl).filter(Boolean)
+          return r.images
+            .filter((im) => im.imageUrl)
+            .map((im) => ({
+              url: im.imageUrl,
+              ...(im.width && im.height ? { width: im.width, height: im.height } : {}),
+            }))
         } catch {
           return []
         }
@@ -1293,6 +1322,13 @@ export function AiPanel({
           /* fail-open */
         }
       },
+      loadSidecar: async () => {
+        try {
+          return await window.slidesApi.loadStyleSidecar()
+        } catch {
+          return null
+        }
+      },
       saveStyleTemplate: async (name, data) => {
         try {
           return await window.slidesApi.saveStyleTemplate(name, data)
@@ -1300,6 +1336,7 @@ export function AiPanel({
           return { ok: false, error: String('') }
         }
       },
+      createDocument: (request) => window.slidesApi.createDocument(request),
       listStyleTemplates: async () => {
         try {
           return await window.slidesApi.listStyleTemplates()
@@ -1316,6 +1353,16 @@ export function AiPanel({
       },
       imageGenAvailable: () =>
         imageGenerationAvailable(settingsRef.current, gskLoggedInRef.current),
+      generatePicture: {
+        // a user-key image model hands back a local file, which the page build does not read
+        available: () =>
+          imageGenerationAvailable(settingsRef.current, gskLoggedInRef.current) &&
+          !(settingsRef.current && activeMediaConfig(settingsRef.current, 'image')),
+        make: async (prompt, aspectRatio) => {
+          const r = await window.slidesApi.generateImage({ prompt, aspectRatio })
+          return r.url && /^https?:\/\//i.test(r.url) ? r.url : null
+        },
+      },
       mediaAnalysisAvailable: () =>
         mediaAnalysisAvailable(settingsRef.current, gskLoggedInRef.current),
       unreadTextAttachments: () =>
@@ -1406,6 +1453,11 @@ export function AiPanel({
           patchLastAssistant({ streaming: false })
           setChat((prev) => [...prev, { role: 'assistant', text: '', streaming: true }])
         },
+        onUsage: (usage) => {
+          runUsageRef.current = addTokenUsage(runUsageRef.current, usage)
+          setSessionUsage((prev) => addTokenUsage(prev, usage))
+          patchLastAssistant({ usage: runUsageRef.current })
+        },
         onDone: ({ text, cancelled, turnLimit, truncated }) => {
           const baseText = turnLimit
             ? [text, tGlobal('aiTurnLimit')].filter(Boolean).join('\n\n')
@@ -1470,11 +1522,14 @@ export function AiPanel({
             return next
           })
           // Signed-out failures get an inline sign-in button; detected via
-          // gsk status rather than matching the localized error text
+          // gsk status rather than matching the localized error text — but only
+          // when Genspark is the provider: a BYOK user's error (e.g. their own
+          // provider's rate limit) must not advertise a Genspark sign-in (genoffice#1948)
           void window.slidesApi
             .aiGskStatus()
             .then((status) => {
               if (status.loggedIn) return
+              if ((settingsRef.current?.provider ?? 'genspark') !== 'genspark') return
               setChat((prev) => {
                 const next = [...prev]
                 const last = next.at(-1)
@@ -1549,7 +1604,32 @@ export function AiPanel({
     // `open` dep: re-measure after expand restores a draft
   }, [input, open])
 
-  const run = () => runWith(input.trim())
+  const run = () => runWith(input.trim(), undefined, { attachSkills: true })
+
+  /** Enter while a reply runs: the draft joins the queue above the composer */
+  const enqueueDraft = () => {
+    const text = input.trim()
+    if (!text) return
+    // snapshot + consume the composer attachments exactly like a send does
+    const attachments = attachmentsRef.current
+    if (attachments.length > 0) {
+      const seen = new Set(sentAttachmentsRef.current.map((a) => a.path))
+      sentAttachmentsRef.current = [
+        ...sentAttachmentsRef.current,
+        ...attachments.filter((a) => !seen.has(a.path)),
+      ]
+      setAttachments([])
+      attachmentsRef.current = []
+    }
+    const scope =
+      selectedRef.current.length > 0
+        ? {
+            label: `${t('aiScopeSlide', { n: current + 1 })} · ${t('aiScopeSelection', { count: selectedRef.current.length })}`,
+          }
+        : undefined
+    msgQueue.enqueue(text, { attachments, scope })
+    setInput('')
+  }
 
   /** Image attachments read as base64, sent multimodally with this user message (≤5MB per image, max 20; isomorphic to docs) */
   const MAX_IMAGES_PER_MESSAGE = 20
@@ -1580,9 +1660,19 @@ export function AiPanel({
   }
 
   /** Current slide rendered at pixelRatio 1 (vision-friendly size); null when rendering fails */
+  /**
+   * A rendered picture of the slide, when sending one is safe.
+   *
+   * A screenshot is the one outbound path that no text projection can reach:
+   * the renderer tints a withheld run, it does not replace it, so the words are
+   * in the bitmap. There is no mask to put over them — a picture has no spans.
+   * So a slide that withholds anything gets no picture, and the caller says so,
+   * rather than the model receiving an image it was never shown the text of.
+   */
   const captureSlideShot = async (pageIndex: number): Promise<AgentImage | null> => {
     const slide = slidesRef.current[pageIndex]
     if (!slide) return null
+    if (!screenshotAllowed(slide)) return null
     try {
       const [png] = await renderSlidesToPngBase64([slide], imagesRef.current, 1)
       return png ? { base64: png, mime: 'image/png' } : null
@@ -1600,6 +1690,8 @@ export function AiPanel({
       scope?: AiScopeQuoteData
       /** resend of the last message: quote what it quoted */
       retry?: boolean
+      /** only the composer's own send takes the attached skills along */
+      attachSkills?: boolean
     },
   ) => {
     const loop = loopRef.current
@@ -1623,6 +1715,9 @@ export function AiPanel({
       attachmentsRef.current = []
     }
     lastAttachmentsRef.current = sentAtts
+    // skills ride with this one message only: the chips clear like attachments do
+    const sentSkills = opts?.attachSkills ? attachedSkillsRef.current : []
+    if (sentSkills.length > 0) setAttachedSkills([])
     inputEditedSinceRunRef.current = false
     instructionRef.current = instruction
     lastInstructionRef.current = instruction
@@ -1631,6 +1726,7 @@ export function AiPanel({
     runToolsRef.current = []
     streamedTextRef.current = ''
     runSnapshotIdRef.current = null
+    runUsageRef.current = undefined
     stickToBottomRef.current = true
     // Internal orchestration prompts (like generate_deck step notes) skip the chat bubble and go only to the model
     const shown = displayText ?? instruction
@@ -1651,11 +1747,13 @@ export function AiPanel({
         role: 'user',
         text: shown,
         ...(sentAtts.length > 0 ? { attachments: sentAtts } : {}),
+        ...(sentSkills.length > 0 ? { skills: sentSkills } : {}),
         ...(scope ? { scope } : {}),
       },
       { role: 'assistant', text: '', streaming: true },
     ])
     runStartedAtRef.current = Date.now()
+    setWorkSince(runStartedAtRef.current)
     setBusy(true)
     // Persist the user message (store display text + attachment metadata; loop.restore rebuilds model context on file reopen)
     persistMessage('user', shown, undefined, sentAtts, scope)
@@ -1663,12 +1761,16 @@ export function AiPanel({
       .then(async (images) => {
         // AI Beautify sends the current slide's rendering along, so the model sees what it edits;
         // the note rides on the model instruction only — the chat bubble stays the localized preset text
-        let modelInstruction = instruction
+        let modelInstruction = await withSkillBodies(instruction, sentSkills)
         if (opts?.slideShot && settingsSupportVision(settingsRef.current)) {
           const shot = await captureSlideShot(currentRef.current)
           if (shot) {
             images.push(shot)
             modelInstruction += `\n\n(Attached image: the current rendering of this slide, slideIndex ${currentRef.current}. Use it to spot visual issues the element inventory can't show.)`
+          } else {
+            // said rather than omitted: a model told nothing assumes it has the
+            // rendering and reasons about text it cannot see
+            modelInstruction += `\n\n(${NO_SCREENSHOT_NOTE})`
           }
         }
         // Clear the flag before run: loop.run sets running synchronously, leaving no re-entry window
@@ -1682,6 +1784,31 @@ export function AiPanel({
         void finishHistoryBatch().finally(() => setBusy(false))
       })
   }
+
+  /** the attached skills' full text in front of the request; a skill that vanished is skipped */
+  const withSkillBodies = async (instruction: string, names: readonly string[]) => {
+    if (names.length === 0) return instruction
+    const bodies = await Promise.all(
+      names.map(async (name) => {
+        try {
+          return { name, body: await window.slidesApi.skillText(name) }
+        } catch {
+          return null
+        }
+      }),
+    )
+    return withAttachedSkills(
+      instruction,
+      bodies.filter((b): b is { name: string; body: string } => b !== null),
+    )
+  }
+
+  const listSkillsForMenu = async () =>
+    (await window.slidesApi.skillsList()).map(({ name, description }) => ({ name, description }))
+  const toggleSkill = (name: string) =>
+    setAttachedSkills((prev) =>
+      prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name],
+    )
 
   /** One page of a queue submission — runWith's bookkeeping minus the composer and the user bubble */
   const runQueuePage = (instruction: string) =>
@@ -1699,6 +1826,7 @@ export function AiPanel({
       runToolsRef.current = []
       streamedTextRef.current = ''
       runSnapshotIdRef.current = null
+      runUsageRef.current = undefined
       stickToBottomRef.current = true
       setChat((prev) => [
         ...prev.map((e) =>
@@ -1707,6 +1835,7 @@ export function AiPanel({
         { role: 'assistant', text: '', streaming: true },
       ])
       runStartedAtRef.current = Date.now()
+      setWorkSince(runStartedAtRef.current)
       setBusy(true)
       queueRunResolverRef.current = resolve
       void Promise.resolve(onBeforeRunRef.current?.())
@@ -1797,11 +1926,11 @@ export function AiPanel({
     qcRunningRef.current = true
     const controller = new AbortController()
     qcAbortRef.current = controller
-    const capped = pages.slice(0, QC_MAX_PAGES)
     const transport = createElectronTransport(() => settingsRef.current)
-    const header = tGlobal('aiQcStart', { count: capped.length })
+    const header = tGlobal('aiQcStart', { count: pages.length })
     const lines: string[] = []
     const renderEntry = () => [header, ...lines].join('\n')
+    setWorkSince(Date.now())
     setBusy(true)
     stickToBottomRef.current = true
     // The QC entry demotes the run's reply to a mid-turn segment, whose action
@@ -1809,7 +1938,7 @@ export function AiPanel({
     // (settled in the finally below; runSnapshotIdRef keeps the id meanwhile)
     setChat((prev) => [
       ...prev.map((e, i) =>
-        i === prev.length - 1 && e.snapshotId != null ? { ...e, snapshotId: undefined } : e,
+        i === prev.length - 1 && e.snapshot != null ? { ...e, snapshot: undefined } : e,
       ),
       { role: 'assistant', text: header, streaming: true },
     ])
@@ -1819,9 +1948,15 @@ export function AiPanel({
     // A custom endpoint may claim generic OpenAI-compatible vision support but reject the
     // first image. Fall back for that page and keep the rest of this pass geometry-only.
     let forceGeometryOnly = false
+    let truncatedInARow = 0
     try {
-      for (const page of capped) {
+      for (const page of pages) {
         if (controller.signal.aborted) break
+        if (truncatedInARow >= QC_MAX_TRUNCATED_IN_A_ROW) {
+          lines.push(tGlobal('aiQcPageSkipped', { n: page + 1 }))
+          patchLastAssistant({ text: renderEntry() })
+          continue
+        }
         const useScreenshot = !forceGeometryOnly && settingsSupportVision(settingsRef.current)
         const shot = useScreenshot ? await captureSlideShot(page) : null
         if (useScreenshot && !shot) {
@@ -1850,7 +1985,11 @@ export function AiPanel({
         }
         const batchId = batchOpened ? await window.slidesApi.endHistoryBatch() : null
         if (controller.signal.aborted) break
-        if (result.error) {
+        truncatedInARow = qcGaveNoVerdict(result) ? truncatedInARow + 1 : 0
+        if (qcGaveNoVerdict(result)) {
+          console.warn(`[slides-qc] page ${page + 1} skipped: the check ended at the output cap`)
+          lines.push(tGlobal('aiQcPageSkipped', { n: page + 1 }))
+        } else if (result.error) {
           // QC is optional polish. Keep provider/network details in diagnostics instead of
           // exposing a noisy raw API error in the completed generation transcript.
           console.warn(`[slides-qc] page ${page + 1} skipped:`, result.error)
@@ -1875,9 +2014,6 @@ export function AiPanel({
         }
         patchLastAssistant({ text: renderEntry() })
       }
-      if (pages.length > capped.length) {
-        lines.push(tGlobal('aiQcCapped', { count: pages.length - capped.length }))
-      }
       if (controller.signal.aborted) lines.push(tGlobal('aiQcStopped'))
     } finally {
       qcRunningRef.current = false
@@ -1886,7 +2022,7 @@ export function AiPanel({
       patchLastAssistant({
         streaming: false,
         text: finalText,
-        snapshotId: runSnapshotIdRef.current ?? qcSnapshotId ?? undefined,
+        snapshot: runSnapshotIdRef.current ?? qcSnapshotId ?? undefined,
       })
       persistMessage('assistant', finalText)
       setBusy(false)
@@ -1902,6 +2038,7 @@ export function AiPanel({
   }
 
   const cancel = () => {
+    msgQueue.hold()
     dismissClarify()
     qcAbortRef.current?.abort()
     loopRef.current?.cancel()
@@ -1917,10 +2054,12 @@ export function AiPanel({
     })
 
   const newChat = () => {
+    msgQueue.clear()
     dismissClarify()
     qcAbortRef.current?.abort()
     loopRef.current?.reset()
     setBusy(false)
+    rollbackUndoRef.current = null
     setChat([])
     // Same as docs (#195): the restored transcript is painted above the live
     // turn, so it must clear too — otherwise the old conversation survives.
@@ -1932,6 +2071,7 @@ export function AiPanel({
     // Unsent composer attachments would otherwise ride into the next chat's
     // file context (availableAttachments merges sent + live), mirroring docs.
     setAttachments([])
+    setAttachedSkills([])
     setAttachNotice(null)
     sentAttachmentsRef.current = []
     readAttachmentPathsRef.current.clear()
@@ -1999,7 +2139,7 @@ export function AiPanel({
     document.body.style.cursor = 'col-resize'
     document.body.style.userSelect = 'none'
     const onMove = (ev: PointerEvent) => {
-      const w = clampPanelWidth(aiPanelWidthAtPointer(ev.clientX))
+      const w = clampAiPanelWidth(aiPanelWidthAtPointer(ev.clientX))
       preferredWidthRef.current = w
       setPanelWidth(w)
     }
@@ -2027,6 +2167,7 @@ export function AiPanel({
 
   // collapsed: rail only — after all hooks, so the instance and its state survive
   if (!open) {
+    if (hideRail) return null
     return (
       <button
         className="ai-rail"
@@ -2038,6 +2179,9 @@ export function AiPanel({
       </button>
     )
   }
+
+  // which assistant rounds share one work-session row (one pass over the transcript)
+  const workPlan = planWorkSessions(chat)
 
   return (
     <aside
@@ -2107,7 +2251,20 @@ export function AiPanel({
                 {entry.role === 'user' && entry.attachments && entry.attachments.length > 0 && (
                   <SentAttachments atts={entry.attachments} previews={attachmentPreviews} />
                 )}
-                {entry.tools && entry.tools.length > 0 && <ToolChipList tools={entry.tools} />}
+                {entry.role === 'user' && entry.skills && (
+                  <AiSkillChips lang={lang} names={entry.skills} />
+                )}
+                {entry.tools && entry.tools.length > 0 && (
+                  <AiWorkSession
+                    steps={entry.tools}
+                    running={false}
+                    since={null}
+                    workingLabel={t('aiGroupWorking')}
+                    doneLabel={t('aiWorkedSteps', { n: entry.tools.length })}
+                    hasDetail={toolHasDetail}
+                    renderDetail={renderToolDetail}
+                  />
+                )}
                 {entry.text && (
                   <div dir="auto">
                     <Markdown text={entry.text} />
@@ -2145,15 +2302,6 @@ export function AiPanel({
           </div>
         )}
         {chat.map((entry, i) => {
-          if (
-            entry.role === 'assistant' &&
-            !entry.text &&
-            !entry.streaming &&
-            !entry.error &&
-            !entry.tools?.length
-          ) {
-            return null
-          }
           const isLast = i === chat.length - 1
           // Action row appears once per completed reply: on the turn's final segment only
           // (mid-turn segments have a following assistant entry; the live turn ends when !busy)
@@ -2164,7 +2312,36 @@ export function AiPanel({
             !entry.streaming &&
             turnEnded &&
             // edits-only turns have no text but still carry the rollback point
-            (!!(entry.text || entry.error) || entry.snapshotId != null)
+            (!!(entry.text || entry.error) || entry.snapshot != null || !!entry.rolledBack)
+          // Rounds with no prose between them share one work session, drawn by the first
+          const sessionSpan = workPlan.owners.get(i)
+          const inSession = sessionSpan !== undefined || workPlan.absorbed.has(i)
+          const sessionSteps = sessionSpan?.flatMap((j) => chat[j]?.tools ?? [])
+          // still working while the live turn's tail is part of this session (a step
+          // is running, or the model is deciding the next one)
+          const sessionRunning =
+            busy && sessionSpan !== undefined && sessionSpan.at(-1) === chat.length - 1
+          // the request's token total shows once, at the end of its reply's action row, after
+          // the run ends (earlier rounds only hold running subtotals of the same figure)
+          const showUsage = entry.role === 'assistant' && !!entry.usage && turnEnded
+          // the session row carries the running state for its rounds
+          const showTyping =
+            entry.role === 'assistant' && !entry.text && !!entry.streaming && !inSession
+          const hasClarify = clarifyAnswers.some((c) => c.afterIdx === i)
+          if (
+            entry.role === 'assistant' &&
+            !entry.text &&
+            !entry.error &&
+            !sessionSteps &&
+            !showTyping &&
+            !showUsage &&
+            !showToolbar &&
+            !entry.loginRequired &&
+            !entry.deckProgress &&
+            !hasClarify
+          ) {
+            return null
+          }
           return (
             <div
               key={i}
@@ -2174,20 +2351,37 @@ export function AiPanel({
               {entry.role === 'user' && entry.attachments && entry.attachments.length > 0 && (
                 <SentAttachments atts={entry.attachments} previews={attachmentPreviews} />
               )}
-              {entry.role === 'assistant' && !entry.text && entry.streaming ? (
+              {entry.role === 'user' && entry.skills && (
+                <AiSkillChips lang={lang} names={entry.skills} />
+              )}
+              {showTyping ? (
                 <span className="ai-typing-row">
                   <AiTypingIndicator
-                    label={entry.tools?.length ? t('aiContinuing') : t('aiThinking')}
+                    label={chat[i - 1]?.role === 'assistant' ? t('aiContinuing') : t('aiThinking')}
                   />
                 </span>
               ) : entry.role === 'assistant' ? (
-                <div dir="auto">
-                  <Markdown text={entry.text} />
-                </div>
+                entry.text && (
+                  <div dir="auto">
+                    <Markdown text={entry.text} />
+                  </div>
+                )
               ) : (
                 <span dir="auto">{entry.text}</span>
               )}
-              {entry.tools && entry.tools.length > 0 && <ToolChipList tools={entry.tools} />}
+              {sessionSteps && (
+                <AiWorkSession
+                  steps={sessionSteps}
+                  running={sessionRunning}
+                  since={sessionRunning ? workSince : null}
+                  workingLabel={t('aiGroupWorking')}
+                  doneLabel={t('aiWorkedSteps', {
+                    n: sessionSteps.filter((step) => !step.running).length,
+                  })}
+                  hasDetail={toolHasDetail}
+                  renderDetail={renderToolDetail}
+                />
+              )}
               {entry.error && (
                 <div className="ai-msg-error">{t('aiMsgError', { error: entry.error })}</div>
               )}
@@ -2197,7 +2391,8 @@ export function AiPanel({
                 </button>
               )}
               {entry.deckProgress && <DeckProgressCard progress={entry.deckProgress} />}
-              {showToolbar && (
+              {/* reply footer: actions lead, the request's token total rests at the far end */}
+              {(showToolbar || showUsage) && (
                 <div className="ai-msg-toolbar">
                   {entry.text && (
                     <button
@@ -2220,7 +2415,13 @@ export function AiPanel({
                           <polyline points="20 6 9 17 4 12" />
                         </svg>
                       ) : (
-                        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                        <svg
+                          className="ai-copy-glyph"
+                          width="18"
+                          height="18"
+                          viewBox="0 0 20 20"
+                          fill="none"
+                        >
                           <path
                             d="M14.6113 5.34253C16.0608 5.3428 17.2363 6.518 17.2363 7.96753V15.5066C17.2361 16.956 16.0607 18.1313 14.6113 18.1316H7.07227C5.62267 18.1316 4.44751 16.9561 4.44727 15.5066V7.96753C4.44732 6.51783 5.62255 5.34253 7.07227 5.34253H14.6113ZM7.07227 6.59253C6.31291 6.59253 5.69732 7.20819 5.69727 7.96753V15.5066C5.69751 16.2658 6.31302 16.8816 7.07227 16.8816H14.6113C15.3703 16.8813 15.9861 16.2656 15.9863 15.5066V7.96753C15.9863 7.20835 15.3705 6.5928 14.6113 6.59253H7.07227ZM10.0176 2.8689C10.3626 2.86905 10.6426 3.14882 10.6426 3.4939C10.6425 3.83888 10.3626 4.11874 10.0176 4.1189H4.59961C3.84022 4.1189 3.22461 4.73451 3.22461 5.4939V11.324C3.22433 11.6689 2.94461 11.949 2.59961 11.949C2.25461 11.949 1.97489 11.6689 1.97461 11.324V5.4939C1.97461 4.04415 3.14987 2.8689 4.59961 2.8689H10.0176Z"
                             fill="currentColor"
@@ -2229,42 +2430,47 @@ export function AiPanel({
                       )}
                     </button>
                   )}
-                  {isLast && !busy && lastInstructionRef.current && (
+                  {showToolbar && isLast && !busy && lastInstructionRef.current && (
                     <button
                       className="ai-msg-tool-btn"
                       onClick={retry}
                       aria-label={t('aiRegenerate')}
                       data-tip={t('aiRegenerate')}
                     >
-                      {/* 24-canvas glyph at 18px (near-full-bleed paths, sized for optical
-                          parity with the copy icon): stroke 1.5 paints 1.125px (1:16) */}
-                      <svg
-                        style={{ width: 18, height: 18 }}
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden
-                      >
-                        <path d="M3.68881 9.85339C4.1791 8.0054 5.28205 6.30704 6.9459 5.09101C10.8046 2.27085 16.2188 3.11279 19.0389 6.97147C19.7242 7.90904 20.1932 8.93842 20.4553 10.0001" />
-                        <path d="M2.00452 8.46411L2.87229 10.7059C2.96814 10.9535 3.24658 11.0765 3.4942 10.9807L5.73594 10.1129" />
-                        <path d="M20.3308 14.4908C19.8405 16.3388 18.7376 18.0372 17.0738 19.2532C13.215 22.0734 7.80083 21.2314 4.98071 17.3728C4.22167 16.3342 3.72792 15.183 3.48686 13.9999" />
-                        <path d="M22.0151 15.8801L21.1474 13.6384C21.0515 13.3908 20.7731 13.2677 20.5255 13.3636L18.2837 14.2314" />
-                      </svg>
+                      <GensparkRetryIcon />
                     </button>
                   )}
-                  {entry.snapshotId != null && (
+                  {entry.rolledBack && !entry.rollbackUndo && (
+                    <>
+                      <span className="ai-rollback-sep" aria-hidden />
+                      <AiRolledBackNote label={t('aiRolledBack')} />
+                    </>
+                  )}
+                  {entry.rollbackUndo && (
+                    <>
+                      <span className="ai-rollback-sep" aria-hidden />
+                      <AiRollbackButton
+                        reapply
+                        label={t('aiRollbackUndo')}
+                        disabled={busy}
+                        onClick={() => void undoRollback()}
+                      />
+                    </>
+                  )}
+                  {entry.snapshot != null && !entry.rolledBack && (
                     <>
                       {/* hairline between reply actions (icons) and the document action (icon+label);
                           CSS shows it only when an icon button actually precedes it */}
                       <span className="ai-rollback-sep" aria-hidden />
-                      <RollbackButton
+                      <AiRollbackButton
+                        label={t('aiRollback')}
                         disabled={busy}
-                        onClick={() => void rollback(entry.snapshotId!)}
+                        onClick={() => void rollback(entry.snapshot!)}
                       />
                     </>
+                  )}
+                  {showUsage && entry.usage && (
+                    <AiUsageChip usage={entry.usage} conversation={sessionUsage} lang={lang} />
                   )}
                 </div>
               )}
@@ -2327,6 +2533,17 @@ export function AiPanel({
           )}
           {attachNotice && <div className="ai-attach-notice">{attachNotice}</div>}
           <div className="ai-input-box">
+            <AiQueueStrip
+              items={msgQueue.queued}
+              labels={AI_QUEUE_LABELS[lang]}
+              onUpdate={msgQueue.update}
+              onRemove={msgQueue.remove}
+              onClear={msgQueue.clear}
+              paused={msgQueue.paused}
+              onTogglePause={msgQueue.togglePaused}
+              onMove={msgQueue.move}
+            />
+            <AiSkillChips lang={lang} names={attachedSkills} onRemove={toggleSkill} />
             {attachments.length > 0 && (
               <div className="ai-attachments" onScroll={onAttachmentsScroll}>
                 {attachments.map((a) =>
@@ -2393,15 +2610,23 @@ export function AiPanel({
               spellCheck={spellcheck}
               data-slides-ai-input="true"
               data-deck-undo-ready={!busy && !inputEditedSinceRunRef.current ? 'true' : 'false'}
-              placeholder={t(deckEmpty ? 'aiInputPlaceholderGen' : 'aiInputPlaceholder')}
+              placeholder={
+                busy
+                  ? AI_QUEUE_LABELS[lang].queuePlaceholder
+                  : t(deckEmpty ? 'aiInputPlaceholderGen' : 'aiInputPlaceholder')
+              }
               onChange={(e) => {
                 inputEditedSinceRunRef.current = true
                 setInput(e.target.value)
               }}
+              onCompositionStart={ime.handleCompositionStart}
+              onCompositionEnd={ime.handleCompositionEnd}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
-                  run()
+                  if (ime.isImeConfirm(e.nativeEvent)) return
+                  if (busy) enqueueDraft()
+                  else run()
                 } else if (e.key === 'Escape' && busy) {
                   e.preventDefault()
                   cancel()
@@ -2416,14 +2641,15 @@ export function AiPanel({
               rows={1}
             />
             <div className="ai-input-footer">
-              <button
-                className="ai-attach-btn"
-                onClick={pickAttachments}
-                data-tip={t('aiAttachTitle')}
-                aria-label={t('aiAttachTitle')}
-              >
-                <img src={attachIcon} alt="" aria-hidden />
-              </button>
+              <AiSkillsMenu
+                lang={lang}
+                listSkills={listSkillsForMenu}
+                selected={attachedSkills}
+                onToggle={toggleSkill}
+                onAddFile={() => void pickAttachments()}
+                onManage={() => void window.slidesApi.openSkillsSettings?.().catch(() => {})}
+              />
+              <AiModelPicker bridge={MODEL_BRIDGE} lang={lang} />
               {busy ? (
                 <button
                   className="ai-send-btn ai-stop-btn"
@@ -2431,7 +2657,7 @@ export function AiPanel({
                   data-tip={t('aiStopGeneration')}
                   aria-label={t('aiStop')}
                 >
-                  <img src={sendStop} alt="" aria-hidden />
+                  <IconComposerStop />
                 </button>
               ) : (
                 <button
@@ -2441,7 +2667,7 @@ export function AiPanel({
                   data-tip={t('aiSend')}
                   aria-label={t('aiSend')}
                 >
-                  <img src={input.trim() ? sendEnterOn : sendEnterOff} alt="" aria-hidden />
+                  <IconComposerEnter />
                 </button>
               )}
             </div>
@@ -2494,6 +2720,20 @@ function renderLineWithLinks(line: string, keyPrefix: string): React.ReactNode {
   }
   if (last < line.length) parts.push(line.slice(last))
   return parts
+}
+
+/** a finished step opens when it left text output or structured display data */
+function toolHasDetail(tool: ToolActivity): boolean {
+  return !!(
+    tool.output ||
+    tool.display?.items?.length ||
+    (tool.display?.kind === 'text' && tool.display.text)
+  )
+}
+
+/** an opened step shows the deck's own output panel (images, slide lists, text) */
+function renderToolDetail(tool: ToolActivity): React.JSX.Element {
+  return <ToolOutputPanel name={tool.name} output={tool.output ?? ''} display={tool.display} />
 }
 
 /** Tool output panel: prefer display side-channel data, falling back to name-based inference + output text */
@@ -2587,173 +2827,13 @@ function ImageThumb({ url, title }: { url: string; title?: string }) {
       onClick={() => openExternal(url)}
       data-tip={title ?? url}
     >
-      <img src={url} alt={title ?? ''} loading="lazy" onError={() => setHidden(true)} />
+      <img
+        src={generatedImageDisplayUrl(url)}
+        alt={title ?? ''}
+        loading="lazy"
+        onError={() => setHidden(true)}
+      />
     </button>
-  )
-}
-
-/** Step-row status icons (timeline glyphs: 14px in a 20px slot, 1.6 stroke) */
-function StepIcon({ status }: { status: 'running' | 'done' | 'error' }) {
-  if (status === 'running') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <path d="M6.5 3.5h11M6.5 20.5h11M8 3.5v3.2c0 2.6 4 4.2 4 5.3 0 1.1 4 2.7 4 5.3v3.2M16 3.5v3.2c0 2.6-4 4.2-4 5.3 0 1.1-4 2.7-4 5.3v3.2" />
-      </svg>
-    )
-  }
-  if (status === 'error') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <circle cx="12" cy="12" r="9" />
-        <path d="m9.2 9.2 5.6 5.6M14.8 9.2l-5.6 5.6" />
-      </svg>
-    )
-  }
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <circle cx="12" cy="12" r="9" />
-      <path d="m8.5 12.4 2.4 2.4 4.6-5" />
-    </svg>
-  )
-}
-
-/** Quiet roll-back action in the message toolbar: restores the deck to before the run's edits */
-function RollbackButton({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
-  const { t: tr } = useI18n()
-  return (
-    <button type="button" className="ai-rollback-btn" disabled={disabled} onClick={onClick}>
-      {/* 24-canvas glyph at 18px (optical parity with the toolbar icons): stroke 1.5 paints 1.125px (1:16) */}
-      <svg
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <path d="M5.91026 4L2.5 7.14791L5.91026 10.8205" />
-        <path d="M3.96154 7.41028H15.1636C18.5169 7.41028 21.3646 10.1484 21.4953 13.5C21.6334 17.0416 18.707 20.0769 15.1636 20.0769H6.88384" />
-      </svg>
-      {tr('aiRollback')}
-    </button>
-  )
-}
-
-/** Tool activity group: a single quiet summary row
- *  that auto-opens while tools run, auto-collapses into "Worked · N steps" when they finish,
- *  and a manual toggle that always wins. Rows inside are step rows with 1px connectors. */
-function ToolChipList({ tools }: { tools: ToolActivity[] }) {
-  const { t: tr } = useI18n()
-  const [expanded, setExpanded] = useState<Set<number>>(new Set())
-  const [userOpen, setUserOpen] = useState<boolean | null>(null)
-
-  const toggle = useCallback((j: number) => {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(j)) next.delete(j)
-      else next.add(j)
-      return next
-    })
-  }, [])
-
-  const anyRunning = tools.some((tool) => tool.running)
-  const open = userOpen ?? anyRunning
-  const label = anyRunning ? tr('aiGroupWorking') : tr('aiWorkedSteps', { n: tools.length })
-
-  return (
-    <div className="ai-work-group">
-      <button
-        type="button"
-        className={`ai-work-group-summary${anyRunning ? ' running' : ''}`}
-        aria-expanded={open}
-        onClick={() => setUserOpen(!open)}
-      >
-        {anyRunning && !open && <span className="ai-tool-chip-spinner" aria-hidden />}
-        <span className="ai-work-group-label">{label}</span>
-        <span className={`ai-tool-chip-caret${open ? ' open' : ''}`} aria-hidden>
-          ›
-        </span>
-      </button>
-      <div className={`ai-work-group-body${open ? ' open' : ''}`}>
-        <div className="ai-work-group-body-inner">
-          {tools.map((tool, j) => {
-            const hasDisplayData = !!(
-              tool.display?.items?.length ||
-              (tool.display?.kind === 'text' && tool.display.text)
-            )
-            const hasOutput = !tool.running && (!!tool.output || hasDisplayData)
-            const isOpen = expanded.has(j)
-            const stepStatus = tool.running ? 'running' : tool.isError ? 'error' : 'done'
-            return (
-              <div key={j} className="ai-step-row">
-                <span className={`ai-step-icon ${stepStatus}`} aria-hidden>
-                  <StepIcon status={stepStatus} />
-                </span>
-                <div className="ai-step-content">
-                  {hasOutput ? (
-                    <button
-                      type="button"
-                      className="ai-step-title clickable"
-                      data-tip={tool.name}
-                      aria-expanded={isOpen}
-                      onClick={() => toggle(j)}
-                    >
-                      {tool.summary}
-                    </button>
-                  ) : (
-                    <span className="ai-step-title" data-tip={tool.name}>
-                      {tool.summary}
-                    </span>
-                  )}
-                  {hasOutput && isOpen && (
-                    <div className="ai-step-detail">
-                      <ToolOutputPanel
-                        name={tool.name}
-                        output={tool.output ?? ''}
-                        display={tool.display}
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-    </div>
   )
 }
 

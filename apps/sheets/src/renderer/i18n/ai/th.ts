@@ -5,6 +5,7 @@ export const th = {
   aiEmptyBuildTitle: 'ให้ AI สร้างเวิร์กบุ๊กนี้ให้คุณ',
   aiEmptyBuildBody: 'อธิบายตาราง ข้อมูล หรือแผนภูมิที่ต้องการ แล้ว AI จะสร้างให้ทันที',
   aiGskLoginBtn: 'ลงชื่อเข้าใช้ Genspark',
+  aiGskLoginOk: 'ลงชื่อเข้าใช้ Genspark แล้ว',
   aiUndelivered: 'ส่งไม่สำเร็จ',
   aiRetry: 'ลองอีกครั้ง',
   aiOpenAssistant: 'เปิดผู้ช่วย AI',
@@ -18,7 +19,7 @@ export const th = {
   aiSetUp: 'ตั้งค่า AI',
   aiNewChat: 'การสนทนาใหม่',
   aiCollapsePanel: 'ยุบแผง AI',
-  aiHistorySep: '—— การสนทนาก่อนหน้า ——',
+  aiHistorySep: 'การสนทนาก่อนหน้า',
   aiEmptyTitle: 'ถาม AI เกี่ยวกับเวิร์กบุ๊กนี้',
   aiEmptyBodyLine1: 'อธิบายการเปลี่ยนแปลงที่ต้องการ หรือถามเกี่ยวกับข้อมูล',
   aiThinkingAria: 'กำลังคิด',
@@ -61,6 +62,8 @@ export const th = {
   aiUnknownError: 'ข้อผิดพลาดที่ไม่รู้จัก',
   aiTimeoutError:
     'คำขอ AI หมดเวลา: เครือข่ายไม่ตอบสนอง จึงหยุดการทำงาน โปรดตรวจสอบการเชื่อมต่อแล้วลองใหม่',
+  aiRegionError:
+    'ผู้ให้บริการของโมเดลนี้ไม่ให้บริการในภูมิภาคปัจจุบันของคุณ — โปรดเลือกโมเดลอื่นหรือเปลี่ยนเครือข่าย',
   aiOverloadedError: 'บริการ AI มีผู้ใช้งานจำนวนมากในขณะนี้ โปรดลองอีกครั้งในอีกสักครู่',
   aiNetworkError:
     'เครือข่ายมีปัญหา ไม่สามารถเชื่อมต่อบริการ AI ได้ โปรดตรวจสอบการเชื่อมต่อแล้วลองใหม่',

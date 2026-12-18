@@ -12,8 +12,10 @@ import {
 } from '@genoffice/xlsx-gateway/domain/cell-address'
 import type { CellScalar } from '@genoffice/xlsx-gateway/domain/workbook.types'
 import { isSheetRemoved, journalEntriesInRange } from '../edit-journal'
+import { withCanonicalNumbers } from '../number-separators'
 import { createRangeAggregator, type RangeAggregate } from './aggregate'
-import type { WorkbookReadContext } from './workbook-readers'
+import { redactionsOf, type WorkbookReadContext } from './workbook-readers'
+import { countWithheldIn } from './redact'
 
 interface ConstantFill {
   readonly startRow: number
@@ -269,6 +271,7 @@ export async function aggregateWorkbookRange(
       }
     }
     const worksheet = workbook?.getSheetBySheetId(sheet.id)
+    const redactions = redactionsOf(ctx)
     let counted = 0
     for (const [address, cell] of Object.entries(sheet.cells)) {
       const position = parseAddress(address)
@@ -280,12 +283,19 @@ export async function aggregateWorkbookRange(
       ) {
         continue
       }
+      if (redactions.labelAt(sheet.id, position.row, position.column) !== null) {
+        // Counted, never summed: see addWithheld in ./aggregate.
+        aggregator.addWithheld(1)
+        counted += 1
+        continue
+      }
       let value = cell.value
       // The in-memory model stores value:null for formula cells; the computed
       // value lives in Univer's formula engine — backfill like find_cells.
       if (cell.formula && value === null && worksheet) {
         try {
-          value = (worksheet.getRange(address).getValue() as CellScalar) ?? null
+          value =
+            withCanonicalNumbers(() => worksheet.getRange(address).getValue() as CellScalar) ?? null
         } catch {
           /* fail-open: count the cell as empty */
         }
@@ -298,6 +308,7 @@ export async function aggregateWorkbookRange(
   }
   const sheetId = sheetIdArg ?? activeSheetId
   if (!sheetId) return { ok: false, error: 'No workbook is open.' }
+  const redactions = redactionsOf(ctx)
   if (isSheetRemoved(state.editJournal, sheetId)) {
     return { ok: false, error: `Unknown sheet: ${sheetId}` }
   }
@@ -354,8 +365,10 @@ export async function aggregateWorkbookRange(
     if (entry.formula && value === null && worksheet) {
       try {
         value =
-          (worksheet.getRange(formatAddress(entry.row, entry.column)).getValue() as CellScalar) ??
-          null
+          withCanonicalNumbers(
+            () =>
+              worksheet.getRange(formatAddress(entry.row, entry.column)).getValue() as CellScalar,
+          ) ?? null
       } catch {
         /* fail-open: count the cell as empty */
       }
@@ -426,6 +439,11 @@ export async function aggregateWorkbookRange(
         ) {
           continue
         }
+        if (redactions.labelAt(sheetId, cell.row, cell.column) !== null) {
+          aggregator.addWithheld(1)
+          counted += 1
+          continue
+        }
         aggregator.add(cell.value)
         counted += 1
       }
@@ -433,10 +451,16 @@ export async function aggregateWorkbookRange(
   }
   // Fills and journal values land after the reads so file-hidden rows are known.
   const fillOverrideCounts = new Map<FillSegment, number>()
+  // overrides on withheld cells, separately: only those shrink the withheld share
+  const withheldOverrideCounts = new Map<FillSegment, number>()
   for (const entry of journalValues.values()) {
     if (hiddenRows.has(entry.row)) continue
     const segment = fillSegmentAt(fillBands, entry.row, entry.column)
-    if (segment) fillOverrideCounts.set(segment, (fillOverrideCounts.get(segment) ?? 0) + 1)
+    if (!segment) continue
+    fillOverrideCounts.set(segment, (fillOverrideCounts.get(segment) ?? 0) + 1)
+    if (redactions.labelAt(sheetId, entry.row, entry.column) !== null) {
+      withheldOverrideCounts.set(segment, (withheldOverrideCounts.get(segment) ?? 0) + 1)
+    }
   }
   for (const band of fillBands) {
     let rowCount = band.endRow - band.startRow + 1
@@ -445,12 +469,31 @@ export async function aggregateWorkbookRange(
       const repetitions =
         rowCount * (segment.endColumn - segment.startColumn + 1) -
         (fillOverrideCounts.get(segment) ?? 0)
-      aggregator.addRepeated(segment.value, repetitions)
+      // A fill band is one value repeated over a rectangle, so the withheld
+      // share is the area intersection rather than a per-cell lookup. The
+      // repetition count is what would otherwise add the reader's own value
+      // into the sum once per row — exactly the leak addWithheld exists to stop.
+      const withheldHere = Math.min(
+        repetitions,
+        countWithheldIn(redactions.marksFor(sheetId), {
+          startRow: Math.max(band.startRow, clamped.startRow),
+          endRow: Math.min(band.endRow, clamped.endRow),
+          startColumn: Math.max(segment.startColumn, clamped.startColumn),
+          endColumn: Math.min(segment.endColumn, clamped.endColumn),
+        }) - (withheldOverrideCounts.get(segment) ?? 0),
+      )
+      aggregator.addWithheld(Math.max(0, withheldHere))
+      aggregator.addRepeated(segment.value, repetitions - Math.max(0, withheldHere))
       counted += repetitions
     }
   }
-  for (const { row, value } of journalValues.values()) {
+  for (const { row, column, value } of journalValues.values()) {
     if (hiddenRows.has(row)) continue
+    if (redactions.labelAt(sheetId, row, column) !== null) {
+      aggregator.addWithheld(1)
+      counted += 1
+      continue
+    }
     aggregator.add(value)
     counted += 1
   }

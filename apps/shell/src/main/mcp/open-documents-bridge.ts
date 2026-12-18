@@ -8,7 +8,7 @@ import type { SheetsControl } from './tools/sheets-tools'
 import type { EditorFamily } from './tools/formats'
 
 /**
- * The shell's implementation of the `open_documents` control: the three actions
+ * The shell's implementation of the `open_documents` control: the four actions
  * over the tab-manager plus each family's own bridge, so an MCP agent reaches
  * the documents the *user* has open (the bridges are addressed by webContents
  * id, so they do not care who opened the tab).
@@ -38,6 +38,13 @@ export interface OpenDocumentsBridgeDeps {
     save: (contents: WebContents, filePath: string) => Promise<void>
     /** release assets staged next to the document but never written into it */
     discard: (contents: WebContents) => Promise<void>
+  }
+  /** whiteboard: the live board as an object list, and a dialog-free save */
+  whiteboard?: {
+    read: (contents: WebContents) => Promise<unknown>
+    save: (contents: WebContents, filePath: string) => Promise<void>
+    /** drop the crash-recovery copy of edits a discard close gives up */
+    discard?: (contents: WebContents) => Promise<void>
   }
   /** html: same three, its own renderer protocol */
   html?: {
@@ -139,6 +146,11 @@ export function createOpenDocumentsControl(deps: OpenDocumentsBridgeDeps): OpenD
         await deps.html.save(requireContents(tab, deps), filePath)
         return
       }
+      case 'whiteboard': {
+        if (!deps.whiteboard) throw new Error('the whiteboard editor is unavailable in this build')
+        await deps.whiteboard.save(requireContents(tab, deps), filePath)
+        return
+      }
       case 'pdf':
         throw new Error('a PDF cannot be saved through this tool: the pdf app is a viewer')
       default:
@@ -166,6 +178,9 @@ export function createOpenDocumentsControl(deps: OpenDocumentsBridgeDeps): OpenD
       case 'html':
         if (!deps.html) throw new Error('the HTML editor is unavailable in this build')
         return deps.html.read(requireContents(tab, deps))
+      case 'whiteboard':
+        if (!deps.whiteboard) throw new Error('the whiteboard editor is unavailable in this build')
+        return deps.whiteboard.read(requireContents(tab, deps))
       default:
         throw new Error(`cannot read a ${tab.kind} tab`)
     }
@@ -185,6 +200,8 @@ export function createOpenDocumentsControl(deps: OpenDocumentsBridgeDeps): OpenD
       // slides keeps its own crash-recovery copies; dropping the edits must drop
       // them too, or the next open offers them back
       deps.slidesDiscard(requireContents(tab, deps))
+    } else if (tab.kind === 'whiteboard') {
+      await deps.whiteboard?.discard?.(requireContents(tab, deps))
     }
   }
 
@@ -193,18 +210,32 @@ export function createOpenDocumentsControl(deps: OpenDocumentsBridgeDeps): OpenD
 
     read: readDocument,
 
+    save: async (tab) => {
+      // the caller's snapshot may predate an edit: settle against the live state
+      const live = (await deps.list()).find((doc) => doc.id === tab.id)
+      if (!live) throw new Error(`"${tab.title}" is already closed`)
+      const savedPath = closeSavePath(live, deps.defaultSaveDir)
+      await saveTo(live, savedPath)
+      return { savedPath }
+    },
+
     close: async (tab, { unsaved }) => {
-      if (tab.kind === 'pdf') {
-        throw new Error(
-          'a PDF tab cannot be closed through this tool: the pdf app is a viewer, so it has no ' +
-            'unsaved state to settle',
-        )
-      }
       // the caller's snapshot may predate an edit: settle against the live state
       const live = (await deps.list()).find((doc) => doc.id === tab.id)
       if (!live) throw new Error(`"${tab.title}" is already closed`)
       let savedPath: string | undefined
-      if (unsaved === 'save' && live.dirty) {
+      if (live.kind === 'pdf') {
+        // A PDF has no content this tool can write back, so a close can only drop
+        // the tab. Its one unsaved state — annotations drawn in the viewer — cannot
+        // be saved here, so refuse to lose it silently when a save-close is asked
+        // for; an explicit discard (or a clean PDF) just closes.
+        if (unsaved === 'save' && live.dirty) {
+          throw new Error(
+            `"${live.title}" has unsaved changes, and a PDF cannot be saved through this tool: ` +
+              'close it with unsaved:"discard" to drop them, or save it in GenOffice first',
+          )
+        }
+      } else if (unsaved === 'save' && live.dirty) {
         savedPath = closeSavePath(live, deps.defaultSaveDir)
         await saveTo(live, savedPath)
       } else if (unsaved === 'discard') {

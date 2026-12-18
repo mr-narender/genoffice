@@ -5,6 +5,7 @@ export const pl = {
   aiEmptyBuildTitle: 'Pozwól AI zbudować ten skoroszyt',
   aiEmptyBuildBody: 'Opisz potrzebną tabelę, dane lub wykres — AI utworzy je od razu.',
   aiGskLoginBtn: 'Zaloguj się do Genspark',
+  aiGskLoginOk: 'Zalogowano do Genspark',
   aiUndelivered: 'Nie wysłano',
   aiRetry: 'Ponów',
   aiOpenAssistant: 'Otwórz asystenta AI',
@@ -18,7 +19,7 @@ export const pl = {
   aiSetUp: 'Skonfiguruj AI',
   aiNewChat: 'Nowa rozmowa',
   aiCollapsePanel: 'Zwiń panel AI',
-  aiHistorySep: '—— Wcześniejsza rozmowa ——',
+  aiHistorySep: 'Wcześniejsza rozmowa',
   aiEmptyTitle: 'Zapytaj AI o ten skoroszyt',
   aiEmptyBodyLine1: 'Opisz zmianę lub zadaj pytanie o dane.',
   aiThinkingAria: 'Myślenie',
@@ -61,6 +62,8 @@ export const pl = {
   aiUnknownError: 'Nieznany błąd',
   aiTimeoutError:
     'Przekroczono limit czasu żądania AI: brak odpowiedzi sieci, przerwano. Sprawdź połączenie i spróbuj ponownie',
+  aiRegionError:
+    'Dostawca tego modelu nie obsługuje Twojego obecnego regionu — wybierz inny model lub zmień sieć',
   aiOverloadedError: 'Usługa AI jest obecnie przeciążona — spróbuj ponownie za chwilę',
   aiNetworkError:
     'Problem z siecią: nie można połączyć się z usługą AI. Sprawdź połączenie i spróbuj ponownie',

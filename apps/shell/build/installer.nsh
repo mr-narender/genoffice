@@ -8,6 +8,79 @@
 ; in either pass is a warning makensis treats as an error, hence the guards.
 !include "WinMessages.nsh"
 !include "StrFunc.nsh"
+!include "nsProcess.nsh"
+
+; Broadcast Environment changes with SMTO_ABORTIFHUNG (matching
+; packages/cli/src/install.ts) so hung top-level windows elsewhere on the
+; desktop cannot stall install or uninstall for minutes (NSIS's built-in
+; SendMessage /TIMEOUT uses SMTO_NORMAL, which waits out the full timeout
+; sequentially for every unresponsive window).
+!ifndef SMTO_ABORTIFHUNG
+  !define SMTO_ABORTIFHUNG 0x0002
+!endif
+!macro GenOfficeBroadcastEnvironmentChange
+  System::Call 'user32::SendMessageTimeoutW(p ${HWND_BROADCAST}, i ${WM_WININICHANGE}, p 0, w "Environment", i ${SMTO_ABORTIFHUNG}, i 5000, p 0)'
+!macroend
+
+!macro GenOfficeKillHelper NAME
+  ${nsProcess::FindProcess} "${NAME}" $R0
+  ${if} $R0 == 0
+    ${nsProcess::KillProcess} "${NAME}" $R0
+    Sleep 300
+  ${endIf}
+!macroend
+
+; electron-builder's stock CHECK_APP_RUNNING runs powershell.exe via nsExec
+; (CREATE_NEW_CONSOLE + SW_HIDE); Windows Terminal as default host ignores
+; SW_HIDE, so every silent update flashed a PowerShell window. nsProcess does
+; the same work in-process. Used by both the installer and the uninstaller.
+!macro customCheckAppRunning
+  ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
+  ${if} $R0 == 0
+    ${if} ${isUpdated}
+      ; let the app finish quitting on its own
+      Sleep 1000
+      Goto genofficeStopApp
+    ${endIf}
+    MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "$(appRunning)" /SD IDOK IDOK genofficeStopApp
+    Quit
+
+    genofficeStopApp:
+    DetailPrint "$(appClosing)"
+    ${nsProcess::CloseProcess} "${APP_EXECUTABLE_FILENAME}" $R0
+    Sleep 300
+    StrCpy $R1 0
+
+    genofficeWaitLoop:
+      IntOp $R1 $R1 + 1
+      ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
+      ${if} $R0 == 0
+        Sleep 1000
+        ${nsProcess::KillProcess} "${APP_EXECUTABLE_FILENAME}" $R0
+        ${nsProcess::FindProcess} "${APP_EXECUTABLE_FILENAME}" $R0
+        ${if} $R0 == 0
+          DetailPrint `Waiting for "${PRODUCT_NAME}" to close.`
+          Sleep 2000
+        ${else}
+          Goto genofficeAppClosed
+        ${endIf}
+      ${else}
+        Goto genofficeAppClosed
+      ${endIf}
+      ${if} $R1 > 1
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(appCannotBeClosed)" /SD IDCANCEL IDRETRY genofficeWaitLoop
+        Quit
+      ${else}
+        Goto genofficeWaitLoop
+      ${endIf}
+    genofficeAppClosed:
+  ${endIf}
+  ; the stock macro closed every process under $INSTDIR; a killed app can
+  ; orphan its helpers, which keep their binaries locked
+  !insertmacro GenOfficeKillHelper "xlsx-sidecar.exe"
+  !insertmacro GenOfficeKillHelper "win-ocr.exe"
+  ${nsProcess::Unload}
+!macroend
 
 !define GENOFFICE_PATH_MAX 7900
 
@@ -67,7 +140,7 @@ Function GenOfficeAddToUserPath
   StrCpy $1 "$1;$0"
 write:
   WriteRegExpandStr HKCU "Environment" "Path" $1
-  SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=5000
+  !insertmacro GenOfficeBroadcastEnvironmentChange
 done:
   Pop $3
   Pop $2
@@ -94,7 +167,7 @@ Function un.GenOfficeRemoveFromUserPath
   StrCpy $1 $1 -1
   StrCpy $1 $1 "" 1
   WriteRegExpandStr HKCU "Environment" "Path" $1
-  SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=5000
+  !insertmacro GenOfficeBroadcastEnvironmentChange
 done:
   Pop $2
   Pop $1

@@ -9,6 +9,7 @@ export const pt = {
   aiStarterContinue: 'Continue escrevendo de onde o documento parou',
   aiStarterFillTemplate: 'Encontre e preencha os espaços reservados do documento',
   aiGskLoginBtn: 'Entrar no Genspark',
+  aiGskLoginOk: 'Conectado ao Genspark',
   aiPanelTitle: 'Genspark',
   aiOpenAssistant: 'Abrir assistente de IA',
   aiSummarizeBtn: 'Resumo IA',
@@ -21,6 +22,12 @@ export const pt = {
   aiScopeSelectionTip:
     'Instruções de reescrita aplicam-se por padrão à seleção; clique para pré-visualizar',
   aiScopeClearTitle: 'Remover o escopo da seleção',
+  aiScopeOnly: 'Só a seleção',
+  aiScopeOnlyOnTitle:
+    'Só a seleção está ativado: só a seleção é enviada, sem o resto do documento nem as mensagens anteriores, e só ela pode ser alterada',
+  aiScopeOnlyOffTitle:
+    'Enviar só a seleção: sem o resto do documento nem as mensagens anteriores; as alterações ficam dentro dela',
+  aiScopeOnlyQuote: 'Só a seleção: {words} palavras',
   aiAskBtn: 'Perguntar à IA',
   aiAskTitle: 'Pedir uma alteração na seleção',
   aiAskEditTitle: 'Editar esta instrução na fila',
@@ -40,7 +47,7 @@ export const pt = {
   aiChipTableEdit: 'Ajustar linhas/colunas',
   aiQueueTitle: 'Alterações na fila',
   aiQueueHint:
-    'Clique numa linha para localizar o trecho; o envio aplica todas as alterações numa única solicitação',
+    'Clique em uma linha para localizar o trecho; o envio aplica todas as alterações em uma única solicitação',
   aiQueueSend: 'Enviar {count} alterações',
   aiQueueDiscard: 'Limpar',
   aiQueueDiscardConfirm: 'Limpar as {count} alterações na fila?',
@@ -67,7 +74,7 @@ export const pt = {
   aiSwitchModelTitle: 'Trocar modelo de IA',
   aiNewChatTitle: 'Nova conversa',
   aiCollapseTitle: 'Recolher painel',
-  aiHistorySep: '—— Conversa anterior ——',
+  aiHistorySep: 'Conversa anterior',
   aiEmptyTitle: 'Deixe a IA ajudar você a escrever e editar',
   aiEmptyBody1: 'Dê uma instrução ou simplesmente faça uma pergunta;',
   aiEmptyBody2: 'com texto selecionado, comandos de reescrita se aplicam à seleção.',
@@ -84,6 +91,8 @@ export const pt = {
   aiRegenerateTitle: 'Gerar novamente',
   aiSnapshotsTitle: 'Instantâneos de versão',
   aiRollback: 'Reverter',
+  aiRolledBack: 'Alterações revertidas',
+  aiRollbackUndo: 'Reaplicar',
   aiScopeSelected: '{count} parágrafo(s) selecionado(s)',
   aiScopeEmptyDoc: 'Documento em branco',
   aiScopeCursor: 'No cursor',
@@ -100,7 +109,12 @@ export const pt = {
   aiTrackOnTitle:
     'Controle de alterações ativado: as edições de conteúdo da IA são marcadas como revisões (inserções sublinhadas, exclusões tachadas); aceite ou rejeite em Revisão',
   aiTrackOffTitle:
-    'Controle de alterações desativado: as edições da IA são aplicadas imediatamente (ainda é possível reverter pelos instantâneos de versão)',
+    'Controle de alterações desativado: as edições da IA são aplicadas imediatamente (ainda é possível reverter abaixo da resposta)',
+  aiRevisionBarTitle: 'Revisões',
+  aiRevisionCount: '{count} alterações pendentes',
+  aiRevisionRejectAll: 'Rejeitar tudo',
+  aiRevisionAcceptAll: 'Aceitar tudo',
+  aiRevisionPara: 'Parágrafo {n}',
   aiTurnLimit:
     '(Limite de chamadas de ferramentas desta solicitação atingido; a resposta acima reflete as etapas concluídas até agora e pode estar incompleta.)',
   aiStopped: '(Interrompido)',
@@ -113,6 +127,8 @@ export const pt = {
   aiUnknownError: 'Erro desconhecido',
   aiTimeoutError:
     'A solicitação de IA expirou: sem resposta da rede, a execução foi interrompida. Verifique sua conexão e tente novamente',
+  aiRegionError:
+    'O fornecedor deste modelo não atende à sua região atual — escolha outro modelo ou mude de rede',
   aiOverloadedError:
     'O serviço de IA está sobrecarregado no momento — tente novamente em instantes',
   aiNetworkError:
@@ -123,6 +139,9 @@ export const pt = {
   aiSumImageAttachment: 'Imagem anexada {name}',
   aiSumRead: 'Ler {name}',
   aiSumReadAttachmentName: 'Ler anexo {name}',
+  aiSumSkillsList: 'Habilidades instaladas listadas',
+  aiSumSkillRead: 'Skill {name} lida',
+  aiSumRunCli: 'Executou {args}',
   aiSumWebSearch: 'Pesquisa na web',
   aiSumWebSearchDone: 'Pesquisou "{query}" ({count} resultados)',
   aiSumImageSearch: 'Pesquisa de imagens',
@@ -147,6 +166,8 @@ export const pt = {
     '{blocks} blocos chegaram antes de a escrita parar. Manter esta parte ou descartar?',
   aiPartialAdopt: 'Manter',
   aiPartialDiscard: 'Descartar',
+  aiSumProtectedBlocked: 'Não aplicado: o documento está protegido fora das áreas editáveis',
+  aiSumScopeBlocked: 'Não aplicado: fora da seleção',
   aiSumInsertedBlocks: '{count} bloco(s) inserido(s)',
   aiSumCreateDocument: 'Criar novo documento',
   aiSumCreatedDocument: '{name} criado',
@@ -186,4 +207,22 @@ export const pt = {
   aiCmdImages: '{count} imagem(ns) atualizada(s)',
   aiCmdToc: 'Sumário inserido ({count} entradas)',
   aiCmdSkipped: ' ({count} bloco(s) protegido(s) ignorado(s))',
+  aiStarterMindMap: 'Gerar um mapa mental deste documento',
+  aiMindMapBtn: 'Mapa mental IA',
+  aiMindMapPrompt:
+    'Gere um mapa mental deste documento, organizando os temas principais e conceitos-chave pela estrutura de seções',
+  aiSumMindMap: 'Gerar mapa mental',
+  aiMindMapTitle: 'Mapa mental',
+  aiMindMapNodes: '{count} nós',
+  aiMindMapAskPrompt: 'Fale sobre "{label}" neste documento',
+  aiMindMapJump: 'Ir para o trecho citado',
+  aiMindMapExport: 'Exportar PNG',
+  aiMindMapExportSvg: 'Exportar SVG',
+  aiMindMapInsert: 'Inserir no documento',
+  aiMindMapReset: 'Redefinir visualização',
+  aiMindMapExpand: 'Expandir ramo',
+  aiMindMapCollapse: 'Recolher ramo',
+  aiMindMapToggleLayout: 'Mudar layout',
+  aiMindMapLayoutTopDown: 'Mudar para o layout de cima para baixo',
+  aiMindMapLayoutLeftRight: 'Mudar para o layout da esquerda para a direita',
 } satisfies Record<keyof typeof zh, string>
