@@ -8,6 +8,7 @@ import {
   qualifierMatches,
 } from '@genoffice/xlsx-gateway/gateway/xlsx-structure'
 import { swapPosition, toSwapSpans } from './edit-journal'
+import { extractFunctionNames } from './formula-functions'
 
 export interface ClosureSheetInput {
   readonly id: string
@@ -111,6 +112,12 @@ export function parseFormulaReferences(formula: string): FormulaReference[] {
 }
 
 const EXTERNAL_WORKBOOK_PATTERN = /\[(?:\d+|[^[\]]*\.xl\w*)\]/i
+/// Excel error literals (`=D2*#REF!` after a deleted column). They are values
+/// the engine evaluates, not names; left in place their letters read as a
+/// defined name and the formula is wrongly pinned to its (often absent) cache.
+/// A sheet qualifier (`Sheet1!#REF!`) goes with it, or it would dangle.
+const ERROR_LITERAL_PATTERN =
+  /(?:'(?:[^']|'')*'!|[\p{L}\p{N}_.]+!)?#(?:NULL!|DIV\/0!|VALUE!|REF!|NAME\?|NUM!|N\/A|SPILL!|CALC!|GETTING_DATA)/gu
 
 /// True when the formula uses an identifier that is not a function call —
 /// a defined name or an external reference the closure cannot resolve.
@@ -123,10 +130,9 @@ export function containsUnresolvedNames(formula: string): boolean {
     // another workbook.
     if (EXTERNAL_WORKBOOK_PATTERN.test(segments[index] ?? '')) return true
     // Strip references (and their qualifiers) so ref letters don't register.
-    const stripped = (segments[index] ?? '').replace(
-      FORMULA_REFERENCE_PATTERN,
-      (_full, lead: string) => `${lead} `,
-    )
+    const stripped = (segments[index] ?? '')
+      .replace(ERROR_LITERAL_PATTERN, ' ')
+      .replace(FORMULA_REFERENCE_PATTERN, (_full, lead: string) => `${lead} `)
     for (const match of stripped.matchAll(/[\p{L}_][\p{L}\p{N}_.]*/gu)) {
       const before = match.index === 0 ? '' : (stripped[match.index - 1] ?? '')
       if (/[\p{L}\p{N}_.$'!]/u.test(before)) continue
@@ -137,6 +143,37 @@ export function containsUnresolvedNames(formula: string): boolean {
     }
   }
   return false
+}
+
+/// A progressive closure can fetch only the sheets named by a statically
+/// resolvable formula. Dynamic addresses and 3-D references keep their cache.
+export function formulaDependencySheets<T extends { name: string }>(
+  formulas: ClosureSheetInput['formulas'],
+  sheetsByName: ReadonlyMap<string, T>,
+): Set<T> | null {
+  const dependencies = new Set<T>()
+  for (const { formula } of formulas) {
+    if (containsUnresolvedNames(formula)) return null
+    if (extractFunctionNames(formula).some((name) => name === 'INDIRECT' || name === 'OFFSET')) {
+      return null
+    }
+    const unresolvedQualifier = formula.split('"').some(
+      (segment, index) =>
+        index % 2 === 0 &&
+        segment
+          .replace(ERROR_LITERAL_PATTERN, '')
+          .replace(FORMULA_REFERENCE_PATTERN, (_match, lead: string) => lead)
+          .includes('!'),
+    )
+    if (unresolvedQualifier) return null
+    for (const { qualifier } of parseFormulaReferences(formula)) {
+      if (qualifier === undefined) continue
+      const target = sheetsByName.get(unquote(qualifier).toLowerCase())
+      if (!target) return null
+      dependencies.add(target)
+    }
+  }
+  return dependencies
 }
 
 export function computeFormulaClosure(

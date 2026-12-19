@@ -1,3 +1,4 @@
+import { FileBadge } from './file-badge'
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactElement } from 'react'
 import type { TabsApi, TabSummary } from '../../shared/tabs-api'
@@ -9,6 +10,15 @@ declare global {
   interface Window {
     aiOfficeTabs: TabsApi
   }
+}
+
+/**
+ * Formats hover tooltip for document tab:
+ * - Tabs with a saved filePath show the full title on line 1, and the full absolute path on line 2.
+ * - Untitled or Home/Help tabs without a filePath show the title alone.
+ */
+export function formatTabTooltip(tab: TabSummary): string {
+  return tab.filePath ? `${tab.title}\n${tab.filePath}` : tab.title
 }
 
 function DocIcon() {
@@ -41,6 +51,18 @@ function PdfIcon() {
       <rect width="240" height="240" rx="48" fill="#EF4444" />
       <path
         d="M102.719 63.0153C105.738 52.1477 126.265 50.9398 128.68 66.6374C131.699 75.6938 127.472 90.7878 125.661 100.448C130.491 113.127 137.133 122.183 147.397 128.22C158.264 127.013 179.395 125.202 186.641 132.447C192.678 138.485 191.471 155.389 175.774 155.389C166.717 155.389 153.434 151.767 141.963 145.126C129.284 147.541 114.19 152.974 100.907 157.804C70.7196 209.727 53.2104 186.181 55.0216 176.521C57.4366 164.446 73.7385 154.786 85.8136 148.749C91.8511 137.277 100.907 117.957 106.944 103.466C102.718 86.5617 100.304 72.6754 102.719 63.0153ZM85.2149 158.437C81.5921 161.456 70.1214 171.117 67.1026 179.569C67.1026 179.569 73.7436 176.55 85.2149 158.437ZM116.605 113.718C112.378 124.586 107.548 136.662 101.511 146.925C111.171 142.699 122.039 137.869 134.718 134.85C127.473 130.02 121.435 122.775 116.605 113.718ZM180.613 143.932C183.028 142.121 179.406 137.291 158.275 139.102C177.595 147.555 180.613 143.932 180.613 143.932ZM116.013 64.2419C114.805 64.2436 114.806 80.5436 117.221 88.9958C120.239 83.5616 120.843 64.2421 116.013 64.2419Z"
+        fill="#fff"
+      />
+    </svg>
+  )
+}
+
+function HelpIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 240 240" fill="none" aria-hidden="true">
+      <rect width="240" height="240" rx="48" fill="#7C5CE0" />
+      <path
+        d="M120 176c-6.6 0-12-5.2-12-11.6 0-6.5 5.4-11.7 12-11.7s12 5.2 12 11.7c0 6.4-5.4 11.6-12 11.6zm-9.6-34.9c0-16.2 19.2-19.1 19.2-30.4 0-5.6-4.4-9.3-10.6-9.3-6.5 0-11 3.4-13.3 8.7-1.5 3.5-5.1 5.4-8.9 4.6l-8.7-1.8c-4.7-1-7.6-5.7-6.2-10.2C86.5 88.7 99.6 79 119.6 79c20.7 0 34.3 12.3 34.3 29.6 0 23.7-24.4 26.6-24.4 39.4 0 2.5-2.1 4.4-4.7 4.4h-10.1c-2.6 0-4.7-1.9-4.7-4.4z"
         fill="#fff"
       />
     </svg>
@@ -86,17 +108,9 @@ function SlideIcon() {
 function MarkdownIcon() {
   return (
     <svg width="16" height="16" viewBox="0 0 240 240" fill="none" aria-hidden="true">
-      <rect width="240" height="240" rx="48" fill="#8B5CF6" />
+      <rect width="240" height="240" rx="48" fill="#9A6EE8" />
       <path
-        d="M36.4103 164L44.1723 164C47.2768 164 49.8641 161.8 50.382 158.5C61.2484 104.6 60.7313 106.25 61.2484 101.85C61.2484 102.4 62 98.9167 63.5 101.85C64.5 105.792 61.2484 92.1333 73.6679 146.583C74.7029 149.883 76.7731 152.083 79.8776 152.083L86.6045 152.083C89.7097 152.083 92.297 149.883 92.8142 146.583C103.693 98.8889 103.329 99.9343 104.415 100.62C104.569 100.717 104.752 100.807 105 100.75L105.752 104.05C106.269 106.8 112.996 144.2 115.583 158.5C116.618 161.8 118.688 164 121.793 164L130.59 164C134.729 164 137.834 159.6 136.799 155.75C132.66 137.6 122.828 95.25 119.723 80.95C118.688 77.65 116.101 76 113.513 76L100.576 76C97.4717 76 94.8843 77.65 94.3672 80.95L85.0522 120L83.5 125.5L81.9477 120C81.9477 120 75.738 92.5 72.6328 80.95C72.1156 78.2 69.5283 76 66.941 76L54.0044 76C51.4171 76 48.8298 77.65 47.7947 80.95C37.4454 126.05 32.2708 146.4 30.2006 155.75C29.1655 159.6 32.2708 164 36.4103 164Z"
-        fill="#fff"
-      />
-      <path
-        d="M168 82C168 78.6863 170.686 76 174 76H184C187.314 76 190 78.6863 190 82V142H168V82Z"
-        fill="#fff"
-      />
-      <path
-        d="M175.248 162.741C177.239 165.001 180.761 165.001 182.752 162.741L208.684 133.305C211.528 130.076 209.236 125 204.932 125H153.068C148.765 125 146.472 130.076 149.316 133.305L175.248 162.741Z"
+        d="M30.5 81.5Q30.5 76 36 76L53.5 76Q57.5 76 59.06 79.68L79.72 128.28Q80.5 130.12 81.28 128.28L101.94 79.68Q103.5 76 107.5 76L125 76Q130.5 76 130.5 81.5L130.5 158.5Q130.5 164 125 164L114.5 164Q109 164 109 158.5L109 114.91Q109 113.41 108.41 114.79L89.06 160.32Q87.5 164 83.5 164L77.5 164Q73.5 164 71.94 160.32L52.59 114.79Q52 113.41 52 114.91L52 158.5Q52 164 46.5 164L36 164Q30.5 164 30.5 158.5ZM147 76L168.5 76C193.1 76 209.5 93.6 209.5 120C209.5 146.4 193.1 164 168.5 164L147 164Q141.5 164 141.5 158.5L141.5 81.5Q141.5 76 147 76ZM163 145.5L169 145.5C179.8 145.5 187 135.3 187 120C187 104.7 179.8 94.5 169 94.5L163 94.5Z"
         fill="#fff"
       />
     </svg>
@@ -126,6 +140,8 @@ const KIND_ICON: Record<TabSummary['kind'], ReactElement> = {
   pdf: <PdfIcon />,
   markdown: <MarkdownIcon />,
   html: <HtmlIcon />,
+  whiteboard: <FileBadge ext="whiteboard" size={18} />,
+  help: <HelpIcon />,
 }
 
 /**
@@ -138,6 +154,18 @@ export function fileExtension(filePath: string): string {
   const name = filePath.slice(Math.max(filePath.lastIndexOf('\\'), filePath.lastIndexOf('/')) + 1)
   const dot = name.lastIndexOf('.')
   return dot > -1 ? name.slice(dot + 1) : ''
+}
+
+// a trailing dot counts: "note." must reach the shell's own rejection, not become "note..md"
+function hasExtension(name: string): boolean {
+  return name.lastIndexOf('.') > -1
+}
+
+/** An extensionless name keeps the current extension; a typed one is taken verbatim (note.md -> note.txt). */
+export function renamedFileName(currentPath: string, typedName: string): string {
+  if (hasExtension(typedName)) return typedName
+  const ext = fileExtension(currentPath)
+  return ext ? `${typedName}.${ext}` : typedName
 }
 
 export function TabBar() {
@@ -154,6 +182,22 @@ export function TabBar() {
   renamingRef.current = renaming
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
+  /** open the inline rename box on a file tab (double-click, or "Rename" in the tab menu) */
+  const beginRename = (tab: TabSummary) => {
+    if (tab.id === 'home' || !tab.filePath) return
+    // whole name, extension included: only the shell may change an extension
+    setRenaming({ id: tab.id, value: tab.title })
+  }
+  const beginRenameRef = useRef(beginRename)
+  beginRenameRef.current = beginRename
+  useEffect(
+    () =>
+      window.aiOfficeTabs.onStartRename?.((id) => {
+        const tab = tabsRef.current.find((candidate) => candidate.id === id)
+        if (tab) beginRenameRef.current(tab)
+      }),
+    [],
+  )
   const commitRename = () => {
     const r = renamingRef.current
     renamingRef.current = null
@@ -162,8 +206,7 @@ export function TabBar() {
     const tab = tabsRef.current.find((tb) => tb.id === r.id)
     const value = r.value.trim()
     if (!tab?.filePath || !value) return
-    const ext = fileExtension(tab.filePath)
-    const newName = ext ? `${value}.${ext}` : value
+    const newName = renamedFileName(tab.filePath, value)
     if (newName === tab.title) return
     void window.aiOffice.renameFile(tab.filePath, newName).then((result) => {
       if (!result.ok) window.alert(result.error ?? t('renameFailed'))
@@ -389,6 +432,24 @@ export function TabBar() {
     return () => strip.removeEventListener('wheel', onWheel)
   }, [])
 
+  // Home sticks at the strip's start (genoffice#2990): scrolling a tab into
+  // view keeps it clear of Home instead of parking it underneath. The tabs
+  // arrive after mount, so this waits for Home to be in the strip.
+  const hasHome = tabs.some((tab) => tab.kind === 'home')
+  useEffect(() => {
+    const strip = stripRef.current
+    const home = strip?.querySelector<HTMLElement>('.tab-item.tab-home')
+    if (!strip || !home) return
+    const pad = (): void => {
+      // the strip's 8px edge padding, Home, and the 3px gap after it
+      strip.style.scrollPaddingInlineStart = `${home.offsetWidth + 11}px`
+    }
+    pad()
+    const observer = new ResizeObserver(pad)
+    observer.observe(home)
+    return () => observer.disconnect()
+  }, [hasHome])
+
   // keep the active tab in view — new tabs open at the far end of the strip
   const activeId = tabs.find((tab) => tab.active)?.id
   useEffect(() => {
@@ -453,10 +514,15 @@ export function TabBar() {
           return (
             <div
               key={tab.id}
-              className={`tab-item ${tab.kind === 'home' ? 'tab-home' : ''} ${tab.active ? 'active' : ''} ${dragVisual?.id === tab.id ? 'drag-source' : ''}`}
+              data-docs-drop-tab-id={tab.kind === 'docs' ? tab.id : undefined}
+              className={`tab-item ${tab.kind === 'home' ? 'tab-home' : ''} ${tab.active ? 'active' : ''} ${tab.dormant ? 'tab-dormant' : ''} ${dragVisual?.id === tab.id ? 'drag-source' : ''}`}
               // long file names ellipsize in the strip — hover reveals the
-              // full title (the close button's own tooltip still wins there)
-              title={tab.title}
+              // full title and where the file is (the close button's own tooltip still wins there)
+              title={
+                tab.dormant
+                  ? `${formatTabTooltip(tab)} (${t('tabSleeping')})`
+                  : formatTabTooltip(tab)
+              }
               style={dragStyle}
               onContextMenu={(event) => {
                 event.preventDefault()
@@ -467,7 +533,18 @@ export function TabBar() {
                   Math.round(event.clientY),
                 )
               }}
+              onAuxClick={(event) => {
+                if (event.button !== 1 || !tab.closable) return
+                event.preventDefault()
+                void window.aiOfficeTabs.close(tab.id)
+              }}
               onMouseDown={(event) => {
+                // middle button: stop Chromium's autoscroll on the scrollable
+                // strip so the tab is still under the pointer at auxclick
+                if (event.button === 1) {
+                  event.preventDefault()
+                  return
+                }
                 // the strip captures the pointer for dragging, which retargets
                 // the derived dblclick to the strip; pointer events carry no
                 // click count either, so read it off the compat mousedown
@@ -478,12 +555,7 @@ export function TabBar() {
                 // the input mounts and autofocuses inside this dispatch; the
                 // default mousedown focus step would blur it straight away
                 event.preventDefault()
-                const ext = fileExtension(tab.filePath)
-                const base =
-                  ext && tab.title.toLowerCase().endsWith(`.${ext.toLowerCase()}`)
-                    ? tab.title.slice(0, -(ext.length + 1))
-                    : tab.title
-                setRenaming({ id: tab.id, value: base })
+                beginRename(tab)
               }}
               onPointerDown={(event) => {
                 if (event.button !== 0) return
@@ -579,6 +651,7 @@ export function TabBar() {
           </svg>
         </button>
       </div>
+      <div className="tab-bar-drag-gutter" />
       <button
         className="tab-overflow-btn"
         title={t('tabList')}

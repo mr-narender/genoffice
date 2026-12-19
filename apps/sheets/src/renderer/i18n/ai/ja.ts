@@ -5,6 +5,7 @@ export const ja = {
   aiEmptyBuildTitle: 'AI にシート作りを任せる',
   aiEmptyBuildBody: '欲しい表・データ・グラフを伝えると、AI がその場で作成します。',
   aiGskLoginBtn: 'Genspark にサインイン',
+  aiGskLoginOk: 'Genspark にサインインしました',
   aiUndelivered: '送信できませんでした',
   aiRetry: '再試行',
   aiOpenAssistant: 'AI アシスタントを開く',
@@ -18,7 +19,7 @@ export const ja = {
   aiSetUp: 'AI を設定',
   aiNewChat: '新しい会話',
   aiCollapsePanel: 'AI パネルを折りたたむ',
-  aiHistorySep: '—— ここまでが過去の会話 ——',
+  aiHistorySep: 'ここまでが過去の会話',
   aiEmptyTitle: 'このブックについて AI に質問',
   aiEmptyBodyLine1: '行いたい変更を説明するか、データについて質問してください。',
   aiThinkingAria: '思考中',
@@ -61,6 +62,8 @@ export const ja = {
   aiUnknownError: '不明なエラー',
   aiTimeoutError:
     'AIリクエストがタイムアウトしました：ネットワークからの応答がないため中断しました。接続を確認して再試行してください',
+  aiRegionError:
+    'このモデルの提供元は現在の地域ではサービスを提供していません。別のモデルを選ぶか、ネットワークを切り替えてください',
   aiOverloadedError: 'AI サービスが混み合っています。しばらくしてからもう一度お試しください',
   aiNetworkError:
     'ネットワークに問題があり、AI サービスに接続できません。接続を確認して再試行してください',

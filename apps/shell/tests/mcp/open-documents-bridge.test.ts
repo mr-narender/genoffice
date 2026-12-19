@@ -143,10 +143,77 @@ describe('open_documents close: discard cleanup', () => {
 })
 
 describe('open_documents close: PDF guard', () => {
-  it('refuses to close a PDF tab, naming the reason', async () => {
+  it('closes a clean PDF tab by default (there is nothing to save)', async () => {
+    const closed: string[] = []
+    const doc = tab({
+      id: 't6',
+      kind: 'pdf',
+      title: 'six.pdf',
+      filePath: 'C:/docs/six.pdf',
+      dirty: false,
+    })
+    const { call } = await controlWith([doc], {
+      closeTab: (id) => {
+        closed.push(id)
+        return true
+      },
+    })
+
+    const result = await call({ action: 'close', target: 't6' })
+    expect(result.closed).toBe(true)
+    expect(closed).toEqual(['t6'])
+  })
+
+  it('closes a PDF with unsaved annotations when the caller discards them', async () => {
+    const closed: string[] = []
+    const doc = tab({ id: 't6', kind: 'pdf', title: 'six.pdf', filePath: 'C:/docs/six.pdf' })
+    const { call } = await controlWith([doc], {
+      closeTab: (id) => {
+        closed.push(id)
+        return true
+      },
+    })
+
+    const result = await call({ action: 'close', target: 't6', unsaved: 'discard' })
+    expect(result.closed).toBe(true)
+    expect(result.discardedUnsavedChanges).toBe(true)
+    expect(closed).toEqual(['t6'])
+  })
+
+  it('refuses a save-close of a dirty PDF, since a PDF cannot be saved here', async () => {
     const doc = tab({ id: 't6', kind: 'pdf', title: 'six.pdf', filePath: 'C:/docs/six.pdf' })
     const { call } = await controlWith([doc])
-    await expect(call({ action: 'close', target: 't6' })).rejects.toThrow(/viewer/)
+    await expect(call({ action: 'close', target: 't6' })).rejects.toThrow(/unsaved:"discard"/)
+  })
+})
+
+describe('open_documents save: writes without closing', () => {
+  it('writes a document back to its own file and leaves the tab open', async () => {
+    const saved: string[] = []
+    const doc = tab({ id: 't1', kind: 'slides', title: 'deck.pptx', filePath: 'C:/docs/deck.pptx' })
+    const { call } = await controlWith([doc], {
+      slides: {
+        openBlankTab: async () => 1,
+        runTxn: async () => ({}),
+        readDeck: async () => ({}),
+        saveDeck: async (_wcId, path) => {
+          saved.push(path)
+          return { path }
+        },
+      },
+    })
+
+    const result = await call({ action: 'save', target: 't1' })
+    expect(result.saved).toBe(true)
+    expect(result.savedTo).toBe('C:/docs/deck.pptx')
+    expect(result.closed).toBeUndefined()
+    expect(saved).toEqual(['C:/docs/deck.pptx'])
+  })
+
+  it('refuses to save a PDF, naming the reason', async () => {
+    const doc = tab({ id: 't6', kind: 'pdf', title: 'six.pdf', filePath: 'C:/docs/six.pdf' })
+    const { call } = await controlWith([doc])
+    await expect(call({ action: 'save', target: 't6' })).rejects.toThrow(/viewer/)
   })
 })
 
@@ -215,5 +282,42 @@ describe('open target resolver: focusing the document the agent edits', () => {
       webContentsFor: () => contentsFor(),
     })
     await expect(resolve('t4', 'xlsx', { focus: true })).rejects.toThrow(/Word document/)
+  })
+})
+
+describe('open_documents on a whiteboard tab', () => {
+  const board = tab({ id: 'w1', kind: 'whiteboard', title: 'Plan', dirty: true })
+
+  it('lists it, reads its board and saves an untitled one into the default folder', async () => {
+    const save = vi.fn(async () => {})
+    const read = vi.fn(async () => ({ title: 'Plan', count: 0, objects: [] }))
+    const { call } = await controlWith([board], { whiteboard: { read, save } })
+    const listed = (await call({ action: 'list' })).documents as { id: string; type: string }[]
+    expect(listed).toMatchObject([{ id: 'w1', type: 'AI Whiteboard', kind: 'whiteboard' }])
+    expect((await call({ action: 'read', target: 'w1' })).content).toEqual({
+      title: 'Plan',
+      count: 0,
+      objects: [],
+    })
+    const saved = await call({ action: 'save', target: 'w1' })
+    expect(String(saved.savedTo)).toMatch(/Plan\.whiteboard$/)
+    expect(save).toHaveBeenCalledWith(expect.anything(), saved.savedTo)
+  })
+
+  it('saves before closing, and a discard closes without writing', async () => {
+    const save = vi.fn(async () => {})
+    const closeTab = vi.fn(() => true)
+    const discard = vi.fn()
+    const { call } = await controlWith([board], {
+      closeTab,
+      whiteboard: { read: async () => ({}), save, discard },
+    })
+    await call({ action: 'close', target: 'w1', unsaved: 'discard' })
+    expect(save).not.toHaveBeenCalled()
+    // the recovery copy goes with the edits, so the next open does not offer them back
+    expect(discard).toHaveBeenCalledTimes(1)
+    expect((await call({ action: 'close', target: 'w1' })).savedTo).toBeTruthy()
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(closeTab).toHaveBeenCalledTimes(2)
   })
 })

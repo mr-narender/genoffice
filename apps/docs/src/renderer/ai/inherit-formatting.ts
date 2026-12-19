@@ -25,6 +25,7 @@ const hasDelMark = (node: ProseMirrorNode) => node.marks.some((m) => m.type.name
  */
 const INHERITED_PARA_ATTRS = [
   'docxIndex',
+  'docxEpoch',
   'styleId',
   'align',
   'lineSpacing',
@@ -38,7 +39,12 @@ const INHERITED_PARA_ATTRS = [
   'spaceAfter',
   'spaceBeforeAuto',
   'spaceAfterAuto',
+  'styleSpaceBeforeAuto',
+  'styleSpaceAfterAuto',
   'contextualSpacing',
+  'suppressAutoHyphens',
+  'mirrorIndents',
+  'adjustRightInd',
   'pageBreakBefore',
   'bidi',
   'autoSpace',
@@ -111,7 +117,7 @@ export function inheritFrom(
 ): PmNode {
   const attrs: Record<string, unknown> = {}
   for (const key of INHERITED_PARA_ATTRS) {
-    if (key === 'docxIndex' && !opts.anchor) continue
+    if ((key === 'docxIndex' || key === 'docxEpoch') && !opts.anchor) continue
     if (key === 'pageBreakBefore' && !opts.first) continue
     // false is a real value here (snapToGrid / spacing auto / contextualSpacing
     // off override the style chain); only unset attrs are skipped
@@ -121,7 +127,8 @@ export function inheritFrom(
   const own = next.attrs ?? {}
   for (const [key, value] of Object.entries(own)) {
     // blockNode() always emits these as null / true; they are not model choices
-    if ((key === 'docxIndex' || key === 'styleId') && value === null) continue
+    if ((key === 'docxIndex' || key === 'docxEpoch' || key === 'styleId') && value === null)
+      continue
     if (key === 'aiChanged') continue
     attrs[key] = value
   }
@@ -300,11 +307,10 @@ function inheritCell(
 ): PmNode {
   const attrs: Record<string, unknown> =
     mode === 'full' ? { ...oldJson.attrs } : { ...(next.attrs ?? {}) }
+  // the old cell's look wins outright, null included: the parser's own defaults
+  // (new-table vAlign, synthetic header fill) must not restyle a rewritten table
   if (mode === 'style') {
-    for (const key of CELL_STYLE_ATTRS) {
-      const value = oldJson.attrs?.[key]
-      if (value != null) attrs[key] = value
-    }
+    for (const key of CELL_STYLE_ATTRS) attrs[key] = oldJson.attrs?.[key] ?? null
   }
   return { type: oldJson.type, attrs, content: inheritCellContent(old, oldJson, next) }
 }
@@ -523,6 +529,8 @@ export function inheritTableFormatting(
   const attrs: Record<string, unknown> = {
     ...oldJson.attrs,
     docxIndex: opts.anchor ? (oldJson.attrs?.docxIndex ?? null) : null,
+    docxEpoch:
+      opts.anchor && oldJson.attrs?.docxIndex != null ? (oldJson.attrs?.docxEpoch ?? null) : null,
     blockRevision: null,
   }
   if (!exact && !sameGrid) {

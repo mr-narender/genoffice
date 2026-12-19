@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   breakOpportunity,
   decideLineShrinks,
@@ -86,6 +86,43 @@ describe('decideLineShrinks — Word compat15 pull rule', () => {
     expect(decideLineShrinks([l])[0]).toBeNull()
   })
 
+  it('stretches a break-ended line to the column when expandBreaks is on', () => {
+    // 10 words, natural width 300 of a 468 column: 168 of slack over 9 spaces
+    const l = line(10, 0, 0)
+    l.boundary = null
+    l.hardBreak = true
+    l.wordWidths = Array.from({ length: 10 }, () => (300 - 9 * SP) / 10)
+    expect(decideLineShrinks([l])[0]).toBeNull()
+    const d = decideLineShrinks([l], { expandBreaks: true })[0]
+    expect(d).not.toBeNull()
+    expect(d!.gaps).toHaveLength(9)
+    expect(d!.perChar).toBeLessThan(0)
+    expect(-d!.perChar * 9).toBeCloseTo(167.75, 3)
+  })
+
+  it('leaves a break-ended line alone when it has no spaces or already fills the column', () => {
+    const full = line(10, 0, 0)
+    full.boundary = null
+    full.hardBreak = true
+    full.wordWidths = Array.from({ length: 10 }, () => (COL - 9 * SP) / 10)
+    expect(decideLineShrinks([full], { expandBreaks: true })[0]).toBeNull()
+    const single: ShrinkLine = {
+      wordWidths: [100],
+      gaps: [],
+      boundary: null,
+      avail: COL,
+      nextWordWidth: null,
+      hardBreak: true,
+    }
+    expect(decideLineShrinks([single], { expandBreaks: true })[0]).toBeNull()
+  })
+
+  it('expandBreaks without the compat15 rule never shrinks', () => {
+    expect(
+      decideLineShrinks([line(10, 3, 13.21)], { shrink: false, expandBreaks: true })[0],
+    ).toBeNull()
+  })
+
   it('pulls a word that overflows by a single LayoutUnit (Word fits it by twip rounding)', () => {
     // Cyrillic Times 14pt line whose natural width equals the column to the twip:
     // Chromium wraps the last word by ~1/64px, Word keeps it
@@ -151,6 +188,14 @@ describe('decideLineShrinks — Word compat15 pull rule', () => {
       nextWordWidth: 60,
     }
     expect(decideLineShrinks([l])[0]).toBeNull()
+  })
+
+  it('skips lines with a mid-line tab while still shrinking tab-free lines in the same paragraph', () => {
+    const tabFree = line(10, 5.89, 13.21)
+    const tabbed: ShrinkLine = { ...line(10, 5.89, 13.21), hasMidTab: true }
+    const [d1, d2] = decideLineShrinks([tabFree, tabbed])
+    expect(d1).not.toBeNull()
+    expect(d2).toBeNull()
   })
 })
 
@@ -233,6 +278,48 @@ describe('shrink meta survives plugin state application', () => {
   })
 })
 
+describe('measuring a long document', () => {
+  it('finds each word in its own paragraph, not from the document start', async () => {
+    const { Editor } = await import('@tiptap/core')
+    const { editorExtensions } = await import('../src/renderer/editor/extensions')
+    const { PHASED_CONTENT_SETTLED_EVENT } = await import('../src/renderer/phased-content')
+    const editor = new Editor({
+      element: document.body.appendChild(document.createElement('div')),
+      extensions: editorExtensions,
+      content: {
+        type: 'doc',
+        content: ['one two three', 'four five six'].map((text) => ({
+          type: 'docParagraph',
+          attrs: { align: 'justify' },
+          content: [{ type: 'text', text }],
+        })),
+      },
+    })
+    // jsdom lays nothing out: give every box a size and every word no rects
+    const box = { width: 400, height: 20, top: 0, bottom: 20, left: 0, right: 400 }
+    const stubs = [
+      vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(400),
+      vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(20),
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(box as DOMRect),
+    ]
+    const realRects = Range.prototype.getClientRects
+    Range.prototype.getClientRects = () => [] as unknown as DOMRectList
+    const starts = vi.spyOn(Range.prototype, 'setStart')
+    const fromRoot = vi.spyOn(editor.view, 'domAtPos')
+    try {
+      ;(editor.storage as { justifyShrink: { enabled: boolean } }).justifyShrink.enabled = true
+      document.dispatchEvent(new Event(PHASED_CONTENT_SETTLED_EVENT))
+      expect(starts.mock.calls.length).toBeGreaterThanOrEqual(6)
+      expect(fromRoot).not.toHaveBeenCalled()
+    } finally {
+      Range.prototype.getClientRects = realRects
+      for (const stub of [...stubs, starts, fromRoot]) stub.mockRestore()
+      editor.view.dom.parentElement?.remove()
+      editor.destroy()
+    }
+  })
+})
+
 describe('isShrinkCandidate', () => {
   const para = (textContent: string, align?: string | null) => ({
     attrs: { align: align ?? null },
@@ -249,9 +336,10 @@ describe('isShrinkCandidate', () => {
     expect(isShrinkCandidate(para('two words', 'center'))).toBe(false)
   })
 
-  it('drops single-word, tabbed and CJK paragraphs', () => {
+  it('drops single-word and CJK paragraphs while keeping tabbed paragraphs for per-line gating', () => {
     expect(isShrinkCandidate(para('word'))).toBe(false)
-    expect(isShrinkCandidate(para('a b\tc'))).toBe(false)
+    expect(isShrinkCandidate(para('a b\tc'))).toBe(true)
+    expect(isShrinkCandidate(para('line one words.\t'))).toBe(true)
     expect(isShrinkCandidate(para('\tfirst line indent'))).toBe(true)
     expect(isShrinkCandidate(para('\u4e2d\u6587 text'))).toBe(false)
   })

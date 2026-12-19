@@ -15,6 +15,14 @@ import {
 import type { LocalTextEdit, LocalTextInsert } from '../src/renderer/text-edit-preview'
 import type { TextBlock } from '../src/renderer/text-block'
 import type { TextEditInput } from '../src/shared/ipc'
+import { extractPageRules } from '../src/renderer/page-rules'
+
+// The editor reads a page's rules from pdf.js; the fake documents here have none,
+// and a test can hand one in for a page
+vi.mock('../src/renderer/page-rules', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/renderer/page-rules')>()
+  return { ...real, extractPageRules: vi.fn(async () => []) }
+})
 import { measurePt } from '../src/renderer/text-wrap'
 
 /** Two pages: "Hello World" and "foo bar foo" */
@@ -87,6 +95,8 @@ function makeDeps(over: Partial<PdfAiDeps> = {}): PdfAiDeps {
     deleteNoteThread: vi.fn(),
     outline: () => null,
     searchIndex: () => Promise.resolve(INDEX),
+    redactionCount: () => 0,
+    addRedactions: vi.fn(),
     isDeleted: () => false,
     gotoPage: vi.fn(() => true),
     addMarkup: vi.fn(),
@@ -102,6 +112,8 @@ function makeDeps(over: Partial<PdfAiDeps> = {}): PdfAiDeps {
     editText: vi.fn(async () => null),
     moveTextBlock: vi.fn(async (_idx, _block, d: [number, number]) => ({ moveBy: d })),
     addFormMark: vi.fn(),
+    formWidgets: () => [],
+    pageBoxes: async () => [],
     insertText: vi.fn(() => ({ id: 'i1' })),
     textInserts: () => [],
     updateTextInsert: vi.fn(),
@@ -135,7 +147,7 @@ function makeDeps(over: Partial<PdfAiDeps> = {}): PdfAiDeps {
     stamps: () => null,
     setStamps: vi.fn(),
     confirmFileOp: vi.fn(async () => true),
-    insertBlankPage: vi.fn(async () => ({ ok: true, pageCount: 3 })),
+    insertBlankPage: vi.fn(() => ({ ok: true, pageIndex: 2 })),
     setPageSize: vi.fn(async () => ({ ok: true, pageCount: 2 })),
     cropPages: vi.fn(async () => ({ ok: true, pageCount: 2 })),
     replacePages: vi.fn(async () => ({ ok: true, pageCount: 4 })),
@@ -170,6 +182,48 @@ describe('AGENT_TOOLS definitions', () => {
       const result = await executePdfTool(deps, call(tool.name, { page: 1, start: 1 }))
       expect(result.output).not.toContain('Unknown tool')
     }
+  })
+})
+
+describe('find_sensitive_info', () => {
+  const text = 'Mail ada@example.com, card 4111 1111 1111 1111, ref 12345'
+  const index: SearchIndex = [
+    { text, lower: text, items: [{ start: 0, end: text.length, x: 0, y: 700, w: 570, h: 10 }] },
+  ]
+
+  it('lists hits without marking by default', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(index) })
+    const result = await executePdfTool(deps, call('find_sensitive_info', {}))
+    expect(result.isError).toBeFalsy()
+    expect(result.output).toContain('Page 1 [email]: ada@example.com')
+    expect(result.output).toContain('Page 1 [credit-card]: 4111 1111 1111 1111')
+    expect(deps.addRedactions).not.toHaveBeenCalled()
+  })
+
+  it('queues pending redaction marks with mark=true', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(index) })
+    const result = await executePdfTool(
+      deps,
+      call('find_sensitive_info', { patterns: ['email'], mark: true }),
+    )
+    expect(result.output).toContain('Queued 1 hit(s)')
+    const marks = vi.mocked(deps.addRedactions).mock.calls[0]![0]
+    expect(marks).toHaveLength(1)
+    const [x1, y1, x2, y2] = marks[0]!.rect
+    expect(x1).toBeLessThan(50)
+    expect(x2).toBeGreaterThan(200)
+    expect(y1).toBeLessThan(700)
+    expect(y2).toBeGreaterThan(710)
+  })
+
+  it('rejects unknown patterns and refuses to mark a read-only document', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(index) })
+    const bad = await executePdfTool(deps, call('find_sensitive_info', { patterns: ['cn-id'] }))
+    expect(bad.isError).toBe(true)
+    const ro = makeDeps({ searchIndex: () => Promise.resolve(index), readOnly: () => true })
+    const res = await executePdfTool(ro, call('find_sensitive_info', { mark: true }))
+    expect(res.isError).toBe(true)
+    expect(ro.addRedactions).not.toHaveBeenCalled()
   })
 })
 
@@ -439,6 +493,104 @@ describe('edit_text', () => {
 })
 
 describe('edit_block', () => {
+  /** An address set line under line: one box of five one-line paragraphs (the
+      e-mail line sets the measure, so the shorter lines read as hard breaks) */
+  const address = (): SearchIndex => {
+    const lines: [string, number][] = [
+      ['Bill to', 30],
+      ['Fulan', 22],
+      ['Bandung', 36],
+      ['Indonesia', 40],
+      ['mail@example.co.id', 110],
+    ]
+    let text = ''
+    const items = lines.map(([t, w], i) => {
+      const start = text.length
+      text += (i ? ' ' : '') + t
+      return { start: start + (i ? 1 : 0), end: text.length, x: 250, y: 700 - i * 13.5, w, h: 9 }
+    })
+    return [{ text, lower: text.toLowerCase(), items }]
+  }
+
+  it('rewrites only the paragraph the anchor falls in, keeping the rest of its box', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(address()) })
+    const result = await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Bandung', new_text: 'Jakarta' }),
+    )
+    expect(result.isError).toBeUndefined()
+    const input = vi.mocked(deps.editText).mock.calls[0]![0]
+    expect(input.newText).toBe('Bill to\nFulan\nJakarta\nIndonesia\nmail@example.co.id')
+    expect(input.lineBaselines?.[0]).toBe(input.origin?.[1])
+  })
+
+  it('deletes just that paragraph of a stacked box when new_text is empty', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(address()) })
+    await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Fulan', new_text: '' }),
+    )
+    const input = vi.mocked(deps.editText).mock.calls[0]![0]
+    expect(input.newText).toBe('Bill to\nBandung\nIndonesia\nmail@example.co.id')
+  })
+
+  it("finds its box with the page's rules, as the editor does", async () => {
+    // A rule between "Fulan" and "Bandung": the box below it starts at "Bandung"
+    vi.mocked(extractPageRules).mockResolvedValueOnce([[240, 683.3, 400, 683.3]])
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(address()) })
+    await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Bandung', new_text: 'Jakarta' }),
+    )
+    const input = vi.mocked(deps.editText).mock.calls[0]![0]
+    // Without the rule the box would reach up to "Bill to"
+    expect(input.oldText.startsWith('Bandung\n')).toBe(true)
+    expect(input.oldText).not.toContain('Fulan')
+    expect(input.newText.startsWith('Jakarta\n')).toBe(true)
+  })
+
+  it("keeps the box's other paragraphs on their own lines and indents", async () => {
+    // Three list items, the wrapped ones with their continuation indented 12pt
+    const rows: [string, number, number, number][] = [
+      ['• First item runs the full measure and', 50, 700, 200],
+      ['wraps here', 62, 686, 60],
+      ['• Second item short', 50, 672, 120],
+      ['• Third item also runs the full measure', 50, 658, 200],
+      ['and wraps', 62, 644, 55],
+    ]
+    let text = ''
+    const items = rows.map(([t, x, y, w], i) => {
+      if (i) text += ' '
+      const start = text.length
+      text += t
+      return { start, end: text.length, x, y, w, h: 10 }
+    })
+    const index: SearchIndex = [{ text, lower: text.toLowerCase(), items }]
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(index) })
+    await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Second item', new_text: '• Second item' }),
+    )
+    const input = vi.mocked(deps.editText).mock.calls[0]![0]
+    expect(input.newText).toBe(
+      '• First item runs the full measure and\nwraps here\n• Second item\n' +
+        '• Third item also runs the full measure\nand wraps',
+    )
+    expect(input.lineXOffsets).toEqual([0, 12, 0, 0, 12])
+    expect(input.lineBaselines).toEqual([700, 686, 672, 658, 644])
+    expect(input.lineBaselines![0]).toBe(input.origin![1])
+  })
+
+  it('asks for a fragment inside one paragraph when the anchor spans two', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(address()) })
+    const result = await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Fulan Bandung', new_text: 'x' }),
+    )
+    expect(result.isError).toBe(true)
+    expect(deps.editText).not.toHaveBeenCalled()
+  })
+
   it('deletes the whole paragraph when new_text is empty', async () => {
     const deps = makeDeps()
     const result = await executePdfTool(
@@ -2272,9 +2424,41 @@ describe('add_form_mark', () => {
     expect(result.isError).toBeUndefined()
     expect(result.mutated).toBe(true)
     expect(result.output).toContain('unsaved')
-    // anchor box is [0,700,110,712]: mark (22 pt) starts 4 pt right of it, centered on its middle
-    expect(deps.addFormMark).toHaveBeenCalledWith(0, 'check', [114, 695, 136, 717])
+    // anchor box is [0,700,110,712]: mark (12 pt) starts 4 pt right of it, centered on its middle
+    expect(deps.addFormMark).toHaveBeenCalledWith(0, 'check', [114, 700, 126, 712])
     expect(deps.gotoPage).toHaveBeenCalledWith(1)
+  })
+
+  it('ticks the interactive check box under the mark instead of drawing', async () => {
+    const deps = makeDeps()
+    deps.formWidgets = () => [
+      {
+        kind: 'checkbox',
+        fieldName: 'agree',
+        readOnly: false,
+        rect: [116, 702, 124, 710],
+      } as never,
+    ]
+    const result = await executePdfTool(
+      deps,
+      call('add_form_mark', { page: 1, kind: 'check', anchor_text: 'Hello World' }),
+    )
+    expect(result.isError).toBeUndefined()
+    expect(deps.addFormMark).not.toHaveBeenCalled()
+    expect(deps.applyOps).toHaveBeenCalledWith([
+      { op: 'setFormValue', value: { name: 'agree', kind: 'checkbox', checked: true } },
+    ])
+    expect(result.output).toContain('agree')
+  })
+
+  it('fits the mark to a printed box under it', async () => {
+    const deps = makeDeps()
+    deps.pageBoxes = async () => [[117, 701, 125, 709]]
+    await executePdfTool(
+      deps,
+      call('add_form_mark', { page: 1, kind: 'cross', anchor_text: 'Hello World' }),
+    )
+    expect(deps.addFormMark).toHaveBeenCalledWith(0, 'cross', [117, 701, 125, 709])
   })
 
   it('places a cross at explicit top-left coordinates with a custom size', async () => {
@@ -2612,32 +2796,30 @@ describe('file-level page operations', () => {
   const fourPages = (over: Partial<PdfAiDeps> = {}) =>
     makeDeps({ pageCount: () => 4, pageOrder: () => [0, 1, 2, 3], ...over })
 
-  it('insert_blank_page runs after the user confirms and tells the model to re-read', async () => {
-    const deps = fourPages({ insertBlankPage: vi.fn(async () => ({ ok: true, pageCount: 5 })) })
+  it('insert_blank_page is a pending edit: no confirmation card, undoable', async () => {
+    const deps = fourPages({ insertBlankPage: vi.fn(() => ({ ok: true, pageIndex: 4 })) })
     const result = await executePdfTool(deps, call('insert_blank_page', { after_page: 2 }))
-    expect(deps.confirmFileOp).toHaveBeenCalledTimes(1)
+    expect(deps.confirmFileOp).not.toHaveBeenCalled()
     expect(deps.insertBlankPage).toHaveBeenCalledWith(1)
     expect(result.isError).toBeUndefined()
     expect(result.mutated).toBe(true)
     expect(result.output).toContain('page 3')
-    expect(result.output).toContain('5 pages')
-    expect(result.output).toContain('re-read')
+    expect(result.output).toContain('undoable')
+    expect(result.output).toContain('original page number, 5')
   })
 
   it('insert_blank_page 0 inserts at the front', async () => {
     const deps = fourPages()
     const result = await executePdfTool(deps, call('insert_blank_page', { after_page: 0 }))
-    expect(deps.insertBlankPage).toHaveBeenCalledWith(-1)
+    expect(deps.insertBlankPage).toHaveBeenCalledWith(null)
     expect(result.output).toContain('page 1')
   })
 
-  it('a declined card is a plain non-error output and nothing runs', async () => {
-    const deps = fourPages({ confirmFileOp: vi.fn(async () => false) })
+  it('insert_blank_page surfaces a rejected op as an error', async () => {
+    const deps = fourPages({ insertBlankPage: vi.fn(() => ({ ok: false, error: 'read-only' })) })
     const result = await executePdfTool(deps, call('insert_blank_page', { after_page: 1 }))
-    expect(result.isError).toBeUndefined()
-    expect(result.mutated).toBeUndefined()
-    expect(result.output).toContain('declined')
-    expect(deps.insertBlankPage).not.toHaveBeenCalled()
+    expect(result.isError).toBe(true)
+    expect(result.output).toContain('read-only')
   })
 
   it('stopping the run while the card is open reports the stop', async () => {
@@ -2664,7 +2846,6 @@ describe('file-level page operations', () => {
       }),
     })
     for (const c of [
-      call('insert_blank_page', { after_page: 2 }),
       call('crop_pages', { pages: '2', left: 0.1, top: 0, right: 0.9, bottom: 1 }),
       call('extract_pages', { pages: '2-3' }),
       call('replace_pages', { pages: '2' }),
@@ -2698,8 +2879,10 @@ describe('file-level page operations', () => {
 
   it('translates original page numbers through the visible order', async () => {
     const deps = fourPages({ pageOrder: () => [2, 0, 1, 3] })
-    await executePdfTool(deps, call('insert_blank_page', { after_page: 1 }))
-    expect(deps.insertBlankPage).toHaveBeenCalledWith(1)
+    // Pending edit: the op addresses the original page index (page 1 on screen is original page 2)
+    const inserted = await executePdfTool(deps, call('insert_blank_page', { after_page: 1 }))
+    expect(deps.insertBlankPage).toHaveBeenCalledWith(0)
+    expect(inserted.output).toContain('page 3')
     await executePdfTool(
       deps,
       call('crop_pages', { pages: '1,3', left: 0.1, top: 0, right: 0.9, bottom: 1 }),
