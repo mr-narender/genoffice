@@ -38,6 +38,70 @@ const indexerWithShortTimeout = () =>
 const notesPath = () => join(dir, 'good', 'notes.md')
 const poisonPath = () => join(dir, 'hang', 'poison.pdf')
 
+describe('FileIndexer idle worker', () => {
+  it('retires the worker once scan and queue are idle, and spawns a fresh one for the next scan', async () => {
+    indexer = new FileIndexer(
+      store,
+      WORKER,
+      { roots: () => [dir], extraPaths: () => [] },
+      400,
+      256,
+      100,
+    )
+    await indexer.scan()
+    await vi.waitFor(
+      () => {
+        expect(store.listAll().get(notesPath())?.status).toBe('ok')
+        expect(store.listAll().get(poisonPath())?.status).toBe('error')
+      },
+      { timeout: 5_000, interval: 25 },
+    )
+    await vi.waitFor(() => expect(indexer!.workerIsRunning()).toBe(false), {
+      timeout: 2_000,
+      interval: 25,
+    })
+    const before = store.listAll().get(notesPath())!
+    writeFileSync(notesPath(), 'searchable body text, revised and longer')
+    await indexer.scan()
+    expect(indexer.workerIsRunning()).toBe(true)
+    await vi.waitFor(
+      () => {
+        const after = store.listAll().get(notesPath())
+        expect(after?.status).toBe('ok')
+        expect(after?.sizeBytes).toBeGreaterThan(before.sizeBytes)
+      },
+      { timeout: 5_000, interval: 25 },
+    )
+  })
+})
+
+describe('FileIndexer worker replacement', () => {
+  it('a scan started while the retired worker is still exiting is answered by the new one', async () => {
+    indexer = new FileIndexer(
+      store,
+      WORKER,
+      { roots: () => [dir], extraPaths: () => [] },
+      400,
+      256,
+      100,
+    )
+    await indexer.scan()
+    await vi.waitFor(() => expect(store.listAll().get(notesPath())?.status).toBe('ok'), {
+      timeout: 5_000,
+      interval: 25,
+    })
+    writeFileSync(join(dir, 'good', 'later.md'), 'added after the first scan')
+    // retire the worker and immediately scan: the old worker's exit event lands
+    // while the new worker's scan request is in flight
+    ;(indexer as unknown as { recycleWorker(): void }).recycleWorker()
+    await indexer.scan()
+    await vi.waitFor(
+      () => expect(store.listAll().get(join(dir, 'good', 'later.md'))?.status).toBe('ok'),
+      { timeout: 5_000, interval: 25 },
+    )
+  })
+})
+
 describe('FileIndexer wedged-worker recovery', () => {
   it('fails a hung extraction on timeout and keeps indexing the rest of the queue', async () => {
     indexer = indexerWithShortTimeout()
@@ -68,7 +132,7 @@ describe('FileIndexer wedged-worker recovery', () => {
       { timeout: 5_000, interval: 25 },
     )
     expect(store.listAll().get(notesPath())?.status).toBe('ok')
-    // error rows are retried on every scan; the retry must not wedge either
+    // an unchanged error row is not re-queued; the rescan itself must not wedge
     await indexer.scan()
     await vi.waitFor(
       () => {
@@ -77,5 +141,30 @@ describe('FileIndexer wedged-worker recovery', () => {
       { timeout: 5_000, interval: 25 },
     )
     expect(store.listAll().get(notesPath())?.status).toBe('ok')
+  })
+})
+
+describe('FileIndexer with a worker that cannot load', () => {
+  it('says so, ends the scan, and does not start another on the next search', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      indexer = new FileIndexer(
+        store,
+        join(__dirname, 'file-index-crash-worker.mjs'),
+        { roots: () => [dir], extraPaths: () => [] },
+        400,
+      )
+      await indexer.scan()
+      expect(warn).toHaveBeenCalledWith(
+        '[file-index] worker failed:',
+        'worker module failed to load',
+      )
+      expect(indexer.progress()).toEqual({ indexed: 0, pending: 0, scanning: false })
+      // what a search does on every call: a scan that just failed is not stale yet
+      indexer.refreshIfStale(60_000)
+      expect(indexer.progress().scanning).toBe(false)
+    } finally {
+      warn.mockRestore()
+    }
   })
 })

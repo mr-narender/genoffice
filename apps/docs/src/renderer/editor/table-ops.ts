@@ -1,5 +1,6 @@
-import type { Fragment, Node as PmNode, Schema } from '@tiptap/pm/model'
-import type { Command, EditorState, Transaction } from '@tiptap/pm/state'
+import type { Editor } from '@tiptap/core'
+import type { Fragment, Node as PmNode, ResolvedPos, Schema } from '@tiptap/pm/model'
+import type { Command, EditorState, Selection, Transaction } from '@tiptap/pm/state'
 import { NodeSelection, TextSelection } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
 import {
@@ -17,11 +18,110 @@ import { t } from '../i18n/locale'
 import {
   columnWidthsPx,
   copyCellFormatting,
+  derivedWidthsPx,
   insertColumnAt,
   insertRowAt,
   pctOf,
   reflowColumns,
 } from '../ai/table-ops'
+import { rowPageExtraPx } from './table-row-drag'
+import { TRACK_IGNORE, activeTracking, revisionDateNow, withTrackMarker } from './revisions'
+import { cellAttrsUnder, rowLookUnder, tblPrExWith } from './table-row-look'
+
+/** cells (by position in the table) covering grid columns [left, right) */
+function columnCells(table: PmNode, map: TableMap, left: number, right: number): number[] {
+  const seen = new Set<number>()
+  for (let row = 0; row < map.height; row++)
+    for (let col = left; col < right; col++) seen.add(map.map[row * map.width + col]!)
+  return [...seen]
+}
+
+/** Word records a column insert as w:cellIns on each new cell */
+function recordColumnInsert(
+  tr: Transaction,
+  tablePos: number,
+  left: number,
+  right: number,
+  author: string,
+): void {
+  const table = tr.doc.nodeAt(tablePos)!
+  const map = TableMap.get(table)
+  const date = revisionDateNow()
+  for (const pos of columnCells(table, map, left, right)) {
+    const rect = map.findCell(pos)
+    // a widened merged cell is not a new one
+    if (rect.left < left || rect.right > right) continue
+    const cell = table.nodeAt(pos)!
+    tr.setNodeMarkup(tablePos + 1 + pos, undefined, {
+      ...cell.attrs,
+      cellRevision: { kind: 'ins', author, date },
+      rawTcPr: withTrackMarker(
+        cell.attrs.rawTcPr as string | null,
+        'w:cellIns',
+        'w:tcPr',
+        author,
+        date,
+      ),
+    })
+  }
+  tr.setMeta(TRACK_IGNORE, true)
+}
+
+/** Word keeps a tracked-deleted column visible: w:cellDel on each cell, its text struck */
+function recordColumnDelete(
+  state: EditorState,
+  tablePos: number,
+  left: number,
+  right: number,
+  author: string,
+): Transaction | null {
+  const table = state.doc.nodeAt(tablePos)!
+  const map = TableMap.get(table)
+  // a merged cell reaching into surviving columns cannot carry the deletion: it stays
+  const cells = columnCells(table, map, left, right).filter((pos) => {
+    const rect = map.findCell(pos)
+    return rect.left >= left && rect.right <= right
+  })
+  if (cells.length === 0) return null
+  const ownInsertion = (pos: number) => {
+    const rev = table.nodeAt(pos)!.attrs.cellRevision as { kind?: string; author?: string } | null
+    return rev?.kind === 'ins' && rev.author === author
+  }
+  if (cells.every(ownInsertion)) return null
+  return markCellsDeleted(
+    state,
+    cells.map((pos): [number, PmNode] => [tablePos + 1 + pos, table.nodeAt(pos)!]),
+    author,
+    null,
+  )
+}
+
+/** the cells stay, marked w:cellDel with their text struck; `shift` tells an acceptance the cells below move up */
+function markCellsDeleted(
+  state: EditorState,
+  cells: Array<[number, PmNode]>,
+  author: string,
+  shift: 'up' | null,
+): Transaction {
+  const date = revisionDateNow()
+  const tr = state.tr.setMeta(TRACK_IGNORE, true)
+  const del = state.schema.marks.del.create({ author, date })
+  for (const [at, cell] of [...cells].sort((a, b) => b[0] - a[0])) {
+    tr.setNodeMarkup(at, undefined, {
+      ...cell.attrs,
+      cellRevision: { kind: 'del', author, date, ...(shift ? { shift } : {}) },
+      rawTcPr: withTrackMarker(
+        cell.attrs.rawTcPr as string | null,
+        'w:cellDel',
+        'w:tcPr',
+        author,
+        date,
+      ),
+    })
+    tr.addMark(at + 1, at + cell.nodeSize - 1, del)
+  }
+  return tr
+}
 
 /** Word's Table menu operations that prosemirror-tables has no command for.
  *  Structural edits rebuild the whole table node from a placed-cell grid: a
@@ -289,15 +389,29 @@ export function splitCellsInto(rows: number, cols: number, mergeFirst: boolean):
   }
 }
 
-/** Split Table: the selection's first row starts a new table, an empty paragraph between */
+/**
+ * Split Table: the selection's first row starts a new table, an empty paragraph
+ * between; from the first row the paragraph goes above the table.
+ */
 export function splitTableAtSelection(): Command {
   return (state, dispatch) => {
     if (!isInTable(state)) return false
     const rect = selectedRect(state)
     const row = rect.top
-    if (row <= 0) return false
     const { table } = rect
     const tablePos = rect.tableStart - 1
+    if (row <= 0) {
+      // Word: in the first row there is nothing to cut off, so the table moves down a paragraph
+      const $table = state.doc.resolve(tablePos)
+      const paragraph = table.type.schema.nodes.docParagraph
+      if (!$table.parent.canReplaceWith($table.index(), $table.index(), paragraph)) return false
+      if (dispatch) {
+        const tr = state.tr.insert(tablePos, paragraph.create())
+        dispatch(tr.setSelection(TextSelection.create(tr.doc, tablePos + 1)).scrollIntoView())
+      }
+      return true
+    }
+    if (!dispatch) return true
     const g = gridOf(table)
     const schema = table.type.schema
     const upper: GridCell[] = []
@@ -339,9 +453,199 @@ export function splitTableAtSelection(): Command {
       lowerTable,
     ])
     caretIntoCell(tr, tablePos + upperTable.nodeSize + gap.nodeSize, lowerTable, 0, 0)
-    dispatch?.(tr.scrollIntoView())
+    dispatch(tr.scrollIntoView())
     return true
   }
+}
+
+// px-rounded grids of two tables drift apart by a fraction per column
+const EDGE_SNAP_PX = 1.5
+
+/**
+ * Whether Word would make one table of the two once nothing stands between
+ * them. Floating tables, tables of opposite direction, content controls and
+ * tables that are a tracked insertion or deletion stay apart.
+ */
+export function joinableTables(upper: PmNode, lower: PmNode): boolean {
+  if (upper.type.name !== 'docTable' || lower.type !== upper.type) return false
+  const plain = (table: PmNode) =>
+    !table.attrs.tblFloatSource && !table.attrs.sdtShell && !table.attrs.blockRevision
+  return (
+    plain(upper) &&
+    plain(lower) &&
+    !!upper.attrs.bidiVisual === !!lower.attrs.bidiVisual &&
+    rowLookUnder(upper, lower) !== false
+  )
+}
+
+/**
+ * The lower table's rows and cells as they go under the upper table: each row
+ * states the table formatting the upper table does not share (w:tblPrEx), its
+ * cells draw it, and a header-row cell becomes a plain one. Null when a row's
+ * own exception bytes cannot take the addition.
+ */
+function lowerHalf(upper: PmNode, lower: PmNode, g: Grid): Grid | null {
+  const look = rowLookUnder(upper, lower)
+  if (look === false) return null
+  const plainCell = lower.type.schema.nodes.docTableCell
+  const real = (c: GridCell) => !c.node.attrs.gridGap || c.node.attrs.mergeGap
+  const edges = g.rows.map(() => ({ first: Infinity, last: -1 }))
+  for (const c of g.cells.filter(real))
+    for (let row = c.top; row < c.top + c.rowspan; row++) {
+      edges[row].first = Math.min(edges[row].first, c.left)
+      edges[row].last = Math.max(edges[row].last, c.left)
+    }
+  const cells = g.cells.map((c) => {
+    const attrs =
+      look && !c.node.attrs.gridGap
+        ? cellAttrsUnder(c.node.attrs, look, {
+            firstInRow: c.left === edges[c.top].first,
+            lastInRow: c.left === edges[c.top].last,
+            firstRow: false,
+            lastRow: c.top + c.rowspan === g.rows.length,
+          })
+        : c.node.attrs
+    if (attrs === c.node.attrs && c.node.type === plainCell) return c
+    return { ...c, node: plainCell.create(attrs, c.node.content) }
+  })
+  if (!look) return { ...g, cells }
+  const rows: PmNode[] = []
+  for (const row of g.rows) {
+    const rawTblPrEx = tblPrExWith(row.attrs.rawTblPrEx as string | null, look)
+    if (rawTblPrEx === null) return null
+    rows.push(row.type.create({ ...row.attrs, rawTblPrEx }))
+  }
+  return { ...g, rows, cells }
+}
+
+function columnEdges(widths: number[]): number[] {
+  const edges = [0]
+  for (const w of widths) edges.push(edges[edges.length - 1] + w)
+  return edges
+}
+
+/** `edges` with each one moved onto a `fixed` edge it nearly meets, order kept */
+function snapEdges(edges: number[], fixed: number[]): number[] {
+  const out: number[] = []
+  edges.forEach((edge, i) => {
+    const near = fixed.find((f) => Math.abs(f - edge) <= EDGE_SNAP_PX)
+    const free =
+      near !== undefined &&
+      (i === 0 || near > out[i - 1]) &&
+      (i === edges.length - 1 || near < edges[i + 1])
+    out.push(free ? near : edge)
+  })
+  return out
+}
+
+/**
+ * The inverse of Split Table: the lower table's rows go on as rows of the
+ * upper one, which keeps its table properties. Each row keeps its own cell
+ * widths: the grid becomes the union of both tables' column edges, cells span
+ * what they covered, and rows of the narrower table end in a w:gridAfter gap.
+ */
+export function joinTables(upper: PmNode, lower: PmNode): PmNode | null {
+  if (!joinableTables(upper, lower)) return null
+  const a = gridOf(upper)
+  const b = lowerHalf(upper, lower, gridOf(lower))
+  if (!b) return null
+  const below = (cells: GridCell[]) => cells.map((c) => ({ ...c, top: c.top + a.rows.length }))
+  const rows = [...a.rows, ...b.rows]
+  const pxA = columnWidthsPx(upper, a.map)
+  const pxB = columnWidthsPx(lower, b.map)
+  const edgesA = columnEdges(pxA ?? derivedWidthsPx(upper, a.map))
+  const edgesB = snapEdges(columnEdges(pxB ?? derivedWidthsPx(lower, b.map)), edgesA)
+  if (
+    !pxA &&
+    !pxB &&
+    edgesB.every((edge, i) => edge === edgesA[i]) &&
+    edgesB.length === edgesA.length
+  )
+    return buildTable(upper, rows, [...a.cells, ...below(b.cells)])
+  const edges = [...new Set([...edgesA, ...edgesB])].sort((x, y) => x - y)
+  const widths = edges.slice(1).map((edge, i) => edge - edges[i])
+  const schema = upper.type.schema
+  const onUnion = (g: Grid, own: number[]): GridCell[] => {
+    const at = (col: number) => edges.indexOf(own[col])
+    const cells = g.cells.map((c) => {
+      const left = at(c.left)
+      return { ...c, left, colspan: at(c.left + c.colspan) - left }
+    })
+    const end = at(g.map.width)
+    if (end === widths.length) return cells
+    for (let row = 0; row < g.rows.length; row++) {
+      const last = cells.find(
+        (c) => c.top <= row && row < c.top + c.rowspan && c.left + c.colspan === end,
+      )
+      if (!last) continue
+      if (last.node.attrs.gridGap) last.colspan = widths.length - last.left
+      else
+        cells.push({
+          node: last.node.type.create(
+            {
+              ...last.node.attrs,
+              gridGap: true,
+              mergeGap: false,
+              fill: null,
+              borders: null,
+              cellRevision: null,
+            },
+            blankCellContent(schema, last.node),
+          ),
+          top: row,
+          left: end,
+          rowspan: 1,
+          colspan: widths.length - end,
+        })
+    }
+    return cells
+  }
+  const sized = (c: GridCell): GridCell => ({
+    ...c,
+    node: c.node.type.create(
+      { ...c.node.attrs, colwidth: widths.slice(c.left, c.left + c.colspan) },
+      c.node.content,
+    ),
+  })
+  const total = edges[edges.length - 1]
+  const upperGridHolds = edges.length === edgesA.length
+  // a percentage grid that holds stays one: the lower cells drop their px widths for its shares
+  if (!pxA && upperGridHolds) {
+    const shared = (c: GridCell): GridCell => ({
+      ...c,
+      node: c.node.type.create({ ...c.node.attrs, colwidth: null }, c.node.content),
+    })
+    return buildTable(upper, rows, [...a.cells, ...below(onUnion(b, edgesB)).map(shared)])
+  }
+  return buildTable(
+    upper,
+    rows,
+    [...onUnion(a, edgesA), ...below(onUnion(b, edgesB))].map(sized),
+    // the upper table's own grid, unchanged, keeps its declared shares
+    upperGridHolds
+      ? upper.attrs
+      : {
+          ...upper.attrs,
+          colWidthsPct: widths.map((w) => (w / total) * 100),
+          widthPx: upper.attrs.widthPx == null ? null : Math.ceil(total - 1e-6),
+        },
+  )
+}
+
+/**
+ * Join the table at `pos` with the table right after it. A caret left on the
+ * seam goes where Word leaves it: the first cell of what was the lower table.
+ */
+export function joinTablesAt(tr: Transaction, pos: number): boolean {
+  const upper = tr.doc.nodeAt(pos)
+  const lower = upper && tr.doc.nodeAt(pos + upper.nodeSize)
+  const joined = upper && lower && joinTables(upper, lower)
+  if (!joined) return false
+  const end = pos + upper.nodeSize + lower.nodeSize
+  const caretOnSeam = tr.selection.from >= pos && tr.selection.to <= end
+  tr.replaceWith(pos, end, joined)
+  if (caretOnSeam) caretIntoCell(tr, pos, joined, upper.childCount, 0)
+  return true
 }
 
 /** rows of a multi-row selection, else the whole table */
@@ -366,7 +670,10 @@ export function distributeRowsEvenly(view: EditorView): boolean {
   const heights: number[] = []
   for (let i = from; i < to; i++) {
     const dom = view.nodeDOM(offsets[i])
-    if (dom instanceof HTMLElement) heights.push(dom.getBoundingClientRect().height / zoom)
+    if (!(dom instanceof HTMLElement)) continue
+    const painted = dom.getBoundingClientRect().height / zoom
+    const own = dom instanceof HTMLTableRowElement ? painted - rowPageExtraPx(dom) : painted
+    heights.push(own > 0 ? own : painted)
   }
   const avgPx = heights.reduce((a, b) => a + b, 0) / Math.max(1, heights.length)
   if (!(avgPx > 0)) return false
@@ -430,8 +737,10 @@ export function insertRowsOrColumns(
       dispatch?.(tr)
       return true
     }
-    const at = where === 'left' ? rect.left : rect.right
-    const ref = where === 'left' ? rect.left : rect.right - 1
+    // left / right are the sides on screen: a right-to-left table lays its columns out from the right
+    const before = (where === 'left') !== (rect.table.attrs.bidiVisual === true)
+    const at = before ? rect.left : rect.right
+    const ref = before ? rect.left : rect.right - 1
     const widths = columnWidthsPx(rect.table, rect.map)
     const pct = pctOf(rect.table, rect.map, widths)
     const newWidths = widths ? [...widths] : null
@@ -445,25 +754,233 @@ export function insertRowsOrColumns(
       tr,
       tablePos,
       (r) => r.left >= at && r.left < at + n && r.right === r.left + 1,
-      (r) => [r.top, where === 'left' ? at + n : at - 1],
+      (r) => [r.top, before ? at + n : at - 1],
     )
     const total = newWidths?.reduce((sum, w) => sum + w, 0) ?? 0
     // over-wide grids shrink proportionally into the content box (Word keeps the page width)
     const fitted =
       newWidths && total > maxWidthPx ? newWidths.map((w) => (w * maxWidthPx) / total) : newWidths
     reflowColumns(tr, tablePos, fitted, newPct)
+    const track = activeTracking(state)
+    if (track) recordColumnInsert(tr, tablePos, at, at + n, track.author)
     dispatch?.(tr)
     return true
   }
 }
 
-export type DeleteCellsMode = 'shiftLeft' | 'shiftUp' | 'row' | 'column'
-
-/** shifting cells needs a plain grid: merged cells would leave holes Word refuses too */
-export function canShiftCells(state: EditorState): boolean {
+/** Delete Columns: prosemirror-tables removes the cells but leaves the table's
+ *  width grid untouched, so the surviving columns inherit the deleted columns'
+ *  shares and the layout shifts (public issue #2231). Word keeps the surviving
+ *  columns' widths: drop the deleted columns' entries and reflow — a px grid
+ *  shrinks the table by the deleted width, a percentage grid renormalizes onto
+ *  the survivors. */
+export const deleteTableColumn: Command = (state, dispatch) => {
   if (!isInTable(state)) return false
   const rect = selectedRect(state)
-  return gridOf(rect.table).cells.every((c) => c.colspan === 1 && c.rowspan === 1)
+  const tablePos = rect.tableStart - 1
+  const track = activeTracking(state)
+  const recorded = track && recordColumnDelete(state, tablePos, rect.left, rect.right, track.author)
+  if (recorded) {
+    dispatch?.(recorded)
+    return true
+  }
+  const widths = columnWidthsPx(rect.table, rect.map)
+  const pct = pctOf(rect.table, rect.map, widths)
+  const captured: { tr?: Transaction } = {}
+  if (!deleteColumn(state, (t) => (captured.tr = t)) || !captured.tr) return false
+  const tr = captured.tr
+  if (!tr.doc.nodeAt(tablePos)) return false
+  // the grid lost [rect.left, rect.right): reflowColumns re-derives every
+  // cell's px slice and renormalizes the table's shares over the survivors
+  const keep = (col: number) => col < rect.left || col >= rect.right
+  reflowColumns(
+    tr,
+    tablePos,
+    widths ? widths.filter((_, col) => keep(col)) : null,
+    pct.filter((_, col) => keep(col)),
+  )
+  dispatch?.(tr)
+  return true
+}
+
+export type DeleteCellsMode = 'shiftLeft' | 'shiftUp' | 'row' | 'column'
+
+/** along a row (shift right / left) or along a column (shift down / up) */
+export type ShiftAxis = 'row' | 'column'
+
+interface CellRect {
+  top: number
+  left: number
+  bottom: number
+  right: number
+}
+
+const covers = (c: GridCell, row: number, col: number) =>
+  c.top <= row && row < c.top + c.rowspan && c.left <= col && col < c.left + c.colspan
+
+/** a merged cell is in the way when the cells that move would have to move through it */
+function shiftable(cells: GridCell[], rect: CellRect, axis: ShiftAxis): boolean {
+  return cells.every((c) => {
+    if (axis === 'row') {
+      const inRows = c.top < rect.bottom && c.top + c.rowspan > rect.top
+      return !inRows || c.left + c.colspan <= rect.left || c.rowspan === 1
+    }
+    const inCols = c.left < rect.right && c.left + c.colspan > rect.left
+    if (!inCols || c.top + c.rowspan <= rect.top) return true
+    return c.rowspan === 1 && c.left >= rect.left && c.left + c.colspan <= rect.right
+  })
+}
+
+/** whether the cells after (row) or below (column) the selection can move: no merged cell stands in their way */
+export function canShiftCells(state: EditorState, axis: ShiftAxis): boolean {
+  if (!isInTable(state)) return false
+  const rect = selectedRect(state)
+  return shiftable(unitGaps(gridOf(rect.table).cells), rect, axis)
+}
+
+/** a row's w:gridBefore / w:gridAfter of several columns reads as one wide placeholder: one per column here */
+function unitGaps(cells: GridCell[]): GridCell[] {
+  return cells.flatMap((c) => {
+    if (!c.node.attrs.gridGap || c.colspan === 1) return [c]
+    const widths = cellWidths(c)
+    return Array.from({ length: c.colspan }, (_, i) => ({
+      node: c.node.type.create(
+        { ...c.node.attrs, colspan: 1, colwidth: widths ? [widths[i]] : null },
+        c.node.content,
+      ),
+      top: c.top,
+      left: c.left + i,
+      rowspan: 1,
+      colspan: 1,
+    }))
+  })
+}
+
+const gapLike = (schema: Schema, like: GridCell, top: number, left: number): GridCell => ({
+  node: like.node.type.create(
+    { ...like.node.attrs, gridGap: true, fill: null, borders: null, cellRevision: null },
+    blankCellContent(schema, like.node),
+  ),
+  top,
+  left,
+  rowspan: 1,
+  colspan: 1,
+})
+
+export type InsertCellsMode = 'shiftRight' | 'shiftDown'
+
+/**
+ * Insert Cells…: as many blank cells as are selected go in at the selection.
+ * Shifting right pushes the rest of each selected row along, so those rows
+ * stick out past the others (which save a w:gridAfter); shifting down adds
+ * rows at the bottom and moves the selected columns' cells into them.
+ */
+export function insertCells(mode: InsertCellsMode): Command {
+  return (state, dispatch) => {
+    if (!canShiftCells(state, mode === 'shiftRight' ? 'row' : 'column')) return false
+    const rect = selectedRect(state)
+    const { table } = rect
+    const tablePos = rect.tableStart - 1
+    const g = gridOf(table)
+    const cells = unitGaps(g.cells)
+    const schema = table.type.schema
+    const cellAt = (row: number, col: number) => cells.find((c) => covers(c, row, col))!
+    const inRect = (c: GridCell) =>
+      c.top >= rect.top && c.top < rect.bottom && c.left >= rect.left && c.left < rect.right
+    if (cells.some((c) => inRect(c) && c.node.attrs.gridGap)) return false
+    const track = activeTracking(state)
+    const date = revisionDateNow()
+    // `shift` tells a rejection which way the cells came: it is not in the file
+    const fresh = (like: GridCell, top: number, left: number, shift: string | null): GridCell => ({
+      node: like.node.type.create(
+        {
+          ...like.node.attrs,
+          cellRevision: track
+            ? { kind: 'ins', author: track.author, date, ...(shift ? { shift } : {}) }
+            : null,
+          rawTcPr: track
+            ? withTrackMarker(
+                like.node.attrs.rawTcPr as string | null,
+                'w:cellIns',
+                'w:tcPr',
+                track.author,
+                date,
+              )
+            : like.node.attrs.rawTcPr,
+        },
+        blankCellContent(schema, like.node),
+      ),
+      top,
+      left,
+      rowspan: 1,
+      colspan: like.colspan,
+    })
+    const width = rect.right - rect.left
+    const height = rect.bottom - rect.top
+    const placed: GridCell[] = []
+    let rows = g.rows
+    let widths = columnWidthsPx(table, g.map)
+    let pct = pctOf(table, g.map, widths)
+    if (mode === 'shiftRight') {
+      const realEnd = (row: number) =>
+        Math.max(
+          0,
+          ...cells
+            .filter((c) => c.top <= row && row < c.top + c.rowspan && !c.node.attrs.gridGap)
+            .map((c) => c.left + c.colspan),
+        )
+      let gridWidth = g.map.width
+      for (let row = rect.top; row < rect.bottom; row++)
+        gridWidth = Math.max(gridWidth, realEnd(row) + width)
+      for (let row = 0; row < g.map.height; row++) {
+        const shifted = row >= rect.top && row < rect.bottom
+        const end = realEnd(row) + (shifted ? width : 0)
+        for (const c of cells.filter((x) => x.top === row)) {
+          // the placeholders after the row's last cell are laid out again below
+          if (c.node.attrs.gridGap && c.left >= realEnd(row)) continue
+          placed.push(shifted && c.left >= rect.left ? { ...c, left: c.left + width } : c)
+          if (shifted && inRect(c)) placed.push(fresh(c, row, c.left, null))
+        }
+        const last = cellAt(row, realEnd(row) - 1)
+        for (let col = end; col < gridWidth; col++) placed.push(gapLike(schema, last, row, col))
+      }
+      // a column the cells are pushed into is as wide as the one they came from
+      for (let col = g.map.width; col < gridWidth; col++) {
+        widths = widths && [...widths, widths[col - width]]
+        pct = [...pct, pct[col - width]]
+      }
+    } else {
+      const bottom = g.rows[g.rows.length - 1]
+      rows = [
+        ...g.rows,
+        ...Array.from({ length: height }, () => bottom.type.create(blankRowAttrs(bottom))),
+      ]
+      for (const c of cells) {
+        const moved = c.left >= rect.left && c.left < rect.right && c.top >= rect.top
+        placed.push(moved ? { ...c, top: c.top + height } : c)
+        if (inRect(c)) placed.push(fresh(c, c.top, c.left, 'down'))
+      }
+      const lastRow = cells.filter(
+        (c) => c.top + c.rowspan === g.map.height && (c.left < rect.left || c.left >= rect.right),
+      )
+      for (let i = 0; i < height; i++) {
+        const row = g.map.height + i
+        for (const above of lastRow)
+          placed.push(
+            above.node.attrs.gridGap
+              ? gapLike(schema, above, row, above.left)
+              : fresh(above, row, above.left, 'row'),
+          )
+      }
+    }
+    const next = buildTable(table, rows, placed)
+    const tr = state.tr.replaceWith(tablePos, tablePos + table.nodeSize, next)
+    if (mode === 'shiftRight') reflowColumns(tr, tablePos, widths, pct)
+    caretIntoCell(tr, tablePos, tr.doc.nodeAt(tablePos)!, rect.top, rect.left)
+    if (track) tr.setMeta(TRACK_IGNORE, true)
+    dispatch?.(tr)
+    return true
+  }
 }
 
 /** Delete Cells… dialog */
@@ -471,66 +988,73 @@ export function deleteCells(mode: DeleteCellsMode): Command {
   return (state, dispatch) => {
     if (!isInTable(state)) return false
     if (mode === 'row') return deleteRow(state, dispatch)
-    if (mode === 'column') return deleteColumn(state, dispatch)
-    if (!canShiftCells(state)) return false
+    if (mode === 'column') return deleteTableColumn(state, dispatch)
+    if (!canShiftCells(state, mode === 'shiftLeft' ? 'row' : 'column')) return false
     const rect = selectedRect(state)
     const { table } = rect
     const tablePos = rect.tableStart - 1
     const g = gridOf(table)
+    const cells = unitGaps(g.cells)
     const schema = table.type.schema
     const doomed = new Set<GridCell>()
-    for (const c of g.cells) {
+    for (const c of cells) {
       if (c.top >= rect.top && c.top < rect.bottom && c.left >= rect.left && c.left < rect.right)
         doomed.add(c)
     }
     if (doomed.size === 0) return false
+    const track = activeTracking(state)
+    const live = selectedCells(state)
+    const ownInsertion = ([, cell]: [number, PmNode]) => {
+      const rev = cell.attrs.cellRevision as { kind?: string; author?: string } | null
+      return rev?.kind === 'ins' && rev.author === track?.author
+    }
+    if (track && live.length > 0 && !live.every(ownInsertion)) {
+      dispatch?.(markCellsDeleted(state, live, track.author, mode === 'shiftUp' ? 'up' : null))
+      return true
+    }
     const width = rect.right - rect.left
     const height = rect.bottom - rect.top
     const placed: GridCell[] = []
     if (mode === 'shiftLeft') {
       // the row shortens; a borderless placeholder keeps the grid rectangular (saves as w:gridAfter)
-      for (const c of g.cells) {
+      for (const c of cells) {
         if (doomed.has(c)) continue
         const inRows = c.top >= rect.top && c.top < rect.bottom
         placed.push(inRows && c.left >= rect.right ? { ...c, left: c.left - width } : c)
       }
       for (let r = rect.top; r < rect.bottom; r++) {
-        for (let i = 0; i < width; i++) {
-          const gone = [...doomed].find((c) => c.top === r && c.left === rect.left + i)!
-          placed.push({
-            node: gone.node.type.create(
-              { ...gone.node.attrs, gridGap: true, fill: null, borders: null },
-              blankCellContent(schema, gone.node),
-            ),
-            top: r,
-            left: g.map.width - width + i,
-            rowspan: 1,
-            colspan: 1,
-          })
-        }
+        const gone = [...doomed].find((c) => c.top === r)!
+        for (let i = 0; i < width; i++)
+          placed.push(gapLike(schema, gone, r, g.map.width - width + i))
       }
     } else {
-      for (const c of g.cells) {
+      for (const c of cells) {
         if (doomed.has(c)) continue
         const inCols = c.left >= rect.left && c.left < rect.right
         placed.push(inCols && c.top >= rect.bottom ? { ...c, top: c.top - height } : c)
       }
-      for (let col = rect.left; col < rect.right; col++) {
+      const lastRow = cells.filter(
+        (c) => c.top === g.map.height - 1 && c.left >= rect.left && c.left < rect.right,
+      )
+      for (const last of lastRow) {
         for (let i = 0; i < height; i++) {
-          const last = g.cells.find((c) => c.left === col && c.top === g.map.height - 1)!
           placed.push({
             node: last.node.type.create(last.node.attrs, blankCellContent(schema, last.node)),
             top: g.map.height - height + i,
-            left: col,
+            left: last.left,
             rowspan: 1,
-            colspan: 1,
+            colspan: last.colspan,
           })
         }
       }
     }
     // rows left with placeholders only are gone (Word deletes them); an emptied
     // table becomes a paragraph, so the save never writes a w:tr without a w:tc
-    const liveRows = new Set(placed.filter((c) => !c.node.attrs.gridGap).map((c) => c.top))
+    const liveRows = new Set(
+      placed
+        .filter((c) => !c.node.attrs.gridGap)
+        .flatMap((c) => Array.from({ length: c.rowspan }, (_, i) => c.top + i)),
+    )
     if (liveRows.size === 0) {
       dispatch?.(
         state.tr.replaceWith(
@@ -668,16 +1192,98 @@ export function tableCellsSelection(state: EditorState): CellSelection | null {
   return CellSelection.create(state.doc, start + map.map[0], start + map.map[map.map.length - 1])
 }
 
-/** ribbon table commands on a selected table act on all of its cells (Word) */
+/** the block of cells between two positions in different cells of one table */
+export function cellsBetween($anchor: ResolvedPos, $head: ResolvedPos): CellSelection | null {
+  for (let depth = Math.min($anchor.depth, $head.depth) - 2; depth >= 0; depth--) {
+    const table = $anchor.node(depth)
+    if (table.type.spec.tableRole !== 'table') continue
+    if (table !== $head.node(depth) || $anchor.start(depth) !== $head.start(depth)) continue
+    const from = $anchor.before(depth + 2)
+    const to = $head.before(depth + 2)
+    return from === to ? null : CellSelection.create($anchor.doc, from, to)
+  }
+  return null
+}
+
+/**
+ * A text selection running from one cell to another of the same table, as the block of cells
+ * between them: Word's table commands act on those cells (genspark-ai/genoffice#3312).
+ */
+export function draggedCellsSelection(state: EditorState): CellSelection | null {
+  const sel = state.selection
+  if (!(sel instanceof TextSelection) || sel.empty) return null
+  return cellsBetween(sel.$anchor, sel.$head)
+}
+
+/** the cells a table command acts on when the selection is not a caret or cells already */
+export function commandCellsSelection(state: EditorState): CellSelection | null {
+  return tableCellsSelection(state) ?? draggedCellsSelection(state)
+}
+
+/** ribbon table commands act on all cells of a selected table, and on the cells a text selection runs across (Word) */
 export function enterSelectedTable(
   state: EditorState,
   dispatch?: (tr: Transaction) => void,
 ): boolean {
-  if (isInTable(state)) return true
-  const cells = tableCellsSelection(state)
-  if (!cells) return false
+  const cells = commandCellsSelection(state)
+  if (!cells) return isInTable(state)
   dispatch?.(state.tr.setSelection(cells))
   return true
+}
+
+/**
+ * A right-click: the browser makes a selection of its own where the press landed
+ * (on macOS the word there) and the editor follows it a moment later. `settle`
+ * sees what was followed and returns the selection to put back, or null to let it be.
+ */
+function afterRightClickFollow(
+  editor: Editor,
+  settle: (followed: Selection, doc: PmNode) => Selection | null,
+  /** only the first selection followed is looked at: a later one is the user's own */
+  firstOnly = false,
+): void {
+  const stop = () => {
+    editor.off('transaction', restore)
+    window.clearTimeout(timer)
+  }
+  function restore({ transaction }: { transaction: Transaction }) {
+    if (transaction.docChanged) return stop()
+    if (transaction.getMeta('pointer') !== true) return
+    const { selection, doc } = editor.state
+    const back = settle(selection, doc)
+    if (!back && !firstOnly) return
+    stop()
+    if (!back) return
+    editor.view.dispatch(editor.state.tr.setSelection(back))
+  }
+  const timer = window.setTimeout(stop, 300)
+  editor.on('transaction', restore)
+}
+
+/** A right-click inside selected cells leaves the browser's caret in one of them: the cells are put back, so the menu acts on them. */
+export function keepCellSelection(editor: Editor, cells: CellSelection): void {
+  afterRightClickFollow(editor, (followed, doc) =>
+    followed.empty &&
+    doc === cells.$anchorCell.doc &&
+    cells.ranges.some(({ $from, $to }) => followed.from >= $from.pos && followed.from <= $to.pos)
+      ? cells
+      : null,
+  )
+}
+
+/**
+ * A right-click past the end of a line: what the browser selects there can start in the
+ * next block (the first cell of a table below). The caret stays where the press landed.
+ */
+export function keepCaretAtPress(editor: Editor, pos: number): void {
+  afterRightClickFollow(
+    editor,
+    (followed, doc) =>
+      pos >= followed.from && pos <= followed.to
+        ? null
+        : TextSelection.near(doc.resolve(Math.min(pos, doc.content.size))),
+    true,
+  )
 }
 
 /** the table move handle selects the whole table as a NodeSelection; cell commands need a caret inside */

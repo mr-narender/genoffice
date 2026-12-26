@@ -3,9 +3,26 @@ import { Plugin, PluginKey, type EditorState } from '@tiptap/pm/state'
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { rangeSlot } from '../dom-range'
-import { SettledParagraphCache, noteFloatTransaction } from './settled-measure'
-import { PHASED_CONTENT_SETTLED_EVENT, isPhasedContentPending } from '../phased-content'
-import { DOC_CSS_COMMITTED_EVENT } from './cjk-punct-shrink'
+import {
+  DeferredMeasure,
+  SettledParagraphCache,
+  ViewMemories,
+  domAtWithin,
+  noteFloatTransaction,
+} from './settled-measure'
+import { applyDecorations, planDecorations } from './shrink-decorations'
+import {
+  PHASED_CONTENT_LANDED_EVENT,
+  PHASED_CONTENT_SETTLED_EVENT,
+  isPhasedContentPending,
+  isPhasedMeasureHeld,
+  phasedStream,
+} from '../phased-content'
+import {
+  DOC_CSS_COMMITTED_EVENT,
+  WRAP_WIDTHS_COMMITTED_EVENT,
+  wrapWidthBlocksOf,
+} from './cjk-punct-shrink'
 
 /**
  * Word 2013+ (settings compatibilityMode >= 15) justified line breaking pulls
@@ -47,12 +64,25 @@ export interface ShrinkLine {
   /** natural width of that word's head up to its first break opportunity (a
    *  hyphen fragment); null = the word breaks nowhere */
   nextFragmentWidth?: number | null
+  /** the line ends in a line break (w:br / w:cr), not at the paragraph end */
+  hardBreak?: boolean
+  /** the line contains a non-leading tab stop, which re-anchors the segment after it */
+  hasMidTab?: boolean
 }
 
 export interface ShrinkDecision {
   gaps: ShrinkGap[]
-  /** negative word-spacing per space char, px */
+  /** negative word-spacing per space char, px (negative = expand) */
   perChar: number
+}
+
+export interface ShrinkOptions {
+  /** compat15 pull rule (default on) */
+  shrink?: boolean
+  /** Word's default "expand shift return": a justified line ending in a line
+   *  break is stretched to the column like any other line (off under
+   *  settings.xml doNotExpandShiftReturn) */
+  expandBreaks?: boolean
 }
 
 const SPACE_SHRINK_MAX = 0.25
@@ -65,9 +95,18 @@ const SHRINK_EPS = 0.5
 const NOISE = 1 / 128
 /** Blink's LayoutUnit: a cap missed by less than one is a measurement artefact */
 const LAYOUT_UNIT = 1 / 64
+/** a stretched break-ended line stops this short of the column so that
+ *  sub-LayoutUnit measurement noise can never re-wrap its last word */
+const EXPAND_SHORTFALL = 0.25
 
-export function decideLineShrinks(lines: ShrinkLine[]): Array<ShrinkDecision | null> {
+export function decideLineShrinks(
+  lines: ShrinkLine[],
+  opts: ShrinkOptions = {},
+): Array<ShrinkDecision | null> {
+  const shrink = opts.shrink !== false
+  const expandBreaks = opts.expandBreaks === true
   return lines.map((line) => {
+    if (line.hasMidTab) return null
     const spaceW = line.gaps.reduce((s, g) => s + g.width, 0)
     const spaceChars = line.gaps.reduce((s, g) => s + g.chars, 0)
     const natural = line.wordWidths.reduce((s, w) => s + w, 0) + spaceW
@@ -75,9 +114,16 @@ export function decideLineShrinks(lines: ShrinkLine[]): Array<ShrinkDecision | n
     if (needed > NOISE) {
       // the line already holds a word pulled by a previous round: keep the
       // compression that fits it (recomputed fresh from natural widths)
-      if (spaceChars === 0) return null
+      if (!shrink || spaceChars === 0) return null
       return { gaps: line.gaps, perChar: (needed + SHRINK_EPS) / spaceChars }
     }
+    if (line.hardBreak) {
+      // CSS leaves a line ending in <br> ragged; Word stretches it
+      const slack = -needed - EXPAND_SHORTFALL
+      if (!expandBreaks || spaceChars === 0 || slack <= NOISE) return null
+      return { gaps: line.gaps, perChar: -slack / spaceChars }
+    }
+    if (!shrink) return null
     // a zero-char boundary is a hyphen break: the line's own spaces carry the pull
     const b = line.boundary
     if (!b || line.nextWordWidth == null) return null
@@ -120,6 +166,8 @@ export function breakOpportunity(text: string): number {
 export interface JustifyShrinkStorage {
   /** settings.xml compatibilityMode >= 15 (legacy modes never shrink) */
   enabled: boolean
+  /** stretch justified lines that end in a line break (see ShrinkOptions) */
+  expandBreakLines: boolean
 }
 
 declare module '@tiptap/core' {
@@ -150,10 +198,8 @@ export function isShrinkCandidate(node: {
   if (align != null && align !== 'justify') return false
   const text = node.textContent
   if (!text.includes(' ') || SKIP_SCRIPT_RE.test(text)) return false
-  // a tab after the first space absorbs any shrink of the spaces before it
-  // (the segment re-anchors at its stop), so the word model only holds for
-  // leading tabs ("5.<tab>The claim...", "<tab>First line indent")
-  if (text.lastIndexOf('\t') > text.indexOf(' ')) return false
+  // Non-leading tabs are gated per-line in measureParagraph so a trailing tab
+  // or a tab on another line does not disable shrinking on tab-free lines.
   return true
 }
 
@@ -169,7 +215,8 @@ interface MeasuredShrink {
 type Token =
   | { kind: 'word'; from: number; to: number; atom: boolean; text?: string }
   | { kind: 'space'; from: number; to: number; chars: number }
-  | { kind: 'break' }
+  | { kind: 'tab'; from: number; to: number }
+  | { kind: 'break'; expand: boolean }
 
 interface WordBox {
   width: number
@@ -193,6 +240,8 @@ interface LineAcc {
   words: WordBox[]
   gaps: ShrinkGap[]
   boundary: ShrinkGap | null
+  hardBreak: boolean
+  hasMidTab: boolean
   left: number
   right: number
 }
@@ -220,18 +269,29 @@ export function sameLine(
   return overlap > Math.min(a.bottom - a.top, b.bottom - b.top) / 2
 }
 
+interface ViewMemory {
+  results: SettledParagraphCache<MeasuredShrink[]>
+  domWidth: number
+}
+const memories = new ViewMemories<ViewMemory>(() => ({
+  results: new SettledParagraphCache<MeasuredShrink[]>(
+    (r, d) => r.map((s) => ({ ...s, from: s.from + d, to: s.to + d })),
+    (r) => r.length === 0,
+  ),
+  domWidth: -1,
+}))
+
 class JustifyShrinkView {
   private lastSig = ''
   private seenSigs = new Set<string>()
+  private afterEdit = new DeferredMeasure(() => this.measure())
+  /** the passes since an edit, until a layout input changes: only what the edit touched is measured */
+  private afterTyping = false
   private frozen = false
   private retryRaf = 0
   private retries = 0
   private resizeObserver?: ResizeObserver
-  private lastDomWidth = -1
-  private results = new SettledParagraphCache<MeasuredShrink[]>(
-    (r, d) => r.map((s) => ({ ...s, from: s.from + d, to: s.to + d })),
-    (r) => r.length === 0,
-  )
+  private mem: ViewMemory
   private onFontsLoaded = () => {
     this.invalidate()
     this.measure()
@@ -241,8 +301,31 @@ class JustifyShrinkView {
     this.invalidate()
     this.measure()
   }
-  private onPhasedSettled = () => {
-    this.invalidate()
+  /** a pass over the streaming tail ran; how many of them a layout input then
+   *  threw away. Twice and the widths are still landing with every pagination
+   *  pass (columns): the rest waits for the settled event */
+  private streamMeasured = false
+  private streamWasted = 0
+  private stream = -1
+  // the paragraphs measured while the tail streamed keep their results
+  private onPhasedContent = (event: Event) => {
+    const landed = event.type === PHASED_CONTENT_LANDED_EVENT
+    if (this.stream !== phasedStream()) this.streamWasted = 0
+    this.stream = phasedStream()
+    if (landed && this.streamWasted >= 2) return
+    this.streamMeasured = landed
+    if (!landed) this.mem.results.restartRounds()
+    if (!landed) this.mem.results.forgetLateRewrapped(this.view.state.doc)
+    this.afterTyping = false
+    this.restartConvergence()
+    this.measure()
+  }
+  private onWrapWidths = (event: Event) => {
+    const blocks = wrapWidthBlocksOf(event)
+    if (!blocks) return this.onDocCss()
+    this.mem.results.forgetWithin(blocks)
+    this.afterTyping = false
+    this.restartConvergence()
     this.measure()
   }
 
@@ -250,15 +333,18 @@ class JustifyShrinkView {
     private view: EditorView,
     private storage: JustifyShrinkStorage,
   ) {
+    this.mem = memories.claim(view, this)
     this.measure()
     document.fonts?.addEventListener('loadingdone', this.onFontsLoaded)
     document.addEventListener(DOC_CSS_COMMITTED_EVENT, this.onDocCss)
-    document.addEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedSettled)
+    document.addEventListener(WRAP_WIDTHS_COMMITTED_EVENT, this.onWrapWidths)
+    document.addEventListener(PHASED_CONTENT_LANDED_EVENT, this.onPhasedContent)
+    document.addEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedContent)
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         const w = this.view.dom.offsetWidth
-        if (w === this.lastDomWidth) return
-        this.lastDomWidth = w
+        if (w === this.mem.domWidth) return
+        this.mem.domWidth = w
         this.invalidate()
         this.measure()
       })
@@ -268,7 +354,12 @@ class JustifyShrinkView {
 
   /** layout input changed (resize, fonts): every paragraph re-measures */
   private invalidate() {
-    this.results.clear()
+    if (this.streamMeasured && isPhasedContentPending()) {
+      this.streamMeasured = false
+      this.streamWasted++
+    }
+    this.afterTyping = false
+    this.mem.results.clear()
     this.restartConvergence()
   }
 
@@ -284,6 +375,10 @@ class JustifyShrinkView {
     if (view.state.doc !== prevState.doc) {
       // untouched paragraphs keep their settled results (keyed on node identity)
       this.restartConvergence()
+      this.afterTyping = true
+      // not on the keystroke: once typing pauses, or when a pagination pass asks
+      this.afterEdit.schedule()
+      return
     } else if (
       justifyShrinkPluginKey.getState(view.state) === justifyShrinkPluginKey.getState(prevState)
     ) {
@@ -295,9 +390,13 @@ class JustifyShrinkView {
   destroy() {
     document.fonts?.removeEventListener('loadingdone', this.onFontsLoaded)
     document.removeEventListener(DOC_CSS_COMMITTED_EVENT, this.onDocCss)
-    document.removeEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedSettled)
+    document.removeEventListener(WRAP_WIDTHS_COMMITTED_EVENT, this.onWrapWidths)
+    document.removeEventListener(PHASED_CONTENT_LANDED_EVENT, this.onPhasedContent)
+    document.removeEventListener(PHASED_CONTENT_SETTLED_EVENT, this.onPhasedContent)
     this.resizeObserver?.disconnect()
     if (this.retryRaf) cancelAnimationFrame(this.retryRaf)
+    this.afterEdit.cancel()
+    memories.release(this.view, this)
   }
 
   private scheduleRetry() {
@@ -310,13 +409,14 @@ class JustifyShrinkView {
   }
 
   private measure() {
+    this.afterEdit.cancel()
     if (this.retryRaf) {
       cancelAnimationFrame(this.retryRaf)
       this.retryRaf = 0
     }
     const { view } = this
-    // a streamed tail is still landing: measured once, when it has (settled event)
-    if (isPhasedContentPending()) return
+    // a streamed tail is still landing: measured when the landed and settled events ask
+    if (isPhasedMeasureHeld()) return
     // PDF export parks the editor subtree (.app.pv-exporting); any layout
     // read here would force the parked document to re-lay out per print chunk
     if (view.dom.closest('.app.pv-exporting')) {
@@ -325,7 +425,7 @@ class JustifyShrinkView {
       return
     }
     const old = justifyShrinkPluginKey.getState(view.state)
-    if (!this.storage.enabled) {
+    if (!this.storage.enabled && !this.storage.expandBreakLines) {
       if (old && old !== DecorationSet.empty)
         view.dispatch(
           view.state.tr.setMeta(justifyShrinkPluginKey, []).setMeta('addToHistory', false),
@@ -346,16 +446,13 @@ class JustifyShrinkView {
 
     const shrinks: MeasuredShrink[] = []
     let measurable = paras.length === 0
-    this.results.beginPass(view)
-    const topLevel = SettledParagraphCache.topLevelDom(view)
-    for (const para of paras) {
-      const measured = this.results.measure(
-        view,
-        para.node,
-        para.pos,
-        (el) => this.measureParagraph(para.node, para.pos, el),
-        topLevel.get(para.node),
-      )
+    const measuredAll = this.mem.results.measureAll(
+      view,
+      paras,
+      (para, el) => this.measureParagraph(para.node, para.pos, el),
+      this.afterTyping,
+    )
+    for (const measured of measuredAll) {
       if (!measured) continue
       measurable = true
       shrinks.push(...measured)
@@ -381,9 +478,10 @@ class JustifyShrinkView {
     const decos = shrinks.map((s) =>
       Decoration.inline(s.from, s.to, {
         class: 'doc-jshrink',
-        style: `word-spacing:-${s.perChar}px`,
+        style: `word-spacing:${-s.perChar}px`,
       }),
     )
+    planDecorations(old, decos)
     view.dispatch(
       view.state.tr.setMeta(justifyShrinkPluginKey, decos).setMeta('addToHistory', false),
     )
@@ -399,21 +497,30 @@ class JustifyShrinkView {
     if (el.offsetWidth === 0) return null
     const rect = el.getBoundingClientRect()
     if (rect.width === 0) return null
-    // rects are screen px (page zoom transform); emitted widths are layout px
-    const zoom = rect.width / el.offsetWidth
     const cs = window.getComputedStyle(el)
     if (cs.direction === 'rtl' || cs.textAlign !== 'justify') return []
     // content-box width (layout px): capacity reference for the ragged last
-    // line, whose rendered extent shrinks with its own compression
-    const contentW =
-      el.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0)
+    // line and for break-ended lines, whose rendered extent is their own
+    // natural width. Read off the used style, not the integer clientWidth:
+    // a borderline pull (natural within 0.1px of the column) flips with a
+    // rounded capacity and the loop never settles
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0)
+    const borderX = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0)
+    const cssW = parseFloat(cs.width)
+    const contentW = Number.isFinite(cssW)
+      ? cs.boxSizing === 'border-box'
+        ? cssW - padX - borderX
+        : cssW
+      : el.clientWidth - padX
+    // rects are screen px (page zoom transform); emitted widths are layout px
+    const zoom = rect.width / (contentW + padX + borderX)
     const textIndent = parseFloat(cs.textIndent) || 0
 
     const tokens: Token[] = []
     node.forEach((child, offset) => {
       const base = pos + 1 + offset
       if (child.isText && child.text) {
-        const re = /( +)|[^ ]+/g
+        const re = /( +)|(\t)|[^ \t]+/g
         let m: RegExpExecArray | null
         while ((m = re.exec(child.text))) {
           if (m[1])
@@ -422,6 +529,12 @@ class JustifyShrinkView {
               from: base + m.index,
               to: base + m.index + m[1].length,
               chars: m[1].length,
+            })
+          else if (m[2])
+            tokens.push({
+              kind: 'tab',
+              from: base + m.index,
+              to: base + m.index + 1,
             })
           else
             tokens.push({
@@ -433,7 +546,9 @@ class JustifyShrinkView {
             })
         }
       } else if (child.type.name === 'hardBreak') {
-        tokens.push({ kind: 'break' })
+        // page and column breaks end the page, not just the line
+        const expand = !child.attrs.pageBreak && !child.attrs.colBreak
+        tokens.push({ kind: 'break', expand })
       } else {
         tokens.push({ kind: 'word', from: base, to: base + child.nodeSize, atom: true })
       }
@@ -442,9 +557,10 @@ class JustifyShrinkView {
     const styleCache = new Map<Element, number>()
     // a space starts where the previous word ended: the DOM is static within a pass
     const domCache = new Map<number, { node: Node; offset: number }>()
+    const resolve = domAtWithin(view, node, pos, el)
     const domAt = (p: number) => {
       let d = domCache.get(p)
-      if (!d) domCache.set(p, (d = view.domAtPos(p)))
+      if (!d) domCache.set(p, (d = resolve(p)))
       return d
     }
     const spaceGap = (t: Extract<Token, { kind: 'space' }>): ShrinkGap => {
@@ -528,6 +644,7 @@ class JustifyShrinkView {
     let lastWord: WordBox | null = null
     let pendingSpaces: Array<Extract<Token, { kind: 'space' }>> = []
     let pendingBreak = false
+    let pendingExpandBreak = false
     let pendingHyphen = false
     let pendingWord: WordBox | null = null // mark-split word pieces merge until a space
 
@@ -552,13 +669,25 @@ class JustifyShrinkView {
         cur.left = Math.min(cur.left, w.left)
         cur.right = Math.max(cur.right, w.right)
       } else {
-        if (cur) cur.boundary = pendingBreak ? null : pendingHyphen ? HYPHEN_GAP : mergedGap()
-        cur = { words: [w], gaps: [], boundary: null, left: w.left, right: w.right }
+        if (cur) {
+          cur.boundary = pendingBreak ? null : pendingHyphen ? HYPHEN_GAP : mergedGap()
+          cur.hardBreak = pendingExpandBreak
+        }
+        cur = {
+          words: [w],
+          gaps: [],
+          boundary: null,
+          hardBreak: false,
+          hasMidTab: false,
+          left: w.left,
+          right: w.right,
+        }
         lines.push(cur)
       }
       lastWord = w
       pendingSpaces = []
       pendingBreak = false
+      pendingExpandBreak = false
       pendingHyphen = false
     }
 
@@ -589,9 +718,47 @@ class JustifyShrinkView {
       if (t.kind === 'space') {
         flushWord()
         pendingSpaces.push(t)
+      } else if (t.kind === 'tab') {
+        flushWord()
+        const rects = rangeRects(t.from, t.to)
+        if (!rects || rects.length === 0) {
+          if (cur && (cur.gaps.length > 0 || pendingSpaces.length > 0)) cur.hasMidTab = true
+          pendingSpaces = []
+          continue
+        }
+        const w = boxOf(rects)
+        if (cur && lastWord && sameLine(w, lastWord) && !pendingBreak && !pendingHyphen) {
+          if (cur.gaps.length > 0 || pendingSpaces.length > 0) cur.hasMidTab = true
+          cur.gaps.push(mergedGap() ?? HYPHEN_GAP)
+          cur.words.push(w)
+          cur.left = Math.min(cur.left, w.left)
+          cur.right = Math.max(cur.right, w.right)
+        } else {
+          // Never pull a tab token from the start of the next line.
+          if (cur) {
+            cur.boundary = null
+            cur.hardBreak = pendingExpandBreak
+          }
+          cur = {
+            words: [w],
+            gaps: [],
+            boundary: null,
+            hardBreak: false,
+            hasMidTab: false,
+            left: w.left,
+            right: w.right,
+          }
+          lines.push(cur)
+        }
+        lastWord = w
+        pendingSpaces = []
+        pendingBreak = false
+        pendingExpandBreak = false
+        pendingHyphen = false
       } else if (t.kind === 'break') {
         flushWord()
         pendingBreak = true
+        pendingExpandBreak = t.expand
         pendingSpaces = []
       } else {
         const w = measureWord(t)
@@ -610,6 +777,8 @@ class JustifyShrinkView {
     // a paragraph a previous round compressed onto a single line must keep its
     // compression (needed > 0 path), so only a lineless paragraph bails
     if (lines.length === 0) return []
+    // a break closing the paragraph's last text line still ends that line
+    if (pendingExpandBreak) lines[lines.length - 1].hardBreak = true
 
     const shrinkLines: ShrinkLine[] = lines.map((l, k) => ({
       wordWidths: l.words.map((w) => w.width),
@@ -619,17 +788,30 @@ class JustifyShrinkView {
       // ragged last line reports its own compressed extent instead, which
       // would ratchet the keep-compression by EPS every round — use the
       // paragraph content box (minus the first line's text-indent) there
+      // a break-ended line is ragged like the last one: its capacity is the
+      // content box too (CSS never stretched it, so its extent is its natural width)
       avail:
-        k === lines.length - 1 ? contentW - (k === 0 ? textIndent : 0) : (l.right - l.left) / zoom,
+        k === lines.length - 1 || l.hardBreak
+          ? contentW - (k === 0 ? textIndent : 0)
+          : (l.right - l.left) / zoom,
       nextWordWidth: l.boundary ? (lines[k + 1]?.words[0]?.width ?? null) : null,
       nextFragmentWidth: l.boundary ? (lines[k + 1]?.words[0]?.frag ?? null) : null,
+      ...(l.hardBreak ? { hardBreak: true } : {}),
+      ...(l.hasMidTab ? { hasMidTab: true } : {}),
     }))
 
     const out: MeasuredShrink[] = []
-    for (const d of decideLineShrinks(shrinkLines)) {
+    const decisions = decideLineShrinks(shrinkLines, {
+      shrink: this.storage.enabled,
+      expandBreaks: this.storage.expandBreakLines,
+    })
+    for (const d of decisions) {
       if (!d) continue
-      const perChar = Math.round(d.perChar * 100) / 100
-      if (perChar <= 0) continue
+      // shrinks round up (the pull must happen), expansions round toward zero
+      // (the stretched line must not re-wrap)
+      const perChar =
+        d.perChar > 0 ? Math.round(d.perChar * 100) / 100 : -Math.floor(-d.perChar * 100) / 100
+      if (perChar === 0) continue
       for (const g of d.gaps) {
         if (g.chars === 0) continue
         out.push({ from: g.from, to: g.to, perChar })
@@ -642,7 +824,7 @@ class JustifyShrinkView {
 export const JustifyShrinkExtension = Extension.create({
   name: 'justifyShrink',
   addStorage(): JustifyShrinkStorage {
-    return { enabled: false }
+    return { enabled: false, expandBreakLines: false }
   },
   addProseMirrorPlugins() {
     const storage = this.storage as JustifyShrinkStorage
@@ -654,11 +836,9 @@ export const JustifyShrinkExtension = Extension.create({
           apply(tr, old) {
             noteFloatTransaction(tr)
             const meta = tr.getMeta(justifyShrinkPluginKey) as Decoration[] | undefined
-            if (meta)
-              // create() consumes (nulls out) entries of the array it is given;
-              // the meta array must survive for the App-level 'transaction'
-              // listener that re-anchors the pagination pass on it
-              return meta.length > 0 ? DecorationSet.create(tr.doc, [...meta]) : DecorationSet.empty
+            // the meta array must survive for the App-level 'transaction'
+            // listener that re-anchors the pagination pass on it
+            if (meta) return applyDecorations(old, tr.doc, meta)
             return old.map(tr.mapping, tr.doc)
           },
         },

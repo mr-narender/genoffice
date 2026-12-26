@@ -6,6 +6,12 @@ import {
   buildHeaderFooterXml,
   PageSetupError,
 } from '@genoffice/xlsx-gateway/gateway/xlsx-page-setup'
+import {
+  createEditJournal,
+  recordPageSetup,
+  recordStructuralOp,
+  toSavePageSetupStates,
+} from '../src/renderer/edit-journal'
 
 const BARE = '<worksheet><sheetData/></worksheet>'
 const WITH_VIEW =
@@ -46,6 +52,38 @@ describe('applyPageSetupState', () => {
     expect(xml).toContain(
       '<pageMargins left="0.25" right="0.25" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>',
     )
+  })
+
+  it('writes custom margins and header/footer distances', () => {
+    const margins = { left: 0.5, right: 0.6, top: 1.25, bottom: 1.5, header: 0.2, footer: 0.4 }
+    expect(applyPageSetupState(BARE, { sheetName: 'S', margins })).toContain(
+      '<pageMargins left="0.5" right="0.6" top="1.25" bottom="1.5" header="0.2" footer="0.4"/>',
+    )
+  })
+
+  it('replaces the six values of an existing pageMargins in place', () => {
+    const xml =
+      '<worksheet><sheetData/>' +
+      '<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>' +
+      '<pageSetup orientation="landscape"/></worksheet>'
+    const patched = applyPageSetupState(xml, {
+      sheetName: 'S',
+      margins: { left: 0, right: 3, top: 0.7875, bottom: 1, header: 0.5, footer: 0.25 },
+    })
+    expect(patched).toContain(
+      '<pageMargins left="0" right="3" top="0.7875" bottom="1" header="0.5" footer="0.25"/>',
+    )
+    expect(patched.match(/<pageMargins\b/g)).toHaveLength(1)
+    expect(patched).toContain('<pageSetup orientation="landscape"/>')
+  })
+
+  it('refuses a margin outside 0-3in instead of writing it', () => {
+    const base = { left: 1, right: 1, top: 1, bottom: 1, header: 0.5, footer: 0.5 }
+    for (const bad of [-0.1, 3.5, Number.NaN]) {
+      expect(() =>
+        applyPageSetupState(BARE, { sheetName: 'S', margins: { ...base, footer: bad } }),
+      ).toThrow(PageSetupError)
+    }
   })
 
   it('orders printOptions before an existing pageMargins', () => {
@@ -166,6 +204,22 @@ describe('buildHeaderFooterXml', () => {
         '</headerFooter>',
     )
   })
+
+  it('writes a stray ampersand as the && literal code and keeps real codes', () => {
+    expect(buildHeaderFooterXml({ center: 'R & D' }, null)).toBe(
+      '<headerFooter><oddHeader>&amp;CR &amp;&amp; D</oddHeader></headerFooter>',
+    )
+    expect(
+      buildHeaderFooterXml(
+        { left: 'A && B &', right: 'Tom&Jerry &P/&N &[Page] &"Arial,Bold"&12x' },
+        null,
+      ),
+    ).toBe(
+      '<headerFooter><oddHeader>&amp;LA &amp;&amp; B &amp;&amp;' +
+        '&amp;RTom&amp;&amp;Jerry &amp;P/&amp;N &amp;[Page] &amp;&quot;Arial,Bold&quot;&amp;12x</oddHeader>' +
+        '</headerFooter>',
+    )
+  })
 })
 
 describe('applyPageSetupState headerFooter', () => {
@@ -200,7 +254,9 @@ describe('applyPageSetupState headerFooter', () => {
       sheetName: 'S',
       header: { left: "Revenue $'000", right: 'Ref $& $1 $$' },
     })
-    expect(patched).toContain("<oddHeader>&amp;LRevenue $'000&amp;RRef $&amp; $1 $$</oddHeader>")
+    expect(patched).toContain(
+      "<oddHeader>&amp;LRevenue $'000&amp;RRef $&amp;&amp; $1 $$</oddHeader>",
+    )
     expect(patched).not.toContain('Old')
   })
 
@@ -283,6 +339,23 @@ const WORKBOOK =
   '</sheets></workbook>'
 
 describe('applyPrintAreas', () => {
+  it('writes the shifted session range and preserves the print area on another sheet', () => {
+    const workbook = applyPrintAreas(WORKBOOK, [{ sheetName: 'P&L', printArea: 'A1:F4' }])
+    const journal = createEditJournal()
+    recordPageSetup(journal, 'Sheet1', { printArea: 'A1:F4', printTitles: '1:1' })
+    recordStructuralOp(journal, 'Sheet1', { kind: 'insert-cols', index: 0, count: 1 })
+    const saved = applyPrintAreas(
+      workbook,
+      toSavePageSetupStates(journal).map(({ sheetId, ...state }) => ({
+        sheetName: sheetId,
+        ...state,
+      })),
+    )
+    expect(saved).toContain("'Sheet1'!$B$1:$G$4")
+    expect(saved).toContain("'Sheet1'!$1:$1")
+    expect(saved).toContain("'P&amp;L'!$A$1:$F$4")
+  })
+
   it('creates the sheet-scoped _xlnm.Print_Area with absolute references', () => {
     const xml = applyPrintAreas(WORKBOOK, [{ sheetName: 'Sheet1', printArea: 'A1:C10' }])
     expect(xml).toContain(
@@ -420,5 +493,35 @@ describe('applyPageSetupState page breaks', () => {
   it('drops a zero break id instead of writing an invalid brk', () => {
     const xml = applyPageSetupState(BARE, { sheetName: 'S', rowBreaks: [0] })
     expect(xml).toBe(BARE)
+  })
+})
+
+describe('applyPageSetupState rightToLeft', () => {
+  it('writes rightToLeft="1" onto the sheetView and keeps the other attributes', () => {
+    const xml = applyPageSetupState(WITH_VIEW, { sheetName: 'S', rightToLeft: true })
+    expect(xml).toContain('<sheetView rightToLeft="1" workbookViewId="0"/>')
+    const headed = applyPageSetupState(
+      '<worksheet><sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews><sheetData/></worksheet>',
+      { sheetName: 'S', rightToLeft: true },
+    )
+    expect(headed).toContain('showGridLines="0"')
+    expect(headed).toContain('rightToLeft="1"')
+  })
+
+  it('drops the attribute on false and leaves a sheet without one unchanged', () => {
+    const rtl =
+      '<worksheet><sheetViews><sheetView rightToLeft="1" workbookViewId="0"/></sheetViews><sheetData/></worksheet>'
+    expect(applyPageSetupState(rtl, { sheetName: 'S', rightToLeft: false })).toBe(
+      '<worksheet><sheetViews><sheetView workbookViewId="0"/></sheetViews><sheetData/></worksheet>',
+    )
+    expect(applyPageSetupState(WITH_VIEW, { sheetName: 'S', rightToLeft: false })).toBe(WITH_VIEW)
+  })
+
+  it('creates a sheetViews section on a bare worksheet when mirrored', () => {
+    const xml = applyPageSetupState(BARE, { sheetName: 'S', rightToLeft: true })
+    expect(xml).toBe(
+      '<worksheet><sheetViews><sheetView workbookViewId="0" rightToLeft="1"/></sheetViews>' +
+        '<sheetData/></worksheet>',
+    )
   })
 })

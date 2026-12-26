@@ -1,84 +1,67 @@
-import { useRef, useState } from 'react'
+import { RibbonGroup } from '@genoffice/ui/ribbon-group'
+import { useRef, useState, type CSSProperties } from 'react'
+import { imageSizeOf } from '../editor/picture-bytes'
 import type { Editor, JSONContent } from '@tiptap/core'
 import type { Node as PmNode } from '@tiptap/pm/model'
 import { TextSelection, type Transaction } from '@tiptap/pm/state'
+import { closeHistory } from '@tiptap/pm/history'
 import {
   SHAPE_GALLERY_GROUPS,
   useDismissablePopover,
   wordArtSolidColor,
   type WordArtPreset,
+  InkPenBarrel,
+  InkPenMenuIcon,
+  InkPenProperties,
+  InkPenRule,
 } from '@genoffice/ui'
 import {
   buildLineParagraphXml,
   buildShapeParagraphXml,
+  NEW_SHAPE_OUTLINE_EMU,
   buildTextboxParagraphXml,
   buildWordArtParagraphXml,
   LINE_KINDS,
   type HeaderFooter,
   type StyleInfo,
   type TextboxDisplay,
+  type TextboxVert,
 } from '@genoffice/docx-engine'
 import type { DocsTabInfo } from '../../shared/ipc'
 import { runUiOps } from '../ai/ops'
-import { stepDocsZoom } from '../wheel-zoom'
 import { defaultParagraphStyleId, headingStyleId, type StyleMap } from '../style-gallery'
 import { tableModelToPmNode } from '../editor/convert'
-import { insertPageBreak } from '../editor/page-break'
-import { isStraightLineKind } from '../editor/shape-svg'
-import type { InkTool } from '../editor/ink'
-import { t, useI18n, type StringKey } from '../i18n/locale'
-import iconEditor from '../assets/icon-editor.png'
-import iconTranslate from '../assets/icon-translate.png'
-import type { RevisionDisplayMode } from '../editor/revision-view'
 import {
-  IconAccept,
-  IconAiPanel,
-  IconCaret,
-  IconComment,
-  IconCommentNext,
-  IconCommentPrev,
-  IconComments,
-  IconCompare,
-  IconCursor,
-  IconEraser,
-  IconHighlighterPen,
-  IconPen,
-  IconLock,
-  IconMoon,
-  IconNavPane,
-  IconOutlineView,
-  IconPageWidth,
-  IconGridlines,
-  IconNewWindow,
-  IconPrintLayout,
-  IconReadMode,
-  IconRuler,
-  IconSpellcheck,
-  IconSplit,
-  IconSwitchWindows,
-  IconRedo,
-  IconReject,
-  IconTrackChanges,
-  IconTrash,
-  IconUndo,
-  IconWebLayout,
-  IconWholePage,
-  IconZoom,
-  IconZoom100,
-  IconZoomIn,
-  IconZoomOut,
-} from './icons'
+  allSelectedRanges,
+  selectedParagraphRanges,
+  type MultiSelectRange,
+} from '../editor/multi-select'
+import { wordTableCell, wordTableModel } from '../editor/new-table'
+import { insertPageBreak } from '../editor/page-break'
+import { insertPictureAtSelection, settleCaretAfterPicture } from '../editor/insert-picture'
+import { isStraightLineKind } from '../editor/shape-svg'
+import { HIGHLIGHTER_ALPHA, isPenKind, type InkPenKind, type InkTool } from '../editor/ink'
+import {
+  colorsFor,
+  defaultInkColor,
+  newInkPreset,
+  widthsFor,
+  type InkPreset,
+} from '../editor/ink-presets'
+import { autoCaptionInserted } from '../editor/auto-caption'
+import { t, useI18n, type StringKey } from '../i18n/locale'
+import type { BalloonMode, RevisionDisplayMode } from '../editor/revision-view'
+import type { RevisionFilter, RevisionScope } from '../editor/revision-filters'
+import type { ActionCommandId } from '../../shared/commands'
+import { RbCommand, useCommandGreyed, useRunCommand } from './ribbon-command'
+import { TRANSLATE_LANGS, ribbonLangKey } from './translate-langs'
+import { IconCaret } from './icons'
+import { WordIcon } from './word-icons'
 
-export {
-  BookmarkModal,
-  ChartInsertModal,
-  CrossRefModal,
-  InsertTab,
-  LinkInsertModal,
-  TableInsertModal,
-} from './ribbon-insert-tab'
+export { InsertTab, LinkInsertModal, TableInsertModal } from './ribbon-insert-tab'
 export { DesignTab } from './ribbon-design-tab'
 export { LayoutTab } from './ribbon-layout-tab'
+export { MailingsTab } from './ribbon-mailings-tab'
 export { ReferencesTab } from './ribbon-references-tab'
 
 /** icon size for the big icon-over-label ribbon buttons (slides ribbon parity) */
@@ -108,16 +91,20 @@ export function toggleParaSpace(
 export function setParaAttrs(
   editor: Editor,
   attrs: Record<string, unknown>,
-  /// Explicit target range: blur-committed inputs capture the selection at
+  /// Explicit target ranges: blur-committed inputs capture the selection at
   /// focus time — by blur, a click may already have moved the live selection
   /// to another paragraph.
-  range?: { from: number; to: number },
+  ranges?: readonly MultiSelectRange[],
 ): void {
   const size = editor.state.doc.content.size
-  const target = range
-    ? { range: { from: Math.min(range.from, size), to: Math.min(range.to, size) } }
-    : { scope: 'selection' as const }
-  runUiOps(editor, [{ op: 'setParagraphAttrs', target, attrs }], { focus: !range })
+  const targets = ranges
+    ? ranges.map((r) => ({ range: { from: Math.min(r.from, size), to: Math.min(r.to, size) } }))
+    : [{ scope: 'selection' as const }]
+  runUiOps(
+    editor,
+    targets.map((target) => ({ op: 'setParagraphAttrs', target, attrs })),
+    { focus: !ranges },
+  )
 }
 
 /** direct paragraph formatting dropped by Word's Ctrl+Q (the style's own values then show through) */
@@ -129,11 +116,16 @@ const DIRECT_PARA_ATTRS: Record<string, unknown> = {
   indentLeft: null,
   indentRight: null,
   indentFirstLine: null,
+  indentFirstLineChars: null,
   spaceBefore: null,
   spaceAfter: null,
   spaceBeforeAuto: null,
   spaceAfterAuto: null,
   contextualSpacing: null,
+  suppressAutoHyphens: null,
+  mirrorIndents: null,
+  adjustRightInd: null,
+  snapToGrid: null,
   keepNext: null,
   keepLines: null,
   widowControl: null,
@@ -144,11 +136,64 @@ const DIRECT_PARA_ATTRS: Record<string, unknown> = {
   tabStops: null,
   dropCap: null,
   pageBreakBefore: false,
+  overflowPunctDirect: null,
+  wordWrapDirect: null,
+  kinsoku: null,
+  topLinePunct: null,
+  textAlignment: null,
+  wordWrap: null,
+  autoSpaceDE: null,
+  autoSpaceDN: null,
+  // the page's switches fall back to Word's defaults; a style's own value shows again on reopen
+  overflowPunct: null,
+  autoSpace: null,
 }
 
 /** Word's Ctrl+Q: reset the paragraph to its style, keeping the text and its character formatting */
 export function clearParagraphFormatting(editor: Editor): void {
   setParaAttrs(editor, { ...DIRECT_PARA_ATTRS })
+}
+
+/**
+ * Word's Clear Formatting entry: direct character formatting off (a collapsed
+ * caret takes its whole paragraph), then the paragraphs back to the default
+ * style with their direct paragraph formatting dropped, on every selected
+ * range and in one undo step. A textbox sub-editor only clears the runs.
+ */
+export function clearAllFormatting(editor: Editor, sub: Editor | null, styles?: StyleMap): void {
+  const ed = sub ?? editor
+  const text = allSelectedRanges(ed.state)
+  const paragraphs = selectedParagraphRanges(ed.state)
+  ed.chain()
+    .focus()
+    .command(({ tr }) => {
+      const { from, to, empty, $from, ranges } = tr.selection
+      if (empty && $from.parent.isTextblock) text.push({ from: $from.start(), to: $from.end() })
+      else if (text.length === 0)
+        text.push(...ranges.map((r) => ({ from: r.$from.pos, to: r.$to.pos })))
+      for (const r of text) tr.removeMark(r.from, r.to)
+      if (empty) tr.setStoredMarks(null)
+      if (sub) return true
+      if (paragraphs.length === 0) paragraphs.push({ from, to })
+      const styleId = defaultParagraphStyleId(styles) ?? null
+      for (const r of paragraphs) {
+        styleParagraphs(tr, r, styleId, null)
+        dropParagraphFormatting(tr, r)
+      }
+      return true
+    })
+    .run()
+}
+
+/** direct paragraph formatting off; a picture block only has its alignment */
+function dropParagraphFormatting(tr: Transaction, { from, to }: MultiSelectRange): void {
+  tr.doc.nodesBetween(from, to, (node, pos) => {
+    if (PARAGRAPH_NODES.has(node.type.name))
+      tr.setNodeMarkup(pos, undefined, { ...node.attrs, ...DIRECT_PARA_ATTRS })
+    else if (node.type.name === 'docProtected' && node.attrs.blockType === 'image')
+      tr.setNodeMarkup(pos, undefined, { ...node.attrs, imageAlign: null })
+    return !node.isTextblock
+  })
 }
 
 /** Word's Quick Style gallery keys on the shortcuts (Opt+Cmd+0..3) */
@@ -228,44 +273,56 @@ export function applyParagraphStyleId(
   editor: Editor,
   styleId: string | null,
   headingLevel: number | null,
+  /** defines the style in the same undo step */
+  define?: (tr: Transaction) => void,
 ): void {
   editor
     .chain()
     .focus()
-    .command(({ tr, state }) => {
-      const { from, to } = tr.selection
-      const schema = state.schema
-      const targets: Array<{ pos: number; node: PmNode }> = []
-      tr.doc.nodesBetween(from, to, (node, pos) => {
-        if (!node.isTextblock) return true
-        if (
-          node.type.name === 'docParagraph' ||
-          node.type.name === 'docHeading' ||
-          node.type.name === 'docListItem'
-        )
-          targets.push({ pos, node })
-        return false
-      })
-      for (const { pos, node } of targets) {
-        let type = headingLevel
-          ? schema.nodes.docHeading
-          : node.type.name === 'docHeading'
-            ? schema.nodes.docParagraph
-            : node.type
-        const $p = tr.doc.resolve(pos)
-        if (type !== node.type && !$p.parent.canReplaceWith($p.index(), $p.index() + 1, type))
-          type = node.type
-        const attrs: Record<string, unknown> = { ...node.attrs, styleId }
-        if (type === schema.nodes.docHeading) {
-          attrs.level = headingLevel ?? node.attrs.level
-          attrs.outlineOnly = null
-        }
-        tr.setNodeMarkup(pos, type === node.type ? undefined : type, attrs)
-        shedMajorityDirectFormatting(tr, pos)
-      }
-      return targets.length > 0
+    .command(({ tr }) => {
+      // the ranges added to the selection (Select All, Cmd+click) take the style too
+      const ranges = selectedParagraphRanges(editor.state)
+      if (ranges.length === 0) ranges.push(tr.selection)
+      const styled = ranges.filter((r) => styleParagraphs(tr, r, styleId, headingLevel))
+      if (styled.length > 0) define?.(tr)
+      return styled.length > 0
     })
     .run()
+}
+
+const PARAGRAPH_NODES = new Set(['docParagraph', 'docHeading', 'docListItem'])
+
+function styleParagraphs(
+  tr: Transaction,
+  { from, to }: MultiSelectRange,
+  styleId: string | null,
+  headingLevel: number | null,
+): boolean {
+  const { nodes } = tr.doc.type.schema
+  const targets: Array<{ pos: number; node: PmNode }> = []
+  tr.doc.nodesBetween(from, to, (node, pos) => {
+    if (!node.isTextblock) return true
+    if (PARAGRAPH_NODES.has(node.type.name)) targets.push({ pos, node })
+    return false
+  })
+  for (const { pos, node } of targets) {
+    let type = headingLevel
+      ? nodes.docHeading
+      : node.type.name === 'docHeading'
+        ? nodes.docParagraph
+        : node.type
+    const $p = tr.doc.resolve(pos)
+    if (type !== node.type && !$p.parent.canReplaceWith($p.index(), $p.index() + 1, type))
+      type = node.type
+    const attrs: Record<string, unknown> = { ...node.attrs, styleId }
+    if (type === nodes.docHeading) {
+      attrs.level = headingLevel ?? node.attrs.level
+      attrs.outlineOnly = null
+    }
+    tr.setNodeMarkup(pos, type === node.type ? undefined : type, attrs)
+    shedMajorityDirectFormatting(tr, pos)
+  }
+  return targets.length > 0
 }
 
 /**
@@ -279,16 +336,26 @@ export function applyGalleryStyle(
   info: StyleInfo,
   styles: StyleMap | undefined,
   activeCharStyleId: string | null,
+  /** defines a built-in style the document does not have yet, in the same undo step */
+  define?: (tr: Transaction) => void,
 ): void {
   if (info.type === 'character') {
     const ed = sub ?? editor
     if (activeCharStyleId === info.styleId) ed.chain().focus().unsetMark('docTextStyle').run()
-    else ed.chain().focus().setMark('docTextStyle', { styleId: info.styleId }).run()
+    else
+      ed.chain()
+        .focus()
+        .setMark('docTextStyle', { styleId: info.styleId })
+        .command(({ tr }) => {
+          define?.(tr)
+          return true
+        })
+        .run()
     return
   }
   if (sub) return
-  const styleId = styles?.has(info.styleId) ? info.styleId : null
-  applyParagraphStyleId(editor, styleId, info.headingLevel ?? null)
+  const styleId = define || styles?.has(info.styleId) ? info.styleId : null
+  applyParagraphStyleId(editor, styleId, info.headingLevel ?? null, define)
 }
 
 /** attrs of the paragraph-like node at the cursor */
@@ -309,14 +376,7 @@ export interface TabProps {
 
 const MAX_IMAGE_WIDTH_PX = 620 // ~content width of a US Letter page at 96dpi
 
-export async function imageSizeOf(dataUrl: string): Promise<{ width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight })
-    img.onerror = () => reject(new Error('Failed to read image'))
-    img.src = dataUrl
-  })
-}
+export { imageSizeOf }
 
 /* insert commands shared by the ribbon and the native application menu */
 
@@ -325,29 +385,37 @@ export const MAX_TABLE_COLS = 63
 /** row cap keeps a single insert from freezing layout (Word allows 32767) */
 export const MAX_TABLE_ROWS = 200
 
-export function insertTableAt(editor: Editor, rows: number, cols: number): void {
+export function insertTableAt(
+  editor: Editor,
+  rows: number,
+  cols: number,
+  /** the caret's paragraph is a typed +--+--+ line the table takes the place of, in one undo step */
+  replaceLine = false,
+): void {
   rows = Math.min(MAX_TABLE_ROWS, Math.max(1, Math.round(rows)))
   cols = Math.min(MAX_TABLE_COLS, Math.max(1, Math.round(cols)))
-  // Word default single 0.5pt borders: also what generateTableModelXml writes on
-  // save — without them the freshly inserted table renders invisible until reload
-  const line = { style: 'single', szEighths: 4, color: 'auto' }
-  const table = {
-    rows: Array.from({ length: rows }, () => Array.from({ length: cols }, () => ({ paras: [''] }))),
-    colWidthsPct: Array.from({ length: cols }, () => 100 / cols),
-    widthPct: 100,
-    autoFit: 'window' as const,
-    borders: { top: line, bottom: line, left: line, right: line, insideH: line, insideV: line },
-  }
+  const before = editor.state.doc
+  const table = wordTableModel(
+    Array.from({ length: rows }, () => Array.from({ length: cols }, () => wordTableCell(['']))),
+    cols,
+  )
   // inside a cell a top-level docTable insert would split the outer table
   // — Word semantics is a nested child table at the end of the cell
   const { $from } = editor.state.selection
+  const typed = replaceLine ? $from.parent.content.size : 0
+  const start = () => {
+    const chain = editor.chain().focus()
+    if (typed === 0) return chain
+    // its own undo step: undo brings back the typed line, not the typing before it
+    return chain
+      .command(({ tr }) => !!closeHistory(tr))
+      .deleteRange({ from: $from.start(), to: $from.end() })
+  }
   for (let depth = $from.depth; depth > 0; depth--) {
     const name = $from.node(depth).type.name
     if (name === 'docTableCell' || name === 'docTableHeader') {
-      editor
-        .chain()
-        .focus()
-        .insertContentAt($from.end(depth), [
+      start()
+        .insertContentAt($from.end(depth) - typed, [
           { type: 'docNestedTable', attrs: { model: table } },
           { type: 'docParagraph' },
         ])
@@ -359,17 +427,27 @@ export function insertTableAt(editor: Editor, rows: number, cols: number): void 
   // Word: an empty paragraph stays below the new table (insertContent would
   // swallow it); the caret lands in the first cell either way
   const block = $from.depth > 0 ? $from.node(1) : null
-  const at = block?.isTextblock && block.content.size === 0 ? $from.before(1) : null
-  const chain = editor.chain().focus()
-  if (at == null) chain.insertContent(node).run()
-  else
-    chain
-      .insertContentAt(at, node)
-      .command(({ tr }) => {
-        tr.setSelection(TextSelection.near(tr.doc.resolve(at + 1)))
-        return true
+  const at =
+    block?.isTextblock && block.content.size === typed && (typed === 0 || $from.depth === 1)
+      ? $from.before(1)
+      : null
+  const chain = start()
+  if (at != null) chain.insertContentAt(at, node)
+  else chain.insertContent(node)
+  const from = at ?? ($from.depth > 0 ? $from.before() : 0)
+  chain
+    .command(({ tr }) => {
+      // a table inserted mid-paragraph sits after the split-off head
+      let table = -1
+      tr.doc.nodesBetween(from, tr.doc.content.size, (n, pos) => {
+        if (table < 0 && n.type.name === 'docTable' && pos >= from) table = pos
+        return table < 0 && !n.isTextblock
       })
-      .run()
+      if (table >= 0) tr.setSelection(TextSelection.near(tr.doc.resolve(table + 1)))
+      return true
+    })
+    .run()
+  autoCaptionInserted(editor, 'table', before)
 }
 
 /** Insert an inline image from a dataURL at the cursor (shared by paste/dialog; size scaled to content width) */
@@ -377,66 +455,52 @@ export async function insertImageFromDataUrl(
   editor: Editor,
   dataUrl: string,
   label = t('ribbonPicture'),
+  /** Word's Link to File: the file the picture also names, as a file: URL */
+  linkTarget?: string,
+  /** the size to draw it at, when its pixels are denser than the page's (a 2× render) */
+  displaySize?: { width: number; height: number },
 ): Promise<boolean> {
   const m = /^data:([^;]+);base64,(.*)$/s.exec(dataUrl)
   if (!m) return false
   const mime = m[1]
   if (!/^image\/(png|jpeg|gif)$/.test(mime)) return false
   try {
-    const natural = await imageSizeOf(dataUrl)
+    const natural = displaySize ?? (await imageSizeOf(dataUrl))
     const scale = Math.min(1, MAX_IMAGE_WIDTH_PX / natural.width)
-    editor
-      .chain()
-      .focus()
-      .insertContent({
-        type: 'docProtected',
-        attrs: {
-          docxIndex: null,
-          blockType: 'image',
-          label,
-          imageDataUrl: dataUrl,
-          imageWidthPx: Math.round(natural.width * scale),
-          imageHeightPx: Math.round(natural.height * scale),
-          genImage: {
-            base64: m[2],
-            mime,
-            widthPx: Math.round(natural.width * scale),
-            heightPx: Math.round(natural.height * scale),
-          },
-        },
-      })
-      .run()
-    // Pasting into an empty document leaves the image as the ONLY node with a
-    // node-selection on it: there is no text position to type at, and the
-    // next keystroke REPLACES the picture. Ensure a
-    // paragraph follows the image and put a text caret there — also what
-    // Word does after inserting a picture.
-    // A mid-paragraph insert already leaves the caret in the split-off rest
-    // of the paragraph; only a doc-level landing needs the paragraph check.
-    {
-      const { doc, selection, schema } = editor.state
-      const $after = doc.resolve(Math.min(selection.to, doc.content.size))
-      if (!$after.parent.isTextblock) {
-        const chain = editor.chain()
-        if ($after.nodeAfter?.isTextblock !== true && schema.nodes.docParagraph) {
-          chain.insertContentAt($after.pos, { type: 'docParagraph' })
-        }
-        chain.setTextSelection($after.pos + 1).run()
-      }
-    }
+    insertPictureAtSelection(editor, {
+      dataUrl,
+      base64: m[2],
+      mime,
+      widthPx: Math.round(natural.width * scale),
+      heightPx: Math.round(natural.height * scale),
+      label,
+      ...(linkTarget ? { linkTarget } : {}),
+    })
+    settleCaretAfterPicture(editor)
     return true
   } catch {
     return false
   }
 }
 
-export async function insertImageViaDialog(editor: Editor): Promise<void> {
+/**
+ * Asks for a picture file, then for the options Word keeps in its picture
+ * panel, and inserts it. With Link to File the picture keeps the file it came
+ * from (Word's Save with Document), in a table cell as in the body.
+ */
+export async function insertImageViaDialog(
+  editor: Editor,
+  askOptions: (fileName: string) => Promise<{ link: boolean } | undefined>,
+): Promise<void> {
   const picked = await window.desktop.pickImage()
   if (!picked) return
+  const options = await askOptions(picked.name)
+  if (!options) return
   await insertImageFromDataUrl(
     editor,
     `data:${picked.mime};base64,${picked.base64}`,
     t('ribbonPictureLabel', { name: picked.name }),
+    options.link ? picked.url : undefined,
   )
 }
 
@@ -445,12 +509,17 @@ export const TEXTBOX_WIDTH_EMU = 1800000
 export const TEXTBOX_HEIGHT_EMU = 1080000
 
 /** Default TextboxDisplay model for a freshly inserted empty textbox */
-function emptyTextboxDisplay(widthEmu: number, heightEmu: number): TextboxDisplay {
+function emptyTextboxDisplay(
+  widthEmu: number,
+  heightEmu: number,
+  vert?: TextboxVert,
+): TextboxDisplay {
   return {
     fill: 'FFFFFF',
     borderColor: '000000',
     widthPx: Math.round(widthEmu / 9525),
     heightPx: Math.round(heightEmu / 9525),
+    ...(vert ? { vert } : {}),
     paras: [{ runs: [{ text: '' }] }],
   }
 }
@@ -462,7 +531,7 @@ function emptyTextboxDisplay(widthEmu: number, heightEmu: number): TextboxDispla
  */
 export function insertTextboxAt(
   editor: Editor,
-  opts?: { widthEmu?: number; heightEmu?: number; atPos?: number },
+  opts?: { widthEmu?: number; heightEmu?: number; atPos?: number; vert?: TextboxVert },
 ): number | null {
   const widthEmu = opts?.widthEmu ?? TEXTBOX_WIDTH_EMU
   const heightEmu = opts?.heightEmu ?? TEXTBOX_HEIGHT_EMU
@@ -470,6 +539,7 @@ export function insertTextboxAt(
     widthEmu,
     heightEmu,
     id: Math.floor(Math.random() * 900000) + 100000,
+    ...(opts?.vert ? { vert: opts.vert } : {}),
   })
   const content = {
     type: 'docProtected',
@@ -478,7 +548,7 @@ export function insertTextboxAt(
       blockType: 'passthrough',
       label: t('ribbonTextBox'),
       genXml: xml,
-      textboxes: [emptyTextboxDisplay(widthEmu, heightEmu)],
+      textboxes: [emptyTextboxDisplay(widthEmu, heightEmu, opts?.vert)],
     },
   }
   // top-level insert: a plain insertContent would replace a selected floating
@@ -538,11 +608,12 @@ export function insertShapeAt(
   if (prst in LINE_KINDS) return insertLineAt(editor, prst, opts)
   const widthEmu = opts?.widthEmu ?? 1800000
   const heightEmu = opts?.heightEmu ?? 1080000
+  const id = Math.floor(Math.random() * 900000) + 100000
   const xml = buildShapeParagraphXml({
     prst,
     widthEmu,
     heightEmu,
-    id: Math.floor(Math.random() * 900000) + 100000,
+    id,
     // default Office blue fill + slightly darker border
     fillHex: '4472C4',
     borderHex: '2F5496',
@@ -554,9 +625,11 @@ export function insertShapeAt(
   const textbox: TextboxDisplay = {
     fill: '4472C4',
     borderColor: '2F5496',
+    borderWidthPx: Math.round((NEW_SHAPE_OUTLINE_EMU / 9525) * 100) / 100,
     widthPx: Math.round(widthEmu / 9525),
     heightPx: Math.round(heightEmu / 9525),
     prst,
+    shapeId: String(id),
     vAlign: 'center',
     textColor: 'FFFFFF',
     paras: [{ runs: [{ text: '' }], align: 'center' }],
@@ -735,41 +808,16 @@ export function insertBlankPageAt(editor: Editor): void {
 
 export interface InsertTabProps extends TabProps {
   header: HeaderFooter | null
-  onHeader: (next: HeaderFooter) => void
   footer: HeaderFooter | null
-  onFooter: (next: HeaderFooter) => void
-  /** Open the "Page Number Format" dialog (number format / start-at, writes sectPr w:pgNumType) */
-  onPageNumFormat: () => void
-  /** Insert an inline field (DATE/TIME/PAGE/NUMPAGES/FILENAME) */
-  onInsertField: (instr: string) => void
-  /** Header/Footer ▾ Edit: open the strip editor (the Different-page toggles live on the contextual tab) */
-  onHfEdit: (kind: 'header' | 'footer') => void
-  /** a selection (or a caret in a word) to anchor a new comment on, as in the Review tab */
-  canComment: boolean
-  onNewComment: () => void
   /** the Review-tab gate pair: commenting survives the comments-only restriction */
   isProtected: boolean
   commentsAllowed: boolean
-  /** a new table activates Table Design (Word); an existing one only shows the tabs */
-  onTableInserted: () => void
 }
-
-/** target languages of Word's Translate dropdown that the AI backend can serve;
- *  the localized label is also spliced into the instruction sent to the LLM */
-const TRANSLATE_TARGETS: Array<{ labelKey: StringKey }> = [
-  { labelKey: 'ribbonLangEnglish' },
-  { labelKey: 'ribbonLangSimplifiedChinese' },
-  { labelKey: 'ribbonLangJapanese' },
-  { labelKey: 'ribbonLangKorean' },
-  { labelKey: 'ribbonLangFrench' },
-  { labelKey: 'ribbonLangGerman' },
-  { labelKey: 'ribbonLangSpanish' },
-]
 
 /** One-time "AI rewrites the whole document" acknowledgement */
 export const AI_REWRITE_ACK_KEY = 'docs-ai-rewrite-ack'
 
-export type { RevisionDisplayMode }
+export type { BalloonMode, RevisionDisplayMode }
 
 interface ReviewTabProps extends TabProps {
   onAiPreset: (instruction: string) => void
@@ -777,26 +825,20 @@ interface ReviewTabProps extends TabProps {
   /** unresolved root comments; 0 disables the AI resolve-comments action */
   openCommentCount: number
   resolvedCommentCount: number
-  onShowComments: () => void
-  /** create a comment on the current selection (disabled when selection is empty) */
-  canComment: boolean
-  onNewComment: () => void
   /** the caret sits in a comment anchor: Delete ▾ › Delete acts on that thread */
   commentAtCaret: boolean
-  onDeleteComment: () => void
-  onDeleteAllComments: (resolvedOnly: boolean) => void
-  onGotoComment: (dir: 1 | -1) => void
   trackChanges: boolean
-  onTrackChanges: (on: boolean) => void
   /** native check-as-you-type spellcheck (red squiggle) */
   spellcheck: boolean
-  onSpellcheck: (on: boolean) => void
   revisionDisplay: RevisionDisplayMode
-  onRevisionDisplay: (mode: RevisionDisplayMode) => void
+  /** Show Markup → Balloons */
+  balloonMode: BalloonMode
   revisionCount: number
-  onAcceptRevision: (all: boolean) => void
-  onRejectRevision: (all: boolean) => void
-  onGotoRevision: (dir: 1 | -1) => void
+  /** Show Markup: unticked kinds / reviewers render as accepted */
+  revisionFilter: RevisionFilter
+  /** reviewers in first-appearance order (Specific People, Accept All by …) */
+  revisionAuthors: string[]
+  showReviewPane: boolean
   /** an editing restriction or write lock makes the body read-only */
   isProtected: boolean
   /** comments restriction: adding comments stays allowed although the body is read-only */
@@ -805,8 +847,26 @@ interface ReviewTabProps extends TabProps {
   trackChangesForced: boolean
   /** any protection is configured (highlights the Protect Document button) */
   protectActive: boolean
-  onProtectDoc: () => void
-  onCompare: () => void
+}
+
+/**
+ * The AI feature glyphs (24-unit artboards) on big buttons: cropped to their
+ * art area and drawn at the size of the Word glyphs beside them (~26px of
+ * ink), with the line kept near 1px. Inline, as ribbon CSS caps them at 19px.
+ */
+const AI_BIG_GLYPH: CSSProperties = { width: 28, height: 28, strokeWidth: 0.75 }
+
+/** a macOS-style check box: a rounded square, a check when on */
+function CheckBoxMark({ on }: { on: boolean }) {
+  return (
+    <span className={`rb-check-box ${on ? 'on' : ''}`} aria-hidden="true">
+      {on && (
+        <svg viewBox="0 0 12 12" width="12" height="12">
+          <path d="M3 6.2 5.1 8.3 9 3.9" />
+        </svg>
+      )}
+    </span>
+  )
 }
 
 export function ReviewTab({
@@ -818,31 +878,66 @@ export function ReviewTab({
   commentCount,
   openCommentCount,
   resolvedCommentCount,
-  onShowComments,
-  canComment,
-  onNewComment,
   commentAtCaret,
-  onDeleteComment,
-  onDeleteAllComments,
-  onGotoComment,
   trackChanges,
-  onTrackChanges,
   spellcheck,
-  onSpellcheck,
   revisionDisplay,
-  onRevisionDisplay,
+  balloonMode,
   revisionCount,
-  onAcceptRevision,
-  onRejectRevision,
-  onGotoRevision,
+  revisionFilter,
+  revisionAuthors,
+  showReviewPane,
   isProtected,
   commentsAllowed,
   trackChangesForced,
   protectActive,
-  onProtectDoc,
-  onCompare,
 }: ReviewTabProps) {
   const { t } = useI18n()
+  const unknownAuthor = t('editorUnknownAuthor')
+  const hasSelection = !!editor && !editor.state.selection.empty
+  const runCommand = useRunCommand()
+  // commenting outlives the comments-only restriction, which the protection terms below answer
+  const commentOff = useCommandGreyed('insert-comment', { editable: true })
+  const showCommentsOff = useCommandGreyed('show-comments')
+  /** a pick from a menu: run the command, close the menu */
+  const revisionDisplayChoices: Array<[RevisionDisplayMode, string]> = [
+    ['simple', t('ribbonRevDisplaySimple')],
+    ['all', t('ribbonRevDisplayAll')],
+    ['none', t('ribbonRevDisplayNone')],
+    ['original', t('ribbonRevDisplayOriginal')],
+  ]
+  const pickCommand = (id: ActionCommandId, payload?: string) => {
+    runCommand(id, payload)
+    setDropdown(() => null)
+  }
+  const revisionMenu = (action: 'accept' | 'reject') => {
+    const key = (suffix: string) =>
+      `${action === 'accept' ? 'ribbonAccept' : 'ribbonReject'}${suffix}` as StringKey
+    const pick = (scope: RevisionScope) => () =>
+      pickCommand(
+        action === 'accept' ? 'accept-revision' : 'reject-revision',
+        typeof scope === 'string' ? scope : JSON.stringify(scope),
+      )
+    return (
+      <div data-rb-panel="" className="layout-menu">
+        <button onClick={pick('next')}>{t(key('Next'))}</button>
+        <button disabled={revisionCount === 0} onClick={pick('shown')}>
+          {t(key('Shown'))}
+        </button>
+        <button onClick={pick('all')}>{t(key('All'))}</button>
+        <button disabled={!hasSelection} onClick={pick('selection')}>
+          {t(key('Selection'))}
+        </button>
+        {revisionAuthors.length > 1 && <div className="rb-menu-sep" />}
+        {revisionAuthors.length > 1 &&
+          revisionAuthors.map((author) => (
+            <button key={author} onClick={pick({ author })}>
+              {t(key('By'), { author: author || unknownAuthor })}
+            </button>
+          ))}
+      </div>
+    )
+  }
   // One-time acknowledgement before whole-document AI rewrites:
   // Editor / Translate send the full document to the agent, consume credits and
   // may rewrite everything — say so once before the first run.
@@ -857,7 +952,7 @@ export function ReviewTab({
   return (
     <>
       {/* Word: Proofing (Editor) sits leftmost */}
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupProofing')}>
         <div className="ribbon-group-items">
           <button
             className="rb-big"
@@ -870,29 +965,50 @@ export function ReviewTab({
           >
             <span className="rb-big-icon">
               <span className="ai-feature-icon" aria-hidden="true">
-                <img src={iconEditor} width={22} height={22} alt="" />
+                <svg
+                  viewBox="2 2 20 20"
+                  style={AI_BIG_GLYPH}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path
+                    transform="translate(-11 -11)"
+                    d="M17 14l.26.7c.34.91.5 1.37.84 1.7.33.33.79.5 1.7.84l.7.26-.7.26c-.91.34-1.37.5-1.7.84-.34.33-.5.79-.84 1.7L17 21l-.26-.7c-.34-.91-.5-1.37-.84-1.7-.33-.34-.79-.5-1.7-.84l-.7-.26.7-.26c.91-.34 1.37-.5 1.7-.84.34-.33.5-.79.84-1.7L17 14z"
+                  />
+                  <path d="M16.94 4.86a2.29 2.29 0 0 1 3.24 3.24L8.97 19.33l-4.55 1.29 1.29-4.53z" />
+                  <path d="M14.86 6.22l3.24 3.24" />
+                </svg>
               </span>
             </span>
             <span>{t('ribbonEditorBtn')}</span>
           </button>
-          <button
-            className={`rb-big ${spellcheck ? 'active' : ''}`}
-            disabled={!hasDoc}
-            data-tip={t('ribbonSpellcheckTip')}
-            onClick={() => onSpellcheck(!spellcheck)}
-          >
-            <span className="rb-big-icon">
-              <IconSpellcheck size={BIG} />
-            </span>
-            <span>{t('ribbonSpellcheckBtn')}</span>
-          </button>
+          <div className="rb-col" data-wide="1" data-collapse="2">
+            <button
+              className={`rb-small ${spellcheck ? 'active' : ''}`}
+              disabled={!hasDoc}
+              data-tip={t('ribbonSpellcheckTip')}
+              onClick={() => runCommand('toggle-spellcheck')}
+            >
+              <WordIcon name="reviewSpelling" />
+              <span className="rb-small-label">{t('ribbonSpellcheckBtn')}</span>
+            </button>
+            <RbCommand cmd="tools-thesaurus" look="small">
+              <WordIcon name="reviewThesaurus" />
+            </RbCommand>
+            <RbCommand cmd="word-count" look="small">
+              <WordIcon name="reviewWordCount" />
+            </RbCommand>
+          </div>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupProofing')}</div>
-      </div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
 
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupLanguage')}>
         <div className="ribbon-group-items">
           <div className="rb-split-wrap">
             <button
@@ -903,7 +1019,22 @@ export function ReviewTab({
             >
               <span className="rb-big-icon">
                 <span className="ai-feature-icon" aria-hidden="true">
-                  <img src={iconTranslate} width={22} height={22} alt="" />
+                  <svg
+                    viewBox="2 2 20 20"
+                    style={AI_BIG_GLYPH}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path
+                      transform="translate(-11 -11)"
+                      d="M17 14l.26.7c.34.91.5 1.37.84 1.7.33.33.79.5 1.7.84l.7.26-.7.26c-.91.34-1.37.5-1.7.84-.34.33-.5.79-.84 1.7L17 21l-.26-.7c-.34-.91-.5-1.37-.84-1.7-.33-.34-.79-.5-1.7-.84l-.7-.26.7-.26c.91-.34 1.37-.5 1.7-.84.34-.33.5-.79.84-1.7L17 14z"
+                    />
+                    <path d="M3 15v3a3 3 0 0 0 3 3h3M15 3h3a3 3 0 0 1 3 3v3" />
+                    <path d="M10.5 18 14 9.5l3.5 8.5M11.7 15.2h4.6" />
+                  </svg>
                 </span>
                 <IconCaret />
               </span>
@@ -911,120 +1042,116 @@ export function ReviewTab({
             </button>
             {dropdown === 'translate' && (
               <div data-rb-panel="" className="layout-menu">
-                {TRANSLATE_TARGETS.map((lang) => (
+                {TRANSLATE_LANGS.map(({ code }) => (
                   <button
-                    key={lang.labelKey}
+                    key={code}
                     onClick={() => {
                       setDropdown(() => null)
                       if (hasRangeSelection()) {
-                        onAiPreset(t('ribbonTranslateSelectionPrompt', { lang: t(lang.labelKey) }))
+                        onAiPreset(
+                          t('ribbonTranslateSelectionPrompt', { lang: t(ribbonLangKey(code)) }),
+                        )
                       } else if (confirmAiRewrite()) {
-                        onAiPreset(t('ribbonTranslatePrompt', { lang: t(lang.labelKey) }))
+                        onAiPreset(t('ribbonTranslatePrompt', { lang: t(ribbonLangKey(code)) }))
                       }
                     }}
                   >
-                    {t('ribbonTranslateTo', { lang: t(lang.labelKey) })}
+                    {t('ribbonTranslateTo', { lang: t(ribbonLangKey(code)) })}
                   </button>
                 ))}
               </div>
             )}
           </div>
+          <RbCommand cmd="tools-language" look="big">
+            <WordIcon name="reviewLanguage" />
+          </RbCommand>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupLanguage')}</div>
-      </div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
 
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupComments')}>
         <div className="ribbon-group-items">
           <button
             className="rb-big"
-            disabled={!hasDoc || !canComment || (isProtected && !commentsAllowed)}
-            data-tip={canComment ? t('ribbonNewCommentTip') : t('ribbonNewCommentSelectTip')}
-            onClick={onNewComment}
+            disabled={commentOff || (isProtected && !commentsAllowed)}
+            data-tip={commentOff ? t('ribbonNewCommentSelectTip') : t('ribbonNewCommentTip')}
+            onClick={() => runCommand('insert-comment')}
           >
             <span className="rb-big-icon">
-              <IconComment size={BIG} />
+              <WordIcon name="comment" />
             </span>
             <span>{t('ribbonNewComment')}</span>
           </button>
-          <div className="rb-split-wrap">
-            <button
-              className="rb-big"
-              disabled={!hasDoc || commentCount === 0 || (isProtected && !commentsAllowed)}
-              data-tip={t('ribbonDeleteCommentTip')}
-              onClick={() => toggleDropdown(setDropdown, 'deleteComment')}
-            >
-              <span className="rb-big-icon">
-                <IconTrash size={BIG} />
+          <div className="rb-col" data-wide="2">
+            <div className="rb-split-wrap">
+              <button
+                className="rb-small"
+                disabled={!hasDoc || commentCount === 0 || (isProtected && !commentsAllowed)}
+                data-tip={t('ribbonDeleteCommentTip')}
+                onClick={() => toggleDropdown(setDropdown, 'deleteComment')}
+              >
+                <WordIcon name="reviewDeleteComment" />
+                <span className="rb-small-label">{t('ribbonDeleteComment')}</span>
                 <IconCaret />
-              </span>
-              <span>{t('ribbonDeleteComment')}</span>
+              </button>
+              {dropdown === 'deleteComment' && (
+                <div data-rb-panel="" className="layout-menu">
+                  <button disabled={!commentAtCaret} onClick={() => pickCommand('delete-comment')}>
+                    {t('ribbonDeleteComment')}
+                  </button>
+                  <button
+                    disabled={resolvedCommentCount === 0}
+                    onClick={() => pickCommand('delete-comments', 'resolved')}
+                  >
+                    {t('ribbonDeleteResolvedComments')}
+                  </button>
+                  <button onClick={() => pickCommand('delete-comments', 'all')}>
+                    {t('ribbonDeleteAllComments')}
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              className="rb-small"
+              disabled={!commentAtCaret || (isProtected && !commentsAllowed)}
+              data-tip={t('ribbonResolve')}
+              onClick={() => runCommand('comment-resolve')}
+            >
+              <WordIcon name="reviewResolve" />
+              <span className="rb-small-label">{t('ribbonResolve')}</span>
             </button>
-            {dropdown === 'deleteComment' && (
-              <div data-rb-panel="" className="layout-menu">
-                <button
-                  disabled={!commentAtCaret}
-                  onClick={() => {
-                    onDeleteComment()
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonDeleteComment')}
-                </button>
-                <button
-                  disabled={resolvedCommentCount === 0}
-                  onClick={() => {
-                    onDeleteAllComments(true)
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonDeleteResolvedComments')}
-                </button>
-                <button
-                  onClick={() => {
-                    onDeleteAllComments(false)
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonDeleteAllComments')}
-                </button>
-              </div>
-            )}
+            <button
+              className="rb-small"
+              disabled={!hasDoc || openCommentCount === 0}
+              data-tip={t('ribbonPrevCommentTip')}
+              onClick={() => runCommand('comment-previous')}
+            >
+              <WordIcon name="reviewPrevComment" />
+              <span className="rb-small-label">{t('ribbonPrevComment')}</span>
+            </button>
           </div>
-          <button
-            className="rb-big"
-            disabled={!hasDoc || openCommentCount === 0}
-            data-tip={t('ribbonPrevCommentTip')}
-            onClick={() => onGotoComment(-1)}
-          >
-            <span className="rb-big-icon">
-              <IconCommentPrev size={BIG} />
-            </span>
-            <span>{t('ribbonPrevComment')}</span>
-          </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc || openCommentCount === 0}
-            data-tip={t('ribbonNextCommentTip')}
-            onClick={() => onGotoComment(1)}
-          >
-            <span className="rb-big-icon">
-              <IconCommentNext size={BIG} />
-            </span>
-            <span>{t('ribbonNextComment')}</span>
-          </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc}
-            data-tip={t('ribbonShowCommentsTip', { count: commentCount })}
-            onClick={onShowComments}
-          >
-            <span className="rb-big-icon">
-              <IconComments size={BIG} />
-            </span>
-            <span>{t('ribbonShowComments')}</span>
-          </button>
+          <div className="rb-col rb-pair" data-wide="2">
+            <button
+              className="rb-small"
+              disabled={!hasDoc || openCommentCount === 0}
+              data-tip={t('ribbonNextCommentTip')}
+              onClick={() => runCommand('comment-next')}
+            >
+              <WordIcon name="reviewNextComment" />
+              <span className="rb-small-label">{t('ribbonNextComment')}</span>
+            </button>
+            <button
+              className="rb-small"
+              disabled={showCommentsOff}
+              data-tip={t('ribbonShowCommentsTip', { count: commentCount })}
+              onClick={() => runCommand('show-comments')}
+            >
+              <WordIcon name="reviewShowComments" />
+              <span className="rb-small-label">{t('ribbonShowComments')}</span>
+            </button>
+          </div>
           <button
             className="rb-big"
             disabled={!hasDoc || openCommentCount === 0}
@@ -1032,171 +1159,200 @@ export function ReviewTab({
             onClick={() => onAiPreset(t('ribbonAiCommentsPrompt'))}
           >
             <span className="rb-big-icon">
-              <span className="ai-feature-icon" aria-hidden="true">
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H6l-3 3V11.5a7.5 7.5 0 0 1 7.5-7.5h2A7.5 7.5 0 0 1 20 11.5z" />
-                  <path
-                    d="M17 14l.26.7c.34.91.5 1.37.84 1.7.33.33.79.5 1.7.84l.7.26-.7.26c-.91.34-1.37.5-1.7.84-.34.33-.5.79-.84 1.7L17 21l-.26-.7c-.34-.91-.5-1.37-.84-1.7-.33-.34-.79-.5-1.7-.84l-.7-.26.7-.26c.91-.34 1.37-.5 1.7-.84.34-.33.5-.79.84-1.7L17 14z"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              </span>
+              <WordIcon name="reviewAiComments" />
             </span>
             <span>{t('ribbonAiComments')}</span>
           </button>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupComments')}</div>
-      </div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
 
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupTracking')}>
         <div className="ribbon-group-items">
           <button
             className={`rb-big ${trackChanges ? 'active' : ''}`}
             disabled={!hasDoc || isProtected || trackChangesForced}
             data-tip={t('ribbonTrackChangesTip')}
-            onClick={() => onTrackChanges(!trackChanges)}
+            onClick={() => runCommand('track-changes')}
           >
             <span className="rb-big-icon">
-              <IconTrackChanges size={BIG} />
+              <WordIcon name="reviewTrackChanges" />
             </span>
             <span>{t('ribbonTrackChanges')}</span>
           </button>
-          <div className="rb-split-wrap">
-            <button
-              className={`rb-big ${revisionDisplay === 'none' || revisionDisplay === 'original' ? 'active' : ''}`}
-              disabled={!hasDoc}
-              data-tip={t('ribbonRevDisplayTip')}
-              onClick={() => toggleDropdown(setDropdown, 'revDisplay')}
-            >
-              <span className="rb-big-icon">
-                <IconReadMode size={BIG} />
+          <div className="rb-col rb-pair">
+            <div className="rb-split-wrap">
+              <button
+                className={`rb-small ${revisionDisplay === 'none' || revisionDisplay === 'original' ? 'active' : ''}`}
+                disabled={!hasDoc}
+                aria-label={t('ribbonDisplayForReview')}
+                data-tip={t('ribbonRevDisplayTip')}
+                onClick={() => toggleDropdown(setDropdown, 'displayForReview')}
+              >
+                <WordIcon name="reviewDisplayForReview" />
+                <span className="rb-small-label">
+                  {revisionDisplayChoices.find(([mode]) => mode === revisionDisplay)?.[1]}
+                </span>
                 <IconCaret />
-              </span>
-              <span>{t('ribbonRevDisplay')}</span>
-            </button>
-            {dropdown === 'revDisplay' && (
-              <div data-rb-panel="" className="layout-menu">
-                {(
-                  [
-                    ['simple', t('ribbonRevDisplaySimple')],
-                    ['all', t('ribbonRevDisplayAll')],
-                    ['none', t('ribbonRevDisplayNone')],
-                    ['original', t('ribbonRevDisplayOriginal')],
-                  ] as Array<[RevisionDisplayMode, string]>
-                ).map(([mode, label]) => (
-                  <button
-                    key={mode}
-                    onClick={() => {
-                      onRevisionDisplay(mode)
-                      setDropdown(() => null)
-                    }}
-                  >
-                    {label}
-                    {revisionDisplay === mode ? ' ✓' : ''}
+              </button>
+              {dropdown === 'displayForReview' && (
+                <div data-rb-panel="" className="layout-menu">
+                  {revisionDisplayChoices.map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      role="menuitemradio"
+                      aria-checked={revisionDisplay === mode}
+                      onClick={() => pickCommand('revision-display', mode)}
+                    >
+                      {label}
+                      {revisionDisplay === mode ? ' ✓' : ''}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="rb-split-wrap">
+              <button
+                className="rb-small"
+                disabled={!hasDoc}
+                data-tip={t('ribbonRevDisplay')}
+                onClick={() => toggleDropdown(setDropdown, 'revDisplay')}
+              >
+                <WordIcon name="reviewShowMarkup" />
+                <span className="rb-small-label">{t('ribbonRevDisplay')}</span>
+                <IconCaret />
+              </button>
+              {dropdown === 'revDisplay' && (
+                <div data-rb-panel="" className="layout-menu">
+                  <div className="layout-menu-head">{t('ribbonMarkupShow')}</div>
+                  <button onClick={() => runCommand('markup-filter', 'insDel')}>
+                    {t('ribbonMarkupInsDel')}
+                    {revisionFilter.insDel ? ' ✓' : ''}
                   </button>
-                ))}
-              </div>
-            )}
+                  <button onClick={() => runCommand('markup-filter', 'format')}>
+                    {t('ribbonMarkupFormatting')}
+                    {revisionFilter.format ? ' ✓' : ''}
+                  </button>
+                  <div className="layout-menu-head">{t('ribbonMarkupBalloons')}</div>
+                  {(
+                    [
+                      ['revisions', t('ribbonBalloonsRevisions')],
+                      ['inline', t('ribbonBalloonsInline')],
+                      ['comments', t('ribbonBalloonsComments')],
+                    ] as Array<[BalloonMode, string]>
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      role="menuitemradio"
+                      aria-checked={balloonMode === mode}
+                      onClick={() => pickCommand('balloon-mode', mode)}
+                    >
+                      {label}
+                      {balloonMode === mode ? ' ✓' : ''}
+                    </button>
+                  ))}
+                  {revisionAuthors.length > 0 && (
+                    <div className="layout-menu-head">{t('ribbonMarkupPeople')}</div>
+                  )}
+                  {revisionAuthors.map((author) => (
+                    <button
+                      key={author}
+                      onClick={() => runCommand('markup-filter', `author:${author}`)}
+                    >
+                      {author || unknownAuthor}
+                      {revisionFilter.hiddenAuthors.includes(author) ? '' : ' ✓'}
+                    </button>
+                  ))}
+                  <div className="rb-menu-sep" />
+                  <button
+                    data-testid="tc-options"
+                    onClick={() => pickCommand('track-changes-options')}
+                  >
+                    {t('ribbonTcOptions')}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
+        </div>
+        <div className="ribbon-group-label">{t('ribbonGroupTracking')}</div>
+      </RibbonGroup>
+
+      <div className="ribbon-sep" />
+
+      <RibbonGroup ownItems label={t('ribbonReviewingPane')}>
+        <div className="ribbon-group-items">
+          <button
+            className={`rb-big ${showReviewPane ? 'active' : ''}`}
+            disabled={!hasDoc}
+            data-tip={t('ribbonReviewingPaneTip')}
+            onClick={() => runCommand('review-pane')}
+          >
+            <span className="rb-big-icon">
+              <WordIcon name="reviewReviewingPane" />
+            </span>
+            <span>{t('ribbonReviewingPane')}</span>
+          </button>
+        </div>
+        <div className="ribbon-group-label">{t('ribbonReviewingPane')}</div>
+      </RibbonGroup>
+
+      <div className="ribbon-sep" />
+
+      <RibbonGroup ownItems label={t('ribbonGroupChanges')}>
+        <div className="ribbon-group-items">
           <div className="rb-split-wrap">
             <button
               className="rb-big"
-              disabled={!hasDoc || revisionCount === 0 || isProtected || trackChangesForced}
+              disabled={!hasDoc || isProtected || trackChangesForced}
               data-tip={t('ribbonAcceptTip', { count: revisionCount })}
               onClick={() => toggleDropdown(setDropdown, 'acceptRev')}
             >
               <span className="rb-big-icon">
-                <IconAccept size={BIG} />
+                <WordIcon name="reviewAccept" />
                 <IconCaret />
               </span>
               <span>{t('ribbonAccept')}</span>
             </button>
-            {dropdown === 'acceptRev' && (
-              <div data-rb-panel="" className="layout-menu">
-                <button
-                  onClick={() => {
-                    onAcceptRevision(false)
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonAcceptOne')}
-                </button>
-                <button
-                  onClick={() => {
-                    onAcceptRevision(true)
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonAcceptAll')}
-                </button>
-              </div>
-            )}
+            {dropdown === 'acceptRev' && revisionMenu('accept')}
           </div>
           <div className="rb-split-wrap">
             <button
               className="rb-big"
-              disabled={!hasDoc || revisionCount === 0 || isProtected || trackChangesForced}
+              disabled={!hasDoc || isProtected || trackChangesForced}
               data-tip={t('ribbonRejectTip', { count: revisionCount })}
               onClick={() => toggleDropdown(setDropdown, 'rejectRev')}
             >
               <span className="rb-big-icon">
-                <IconReject size={BIG} />
+                <WordIcon name="reviewReject" />
                 <IconCaret />
               </span>
               <span>{t('ribbonReject')}</span>
             </button>
-            {dropdown === 'rejectRev' && (
-              <div data-rb-panel="" className="layout-menu">
-                <button
-                  onClick={() => {
-                    onRejectRevision(false)
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonRejectOne')}
-                </button>
-                <button
-                  onClick={() => {
-                    onRejectRevision(true)
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonRejectAll')}
-                </button>
-              </div>
-            )}
+            {dropdown === 'rejectRev' && revisionMenu('reject')}
           </div>
-          <button
-            className="rb-big"
-            disabled={!hasDoc || revisionCount === 0}
-            data-tip={t('ribbonPrevChangeTip')}
-            onClick={() => onGotoRevision(-1)}
-          >
-            <span className="rb-big-icon">
-              <IconUndo size={BIG} />
-            </span>
-            <span>{t('ribbonPrevChange')}</span>
-          </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc || revisionCount === 0}
-            data-tip={t('ribbonNextChangeTip')}
-            onClick={() => onGotoRevision(1)}
-          >
-            <span className="rb-big-icon">
-              <IconRedo size={BIG} />
-            </span>
-            <span>{t('ribbonNextChange')}</span>
-          </button>
+          <div className="rb-col rb-pair" data-wide="1" data-collapse="1">
+            <button
+              className="rb-small"
+              disabled={!hasDoc}
+              data-tip={t('ribbonPrevChangeTip')}
+              onClick={() => runCommand('revision-previous')}
+            >
+              <WordIcon name="reviewPrevChange" />
+              <span className="rb-small-label">{t('ribbonPrevChange')}</span>
+            </button>
+            <button
+              className="rb-small"
+              disabled={!hasDoc}
+              data-tip={t('ribbonNextChangeTip')}
+              onClick={() => runCommand('revision-next')}
+            >
+              <WordIcon name="reviewNextChange" />
+              <span className="rb-small-label">{t('ribbonNextChange')}</span>
+            </button>
+          </div>
           <button
             className="rb-big"
             disabled={!hasDoc || revisionCount === 0}
@@ -1206,7 +1362,8 @@ export function ReviewTab({
             <span className="rb-big-icon">
               <span className="ai-feature-icon" aria-hidden="true">
                 <svg
-                  viewBox="0 0 24 24"
+                  viewBox="2 2 20 20"
+                  style={AI_BIG_GLYPH}
                   fill="none"
                   stroke="currentColor"
                   strokeWidth="1.5"
@@ -1225,46 +1382,62 @@ export function ReviewTab({
             <span>{t('ribbonAiRevisions')}</span>
           </button>
         </div>
-        <div className="ribbon-group-label">{t('ribbonGroupTracking')}</div>
-      </div>
+        <div className="ribbon-group-label">{t('ribbonGroupChanges')}</div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
 
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonCompare')}>
         <div className="ribbon-group-items">
-          <button
-            className="rb-big"
-            disabled={!hasDoc}
-            data-tip={t('ribbonCompareTip')}
-            onClick={onCompare}
-          >
-            <span className="rb-big-icon">
-              <IconCompare size={BIG} />
-            </span>
-            <span>{t('ribbonCompare')}</span>
-          </button>
+          <div className="rb-split-wrap">
+            <button
+              className="rb-big"
+              disabled={!hasDoc}
+              data-tip={t('ribbonCompareTip')}
+              onClick={() => toggleDropdown(setDropdown, 'compare')}
+            >
+              <span className="rb-big-icon">
+                <WordIcon name="reviewCompare" />
+                <IconCaret />
+              </span>
+              <span>{t('ribbonCompare')}</span>
+            </button>
+            {dropdown === 'compare' && (
+              <div data-rb-panel="" className="layout-menu">
+                <button onClick={() => pickCommand('compare-documents')}>
+                  {t('ribbonCompareDocuments')}
+                </button>
+                <button onClick={() => pickCommand('tools-combine-documents')}>
+                  {t('ribbonCombineDocuments')}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
         <div className="ribbon-group-label">{t('ribbonCompare')}</div>
-      </div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
 
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupProtect')}>
         <div className="ribbon-group-items">
           <button
             className={`rb-big ${protectActive ? 'active' : ''}`}
             disabled={!hasDoc}
             title={t('ribbonProtectDocTip')}
-            onClick={onProtectDoc}
+            onClick={() => runCommand('protect-document')}
           >
             <span className="rb-big-icon">
-              <IconLock size={BIG} />
+              <WordIcon name="reviewProtect" />
             </span>
             <span>{t('ribbonProtectDoc')}</span>
           </button>
+          <RbCommand cmd="file-always-read-only" look="big">
+            <WordIcon name="reviewReadOnly" />
+          </RbCommand>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupProtect')}</div>
-      </div>
+      </RibbonGroup>
     </>
   )
 }
@@ -1272,61 +1445,33 @@ export function ReviewTab({
 /* ================= View ================= */
 
 /** document rendering modes: Print Layout / Web Layout / Outline */
-export type ViewMode = 'print' | 'web' | 'outline'
+export type ViewMode = 'print' | 'web' | 'outline' | 'draft' | 'story'
 
 interface ViewTabProps {
   hasDoc: boolean
-  /** current document path, so New Window can open the same file */
-  filePath: string | null
   zoom: number
-  onZoom: (zoom: number) => void
-  onZoomFit: (mode: 'width' | 'page') => void
-  onZoomDialog: () => void
-  showAi: boolean
-  onToggleAi: () => void
   darkPage: boolean
-  onDarkPage: (v: boolean) => void
   showRuler: boolean
-  onShowRuler: (v: boolean) => void
   showNav: boolean
-  onShowNav: (v: boolean) => void
   viewMode: ViewMode
-  onViewMode: (mode: ViewMode) => void
   readMode: boolean
-  onReadMode: (v: boolean) => void
   showGrid: boolean
-  onShowGrid: (v: boolean) => void
   splitView: boolean
-  onSplitView: (v: boolean) => void
-  onPagePreview: () => void
 }
 
 export function ViewTab({
   hasDoc,
-  filePath,
   zoom,
-  onZoom,
-  onZoomFit,
-  onZoomDialog,
-  showAi,
-  onToggleAi,
   darkPage,
-  onDarkPage,
   showRuler,
-  onShowRuler,
   showNav,
-  onShowNav,
   viewMode,
-  onViewMode,
   readMode,
-  onReadMode,
   showGrid,
-  onShowGrid,
   splitView,
-  onSplitView,
-  onPagePreview,
 }: ViewTabProps) {
   const { t } = useI18n()
+  const runCommand = useRunCommand()
   const [winMenuOpen, setWinMenuOpen] = useState(false)
   const [windows, setWindows] = useState<DocsTabInfo[]>([])
   /** wrap holding both the switch-tabs trigger and its menu */
@@ -1345,19 +1490,16 @@ export function ViewTab({
 
   return (
     <>
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupViews')}>
         <div className="ribbon-group-items">
           <button
             className={`rb-big ${viewMode === 'print' && !readMode ? 'active' : ''}`}
             disabled={!hasDoc}
             data-tip={t('ribbonPrintLayoutTip')}
-            onClick={() => {
-              onViewMode('print')
-              onReadMode(false)
-            }}
+            onClick={() => runCommand('view-mode', 'print')}
           >
             <span className="rb-big-icon">
-              <IconPrintLayout size={BIG} />
+              <WordIcon name="viewPrint" />
             </span>
             <span>{t('ribbonPrintLayout')}</span>
           </button>
@@ -1365,32 +1507,63 @@ export function ViewTab({
             className={`rb-big ${viewMode === 'web' ? 'active' : ''}`}
             disabled={!hasDoc}
             data-tip={t('ribbonWebLayoutTip')}
-            onClick={() => onViewMode(viewMode === 'web' ? 'print' : 'web')}
+            onClick={() => runCommand('view-mode', 'web')}
           >
             <span className="rb-big-icon">
-              <IconWebLayout size={BIG} />
+              <WordIcon name="viewWeb" />
             </span>
             <span>{t('ribbonWebLayout')}</span>
           </button>
+          <div className="rb-col rb-pair">
+            <button
+              className={`rb-small ${viewMode === 'outline' ? 'active' : ''}`}
+              disabled={!hasDoc}
+              data-tip={t('ribbonOutlineViewTip')}
+              onClick={() => runCommand('view-mode', 'outline')}
+            >
+              <WordIcon name="viewOutline" />
+              <span className="rb-small-label">{t('ribbonOutlineView')}</span>
+            </button>
+            <button
+              className={`rb-small ${viewMode === 'draft' ? 'active' : ''}`}
+              disabled={!hasDoc}
+              data-tip={t('ribbonDraft')}
+              onClick={() => runCommand('view-mode', 'draft')}
+            >
+              <WordIcon name="viewDraft" />
+              <span className="rb-small-label">{t('ribbonDraft')}</span>
+            </button>
+          </div>
+        </div>
+        <div className="ribbon-group-label">{t('ribbonGroupViews')}</div>
+      </RibbonGroup>
+
+      <div className="ribbon-sep" />
+
+      <RibbonGroup ownItems label={t('ribbonGroupImmersive')}>
+        <div className="ribbon-group-items">
+          <RbCommand cmd="view-focus" look="big">
+            <WordIcon name="viewFocus" />
+          </RbCommand>
           <button
-            className={`rb-big ${viewMode === 'outline' ? 'active' : ''}`}
+            className={`rb-big ${viewMode === 'story' ? 'active' : ''}`}
             disabled={!hasDoc}
-            data-tip={t('ribbonOutlineViewTip')}
-            onClick={() => onViewMode(viewMode === 'outline' ? 'print' : 'outline')}
+            data-tip={t('ribbonStoryViewTip')}
+            onClick={() => runCommand('view-mode', 'story')}
           >
             <span className="rb-big-icon">
-              <IconOutlineView size={BIG} />
+              <WordIcon name="viewStory" />
             </span>
-            <span>{t('ribbonOutlineView')}</span>
+            <span>{t('ribbonStoryView')}</span>
           </button>
           <button
             className={`rb-big ${readMode ? 'active' : ''}`}
             disabled={!hasDoc}
             data-tip={t('ribbonReadModeTip')}
-            onClick={() => onReadMode(!readMode)}
+            onClick={() => runCommand('read-mode')}
           >
             <span className="rb-big-icon">
-              <IconReadMode size={BIG} />
+              <WordIcon name="viewRead" />
             </span>
             <span>{t('ribbonReadMode')}</span>
           </button>
@@ -1398,28 +1571,72 @@ export function ViewTab({
             className="rb-big"
             disabled={!hasDoc || viewMode !== 'print' || readMode}
             data-tip={t('ribbonPagePreviewTip')}
-            onClick={onPagePreview}
+            onClick={() => runCommand('page-preview')}
           >
             <span className="rb-big-icon">
-              <IconWholePage size={BIG} />
+              <WordIcon name="viewPagePreview" />
             </span>
             <span>{t('ribbonPagePreview')}</span>
           </button>
         </div>
-        <div className="ribbon-group-label">{t('ribbonGroupViews')}</div>
-      </div>
+        <div className="ribbon-group-label">{t('ribbonGroupImmersive')}</div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
-      <div className="ribbon-group">
+
+      <RibbonGroup ownItems label={t('ribbonGroupShow')} icon={<WordIcon name="viewNavPane" />}>
+        <div className="ribbon-group-items">
+          {/* Word for Mac's Show group: three check boxes, not glyph buttons */}
+          <div className="rb-col rb-check-col">
+            <button
+              className="rb-small rb-check"
+              role="checkbox"
+              aria-checked={showRuler}
+              disabled={!hasDoc}
+              data-tip={t('ribbonRulerTip')}
+              onClick={() => runCommand('toggle-ruler')}
+            >
+              <CheckBoxMark on={showRuler} />
+              <span className="rb-small-label">{t('ribbonRuler')}</span>
+            </button>
+            <button
+              className="rb-small rb-check"
+              role="checkbox"
+              aria-checked={showGrid}
+              disabled={!hasDoc}
+              data-tip={t('ribbonGridlinesTip')}
+              onClick={() => runCommand('toggle-grid')}
+            >
+              <CheckBoxMark on={showGrid} />
+              <span className="rb-small-label">{t('ribbonGridlines')}</span>
+            </button>
+            <button
+              className="rb-small rb-check"
+              role="checkbox"
+              aria-checked={showNav}
+              disabled={!hasDoc}
+              data-tip={t('ribbonNavPaneTip')}
+              onClick={() => runCommand('toggle-navigation')}
+            >
+              <CheckBoxMark on={showNav} />
+              <span className="rb-small-label">{t('ribbonNavPane')}</span>
+            </button>
+          </div>
+        </div>
+        <div className="ribbon-group-label">{t('ribbonGroupShow')}</div>
+      </RibbonGroup>
+
+      <div className="ribbon-sep" />
+      <RibbonGroup ownItems label={t('ribbonGroupZoom')}>
         <div className="ribbon-group-items">
           <button
             className="rb-big"
             disabled={!hasDoc}
             data-tip={t('ribbonZoomDialogTip')}
-            onClick={onZoomDialog}
+            onClick={() => runCommand('zoom-dialog')}
           >
             <span className="rb-big-icon">
-              <IconZoom size={BIG} />
+              <WordIcon name="viewZoom" />
             </span>
             <span>{t('ribbonZoomDialog')}</span>
           </button>
@@ -1427,10 +1644,10 @@ export function ViewTab({
             className="rb-big"
             disabled={!hasDoc}
             data-tip={t('ribbonZoomOut')}
-            onClick={() => onZoom(stepDocsZoom(zoom, -1))}
+            onClick={() => runCommand('zoom-out')}
           >
             <span className="rb-big-icon">
-              <IconZoomOut size={BIG} />
+              <WordIcon name="viewZoomOut" />
             </span>
             <span>{t('ribbonZoomOut')}</span>
           </button>
@@ -1438,10 +1655,10 @@ export function ViewTab({
             className="rb-big"
             disabled={!hasDoc}
             data-tip={t('ribbonZoomIn')}
-            onClick={() => onZoom(stepDocsZoom(zoom, 1))}
+            onClick={() => runCommand('zoom-in')}
           >
             <span className="rb-big-icon">
-              <IconZoomIn size={BIG} />
+              <WordIcon name="viewZoomIn" />
             </span>
             <span>{t('ribbonZoomIn')}</span>
           </button>
@@ -1450,130 +1667,74 @@ export function ViewTab({
             disabled={!hasDoc}
             data-tip={t('ribbonZoom100Tip')}
             aria-label={t('ribbonZoom100Tip')}
-            onClick={() => onZoom(100)}
+            onClick={() => runCommand('zoom-100')}
           >
             <span className="rb-big-icon">
-              <IconZoom100 size={BIG} />
+              <WordIcon name="viewZoom100" />
             </span>
             <span>100%</span>
           </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc}
-            data-tip={t('ribbonPageWidthTip')}
-            onClick={() => onZoomFit('width')}
-          >
-            <span className="rb-big-icon">
-              <IconPageWidth size={BIG} />
-            </span>
-            <span>{t('ribbonPageWidth')}</span>
-          </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc}
-            data-tip={t('ribbonWholePageTip')}
-            onClick={() => onZoomFit('page')}
-          >
-            <span className="rb-big-icon">
-              <IconWholePage size={BIG} />
-            </span>
-            <span>{t('ribbonWholePage')}</span>
-          </button>
+          <div className="rb-col">
+            <button
+              className="rb-small"
+              disabled={!hasDoc}
+              data-tip={t('ribbonWholePageTip')}
+              onClick={() => runCommand('zoom-whole-page')}
+            >
+              <WordIcon name="viewOnePage" />
+              <span className="rb-small-label">{t('ribbonWholePage')}</span>
+            </button>
+            <button
+              className="rb-small"
+              disabled={!hasDoc}
+              data-tip={t('ribbonMultiPageTip')}
+              onClick={() => runCommand('zoom-multi-page')}
+            >
+              <WordIcon name="viewMultiPage" />
+              <span className="rb-small-label">{t('ribbonMultiPage')}</span>
+            </button>
+            <button
+              className="rb-small"
+              disabled={!hasDoc}
+              data-tip={t('ribbonPageWidthTip')}
+              onClick={() => runCommand('zoom-page-width')}
+            >
+              <WordIcon name="viewPageWidth" />
+              <span className="rb-small-label">{t('ribbonPageWidth')}</span>
+            </button>
+          </div>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupZoom')}</div>
-      </div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
 
-      <div className="ribbon-group">
-        <div className="ribbon-group-items">
-          <button
-            className={`rb-big ${showAi ? 'active' : ''}`}
-            data-tip={t('ribbonAiPanelTip')}
-            onClick={onToggleAi}
-          >
-            <span className="rb-big-icon">
-              <IconAiPanel size={BIG} />
-            </span>
-            <span>{t('ribbonAiPanel')}</span>
-          </button>
-          <button
-            className={`rb-big ${darkPage ? 'active' : ''}`}
-            data-tip={t('ribbonDarkModeTip')}
-            onClick={() => onDarkPage(!darkPage)}
-          >
-            <span className="rb-big-icon">
-              <IconMoon size={BIG} />
-            </span>
-            <span>{t('ribbonDarkMode')}</span>
-          </button>
-        </div>
-        <div className="ribbon-group-label">{t('ribbonGroupAppearance')}</div>
-      </div>
-
-      <div className="ribbon-sep" />
-
-      <div className="ribbon-group">
-        <div className="ribbon-group-items">
-          <button
-            className={`rb-big ${showRuler ? 'active' : ''}`}
-            disabled={!hasDoc}
-            data-tip={t('ribbonRulerTip')}
-            onClick={() => onShowRuler(!showRuler)}
-          >
-            <span className="rb-big-icon">
-              <IconRuler size={BIG} />
-            </span>
-            <span>{t('ribbonRuler')}</span>
-          </button>
-          <button
-            className={`rb-big ${showGrid ? 'active' : ''}`}
-            disabled={!hasDoc}
-            data-tip={t('ribbonGridlinesTip')}
-            onClick={() => onShowGrid(!showGrid)}
-          >
-            <span className="rb-big-icon">
-              <IconGridlines size={BIG} />
-            </span>
-            <span>{t('ribbonGridlines')}</span>
-          </button>
-          <button
-            className={`rb-big ${showNav ? 'active' : ''}`}
-            disabled={!hasDoc}
-            data-tip={t('ribbonNavPaneTip')}
-            onClick={() => onShowNav(!showNav)}
-          >
-            <span className="rb-big-icon">
-              <IconNavPane size={BIG} />
-            </span>
-            <span>{t('ribbonNavPane')}</span>
-          </button>
-        </div>
-        <div className="ribbon-group-label">{t('ribbonGroupShow')}</div>
-      </div>
-
-      <div className="ribbon-sep" />
-
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupWindow')}>
         <div className="ribbon-group-items">
           <button
             className="rb-big"
             data-tip={t('ribbonNewTabTip')}
-            onClick={() => void window.desktop.openNewTab(filePath)}
+            onClick={() => runCommand('new-window')}
           >
             <span className="rb-big-icon">
-              <IconNewWindow size={BIG} />
+              <WordIcon name="viewNewWindow" />
             </span>
             <span>{t('ribbonNewTab')}</span>
           </button>
+          <RbCommand cmd="view-arrange-all" look="big">
+            <WordIcon name="viewArrangeAll" />
+          </RbCommand>
+          <RbCommand cmd="view-merge-windows" look="big">
+            <WordIcon name="viewMergeWindows" />
+          </RbCommand>
           <button
             className={`rb-big ${splitView ? 'active' : ''}`}
             disabled={!hasDoc}
             data-tip={t('ribbonSplitTip')}
-            onClick={() => onSplitView(!splitView)}
+            onClick={() => runCommand('split-view')}
           >
             <span className="rb-big-icon">
-              <IconSplit size={BIG} />
+              <WordIcon name="viewSplit" />
             </span>
             <span>{t('ribbonSplit')}</span>
           </button>
@@ -1584,7 +1745,7 @@ export function ViewTab({
               onClick={() => void toggleWinMenu()}
             >
               <span className="rb-big-icon">
-                <IconSwitchWindows size={BIG} />
+                <WordIcon name="viewSwitchWindows" />
                 <IconCaret />
               </span>
               <span>{t('ribbonSwitchTabs')}</span>
@@ -1608,166 +1769,237 @@ export function ViewTab({
           </div>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupWindow')}</div>
-      </div>
+      </RibbonGroup>
+
+      <div className="ribbon-sep" />
+
+      <RibbonGroup ownItems label={t('ribbonGroupAppearance')}>
+        <div className="ribbon-group-items">
+          <button
+            className={`rb-big ${darkPage ? 'active' : ''}`}
+            data-tip={t('ribbonDarkModeTip')}
+            onClick={() => runCommand('toggle-dark')}
+          >
+            <span className="rb-big-icon">
+              <WordIcon name="viewDarkPage" />
+            </span>
+            <span>{t('ribbonDarkMode')}</span>
+          </button>
+        </div>
+        <div className="ribbon-group-label">{t('ribbonGroupAppearance')}</div>
+      </RibbonGroup>
     </>
   )
 }
 /* ================= Draw ================= */
 
-/** per-pen settings the Draw tab remembers (Word keeps pen/highlighter separate) */
-export interface InkPenSettings {
-  /** hex without '#' */
-  color: string
-  width: number
-}
-
-const INK_COLORS = [
-  '000000',
-  'C00000',
-  'FF0000',
-  'FFC000',
-  'FFFF00',
-  '92D050',
-  '00B050',
-  '00B0F0',
-  '0070C0',
-  '7030A0',
-]
-
-const PEN_WIDTHS = [1, 2, 3.5, 5]
-const HIGHLIGHTER_WIDTHS = [6, 10, 16]
-
 interface DrawTabProps {
   hasDoc: boolean
+  dropdown: string | null
+  setDropdown: SetDropdown
   tool: InkTool
   onTool: (tool: InkTool) => void
-  pen: InkPenSettings
-  onPen: (settings: InkPenSettings) => void
-  highlighter: InkPenSettings
-  onHighlighter: (settings: InkPenSettings) => void
+  presets: InkPreset[]
+  activeId: string
+  onPresets: (presets: InkPreset[]) => void
+  onActivate: (id: string) => void
   annotationCount: number
   onClearAll: () => void
 }
 
 export function DrawTab({
   hasDoc,
+  dropdown,
+  setDropdown,
   tool,
   onTool,
-  pen,
-  onPen,
-  highlighter,
-  onHighlighter,
+  presets,
+  activeId,
+  onPresets,
+  onActivate,
   annotationCount,
   onClearAll,
 }: DrawTabProps) {
   const { t } = useI18n()
-  // color/thickness edit the active pen; with no pen active they configure the pen tool
-  const editingHighlighter = tool === 'highlighter'
-  const active = editingHighlighter ? highlighter : pen
-  const setActive = editingHighlighter ? onHighlighter : onPen
-  const widths = editingHighlighter ? HIGHLIGHTER_WIDTHS : PEN_WIDTHS
+  const active = presets.find((p) => p.id === activeId) ?? presets[0]
+  const drawing = isPenKind(tool)
+  const kindLabel = (kind: InkPenKind) =>
+    kind === 'highlighter'
+      ? t('ribbonHighlighter')
+      : kind === 'pencil'
+        ? t('ribbonPencil')
+        : t('ribbonPen')
+  const update = (id: string, patch: Partial<InkPreset>) =>
+    onPresets(presets.map((p) => (p.id === id ? { ...p, ...patch } : p)))
+  const remove = (id: string) => {
+    const rest = presets.filter((p) => p.id !== id)
+    onPresets(rest)
+    if (id === activeId) {
+      onActivate(rest[0].id)
+      if (drawing) onTool(rest[0].kind)
+    }
+    setDropdown(() => null)
+  }
+  const add = (kind: InkPenKind) => {
+    const preset = newInkPreset(kind)
+    onPresets([...presets, preset])
+    onActivate(preset.id)
+    onTool(kind)
+    setDropdown(() => null)
+  }
+  // a slot click arms that pen; a second click on the armed pen opens its properties
+  const pickSlot = (preset: InkPreset) => {
+    if (drawing && preset.id === activeId) {
+      toggleDropdown(setDropdown, `inkPen:${preset.id}`)
+      return
+    }
+    onActivate(preset.id)
+    onTool(preset.kind)
+  }
 
   return (
     <>
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupDrawingTools')}>
         <div className="ribbon-group-items">
           <button
-            className={`rb-big ${tool === 'select' ? 'active' : ''}`}
+            className={`rb-big ${drawing ? 'active' : ''}`}
             disabled={!hasDoc}
-            data-tip={t('ribbonSelectTip')}
-            onClick={() => onTool('select')}
+            data-tip={t('ribbonInkDrawTip')}
+            onClick={() => onTool(drawing ? 'select' : active.kind)}
           >
-            <span className="rb-big-icon">
-              <IconCursor size={BIG} />
+            <span
+              className="rb-big-icon"
+              style={
+                drawing ? ({ '--ink-pen-color': `#${active.color}` } as CSSProperties) : undefined
+              }
+            >
+              <WordIcon name="drawPen" accent={drawing ? `#${active.color}` : undefined} />
             </span>
-            <span>{t('ribbonSelect')}</span>
-          </button>
-        </div>
-        <div className="ribbon-group-label">{t('ribbonSelect')}</div>
-      </div>
-      <div className="ribbon-sep" />
-      <div className="ribbon-group">
-        <div className="ribbon-group-items">
-          <button
-            className={`rb-big ${tool === 'pen' ? 'active' : ''}`}
-            disabled={!hasDoc}
-            data-tip={t('ribbonPenTip')}
-            onClick={() => onTool('pen')}
-          >
-            <span className="rb-big-icon" style={{ color: `#${pen.color}` }}>
-              <IconPen size={BIG} />
-            </span>
-            <span>{t('ribbonPen')}</span>
-          </button>
-          <button
-            className={`rb-big ${tool === 'highlighter' ? 'active' : ''}`}
-            disabled={!hasDoc}
-            data-tip={t('ribbonHighlighterTip')}
-            onClick={() => onTool('highlighter')}
-          >
-            <span className="rb-big-icon" style={{ color: `#${highlighter.color}` }}>
-              <IconHighlighterPen size={BIG} />
-            </span>
-            <span>{t('ribbonHighlighter')}</span>
+            <span>{t('ribbonInkDraw')}</span>
           </button>
           <button
             className={`rb-big ${tool === 'eraser' ? 'active' : ''}`}
             disabled={!hasDoc}
             data-tip={t('ribbonEraserTip')}
-            onClick={() => onTool('eraser')}
+            onClick={() => onTool(tool === 'eraser' ? 'select' : 'eraser')}
           >
             <span className="rb-big-icon">
-              <IconEraser size={BIG} />
+              <WordIcon name="drawEraser" />
             </span>
             <span>{t('ribbonEraser')}</span>
           </button>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupDrawingTools')}</div>
-      </div>
+      </RibbonGroup>
       <div className="ribbon-sep" />
-      <div className="ribbon-group">
-        <div className="ribbon-group-items ink-settings">
-          <div className="ink-swatches">
-            {INK_COLORS.map((hex) => (
-              <button
-                key={hex}
-                className={`ink-swatch ${active.color === hex ? 'active' : ''}`}
-                style={{ background: `#${hex}` }}
-                data-tip={`#${hex}`}
-                aria-label={`#${hex}`}
-                disabled={!hasDoc}
-                onClick={() => setActive({ ...active, color: hex })}
-              />
-            ))}
-          </div>
-          <div className="ink-widths">
-            {widths.map((w) => (
-              <button
-                key={w}
-                className={`ink-width ${active.width === w ? 'active' : ''}`}
-                data-tip={t('ribbonPixels', { w })}
-                aria-label={t('ribbonPixels', { w })}
-                disabled={!hasDoc}
-                onClick={() => setActive({ ...active, width: w })}
-              >
-                <span
-                  className="ink-width-dot"
-                  style={{
-                    width: Math.min(16, w * 2 + 2),
-                    height: Math.min(16, w * 2 + 2),
-                    background: `#${active.color}`,
-                  }}
-                />
-              </button>
-            ))}
+      <RibbonGroup ownItems label={t('ribbonGroupPens')}>
+        <div className="ribbon-group-items ink-pens">
+          {presets.map((preset) => {
+            const armed = drawing && preset.id === activeId
+            const open = dropdown === `inkPen:${preset.id}`
+            const widths = widthsFor(preset.kind)
+            const colors = colorsFor(preset.kind)
+            return (
+              <div key={preset.id} className="rb-split-wrap">
+                <button
+                  className={`ink-pen-slot ${armed ? 'active' : ''}`}
+                  disabled={!hasDoc}
+                  data-tip={`${kindLabel(preset.kind)} · ${t('ribbonPixels', { w: preset.width })}`}
+                  aria-label={kindLabel(preset.kind)}
+                  onClick={() => pickSlot(preset)}
+                >
+                  {/* a tray pen, its writing end in the pen's ink */}
+                  <span
+                    className="ink-pen-glyph"
+                    style={{ '--ink-pen-color': `#${preset.color}` } as CSSProperties}
+                  >
+                    <InkPenBarrel kind={preset.kind} />
+                  </span>
+                  {/* the armed pen's ⌄, beside its barrel as in Word; the click
+                    is the slot's own */}
+                  {armed && (
+                    <span className="ink-pen-caret" aria-hidden="true">
+                      <IconCaret />
+                    </span>
+                  )}
+                </button>
+                {open && (
+                  <div data-rb-panel="" className="layout-menu ink-pen-pop ink-pen-props">
+                    <InkPenProperties
+                      kind={preset.kind}
+                      color={preset.color}
+                      width={preset.width}
+                      highlighterAlpha={HIGHLIGHTER_ALPHA}
+                      widths={widths}
+                      colors={colors}
+                      thicknessLabel={t('ribbonInkThickness')}
+                      colorsLabel={t('ribbonInkColors')}
+                      widthTip={(w) => t('ribbonPixels', { w })}
+                      onWidth={(width) => update(preset.id, { width })}
+                      onColor={(color) => update(preset.id, { color })}
+                    >
+                      <label className="ink-pen-item ink-pen-more">
+                        <WordIcon name="designColors" size={16} />
+                        {t('ribbonMoreColors')}
+                        <input
+                          type="color"
+                          value={`#${preset.color}`}
+                          onChange={(e) =>
+                            update(preset.id, { color: e.target.value.slice(1).toUpperCase() })
+                          }
+                        />
+                      </label>
+                      <InkPenRule />
+                      <button
+                        className="ink-pen-item ink-pen-delete"
+                        disabled={presets.length <= 1}
+                        // command-exempt: drops a slot of the pen gallery, the tab's own state
+                        onClick={() => remove(preset.id)}
+                      >
+                        <WordIcon name="delete32" size={16} />
+                        {t('ribbonInkDelete')}
+                      </button>
+                    </InkPenProperties>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          <div className="rb-split-wrap">
+            <button
+              className="rb-big ink-pen-add"
+              disabled={!hasDoc}
+              data-tip={t('ribbonInkAddTip')}
+              onClick={() => toggleDropdown(setDropdown, 'inkAdd')}
+            >
+              <span className="rb-big-icon">
+                <WordIcon name="drawAddPen" />
+                <IconCaret />
+              </span>
+              <span>{t('ribbonInkAdd')}</span>
+            </button>
+            {dropdown === 'inkAdd' && (
+              <div data-rb-panel="" className="layout-menu ink-pen-pop">
+                {(['pen', 'highlighter', 'pencil'] as const).map((kind) => (
+                  <button
+                    key={kind}
+                    className="ink-pen-item"
+                    style={{ '--ink-pen-color': `#${defaultInkColor(kind)}` } as CSSProperties}
+                    // command-exempt: adds a slot to the pen gallery, the tab's own state
+                    onClick={() => add(kind)}
+                  >
+                    <InkPenMenuIcon kind={kind} />
+                    {kindLabel(kind)}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
-        <div className="ribbon-group-label">
-          {editingHighlighter ? t('ribbonHighlighterStyle') : t('ribbonPenStyle')}
-        </div>
-      </div>
+        <div className="ribbon-group-label">{t('ribbonGroupPens')}</div>
+      </RibbonGroup>
       <div className="ribbon-sep" />
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupClear')}>
         <div className="ribbon-group-items">
           <button
             className="rb-big"
@@ -1776,13 +2008,13 @@ export function DrawTab({
             onClick={onClearAll}
           >
             <span className="rb-big-icon">
-              <IconEraser size={BIG} />
+              <WordIcon name="drawClear" />
             </span>
             <span>{t('ribbonClearAll')}</span>
           </button>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupClear')}</div>
-      </div>
+      </RibbonGroup>
     </>
   )
 }

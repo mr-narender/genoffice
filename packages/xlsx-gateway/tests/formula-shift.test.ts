@@ -179,27 +179,55 @@ describe('shiftFormulaRefs at the grid edge', () => {
     const lastColumn = shiftFormulaRefs('=XFD1', insertCols('B', 1), true, SHEET)
     expect(lastColumn.formula).toBe('=#REF!')
 
-    // Spans take the same bound, and a range that only overruns at its far end
-    // is #REF! too — never shrunk into an inverted range.
+    // Spans take the same bound.
     expect(shiftFormulaRefs('=SUM(XFD:XFD)', insertCols('B', 1), true, SHEET).formula).toBe(
       '=SUM(#REF!)',
     )
-    expect(shiftFormulaRefs('=SUM(2:1048576)', insertRows(2, 1), true, SHEET).formula).toBe(
-      '=SUM(#REF!)',
-    )
-    expect(shiftFormulaRefs('=SUM(A2:B1048576)', insertRows(2, 1), true, SHEET).formula).toBe(
-      '=SUM(#REF!)',
-    )
+  })
+
+  it.each([
+    ['=SUM(2:1048576)', insertRows(2, 1), '=SUM(3:1048576)'],
+    ['=SUM(A2:B$1048576)', insertRows(2, 1), '=SUM(A3:B$1048576)'],
+    ['=SUM(B:XFD)', insertCols('B', 1), '=SUM(C:XFD)'],
+    ['=SUM(A1048570:A1048576)', insertRows(2, 10), '=SUM(#REF!)'],
+  ])('leaves the end of %s on the last row or column', (formula, op, shifted) => {
+    const result = shiftFormulaRefs(formula, op, true, SHEET)
+    expect(result.formula).toBe(shifted)
+    expect(result.hasRefError).toBe(shifted.includes('#REF!'))
   })
 })
 
 describe('offsetFormulaRefs', () => {
+  it('shifts unquoted Unicode sheet references on fill, including whole rows and columns', () => {
+    expect(offsetFormulaRefs('=\u660e\u7ec6!B2', 1, 0)).toBe('=\u660e\u7ec6!B3')
+    expect(offsetFormulaRefs('=SUM(\u660e\u7ec6!$B2:C$4,\u96c6\u8a08!B:D,بيانات!2:4)', 1, 1)).toBe(
+      '=SUM(\u660e\u7ec6!$B3:D$4,\u96c6\u8a08!C:E,بيانات!3:5)',
+    )
+  })
+
   it('shifts lowercase cell refs and whole-column spans on fill', () => {
     expect(offsetFormulaRefs('=sum(a1:b2)+sum($b:d)', 0, 1)).toBe('=sum(B1:C2)+sum($B:E)')
+  })
+
+  it('shifts external-workbook references instead of skipping their bracket prefix', () => {
+    expect(offsetFormulaRefs("='[1]Sheet 1'!A3+A3", 1, 0)).toBe("='[1]Sheet 1'!A4+A4")
+    expect(offsetFormulaRefs('=[Book.xlsx]Sheet1!A3+Table1[@Q1]', 1, 0)).toBe(
+      '=[Book.xlsx]Sheet1!A4+Table1[@Q1]',
+    )
   })
 })
 
 describe('shiftFormulaRefs cross-sheet', () => {
+  it('matches the entire unquoted sheet name when editing rows or columns', () => {
+    const formula = '=\u660e\u7ec6Data!B2+Data!B2+B2'
+    expect(shiftFormulaRefs(formula, insertRows(2), false, '\u660e\u7ec6Data').formula).toBe(
+      '=\u660e\u7ec6Data!B3+Data!B2+B2',
+    )
+    expect(shiftFormulaRefs(formula, insertCols('B'), false, 'Data').formula).toBe(
+      '=\u660e\u7ec6Data!B2+Data!C2+B2',
+    )
+  })
+
   it('leaves bare refs alone when the formula lives on another sheet', () => {
     const result = shiftFormulaRefs('=A3', insertRows(2, 1), false, SHEET)
     expect(result.formula).toBe('=A3')
@@ -237,6 +265,12 @@ describe('shiftFormulaRefs cross-sheet', () => {
 })
 
 describe('shiftFormulaRefs literals and names', () => {
+  it('keeps cell-like parts of names and table headers intact', () => {
+    expect(
+      offsetFormulaRefs('=\u7a0e\u7387A1+A1\u91d1\u989d+Q1_Total+SUM(\u9500\u552e[Q1])+A1', 1, 0),
+    ).toBe('=\u7a0e\u7387A1+A1\u91d1\u989d+Q1_Total+SUM(\u9500\u552e[Q1])+A2')
+  })
+
   it('skips refs inside quoted string literals', () => {
     const result = shiftFormulaRefs('="A3"+A3', insertRows(2, 1), true, SHEET)
     expect(result.formula).toBe('="A3"+A4')
@@ -250,6 +284,44 @@ describe('shiftFormulaRefs literals and names', () => {
   it('returns the input unchanged for sheet-level ops', () => {
     const result = shiftFormulaRefs('=A1', { op: 'add_sheet', name: 'New' }, true, SHEET)
     expect(result).toEqual({ formula: '=A1', changed: false, hasRefError: false })
+  })
+})
+
+describe('shiftFormulaRefs structured references', () => {
+  // A structured reference names a COLUMN, not a cell: Table1[Q1] is the Q1 column
+  // and must not move when rows are inserted, while a real ref in the same formula
+  // still shifts.
+  it('leaves a bracketed column name alone but still shifts the real refs', () => {
+    const result = shiftFormulaRefs('=SUM(Table1[Q1],A3)', insertRows(2, 1), true, SHEET)
+    expect(result.formula).toBe('=SUM(Table1[Q1],A4)')
+  })
+
+  it('leaves the this-row form alone', () => {
+    const result = shiftFormulaRefs('=SUM(Table1[@Q1],A3)', insertRows(2, 1), true, SHEET)
+    expect(result.formula).toBe('=SUM(Table1[@Q1],A4)')
+  })
+
+  it('leaves a padded column name alone', () => {
+    const result = shiftFormulaRefs('=SUM(Table1[ Q1 ],A3)', insertRows(2, 1), true, SHEET)
+    expect(result.formula).toBe('=SUM(Table1[ Q1 ],A4)')
+  })
+
+  it('leaves a nested header reference alone', () => {
+    const result = shiftFormulaRefs(
+      '=SUM(Table1[[#Headers],[Q1]],A3)',
+      insertRows(2, 1),
+      true,
+      SHEET,
+    )
+    expect(result.formula).toBe('=SUM(Table1[[#Headers],[Q1]],A4)')
+  })
+
+  it('handles several references and a column insert', () => {
+    const result = shiftFormulaRefs('=SUM(Table1[Q1],B3)', insertRows(2, 1), true, SHEET)
+    expect(result.formula).toBe('=SUM(Table1[Q1],B4)')
+
+    const colInsert = shiftFormulaRefs('=SUM(Table1[Q1],B3)', insertCols('B', 1), true, SHEET)
+    expect(colInsert.formula).toBe('=SUM(Table1[Q1],C3)')
   })
 })
 

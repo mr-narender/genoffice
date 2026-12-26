@@ -2,7 +2,8 @@ import type { Node as PmNode } from '@tiptap/pm/model'
 import type { CSSProperties } from 'react'
 import type { DocDefaults, StyleInfo } from '@genoffice/docx-engine'
 import type { StringKey, TFunc } from './i18n/locale'
-import { cssFontFamily } from './line-metrics'
+import { darkPageColor } from './editor/dark-page'
+import { cssFontFamily } from './text-layout/font-rules'
 
 export type StyleMap = ReadonlyMap<string, StyleInfo>
 
@@ -65,6 +66,38 @@ export function quickStyleEntries(styles: StyleMap, used: ReadonlySet<string>): 
     }
   }
   return out.sort(byPriorityThenName)
+}
+
+/**
+ * The styles Word lists though the document does not define them, by the names
+ * it leaves free. A paragraph style takes over what the document's own default
+ * one says, as it will once it is defined there.
+ */
+export function undefinedBuiltIns(builtIns: StyleMap, styles: StyleMap): StyleMap {
+  const names = new Set([...styles.values()].map((s) => s.name.trim().toLowerCase()))
+  const base = styles.get(defaultParagraphStyleId(styles) ?? '')
+  const out = new Map<string, StyleInfo>()
+  for (const info of builtIns.values()) {
+    if (styles.has(info.styleId) || names.has(info.name.toLowerCase())) continue
+    if (info.isDefault && base) continue
+    out.set(
+      info.styleId,
+      base && info.basedOn
+        ? { ...info, basedOn: base.styleId, display: { ...base.display, ...info.display } }
+        : info,
+    )
+  }
+  return out
+}
+
+/** the quick styles of a document and the built-in ones it does not define: Word lists Heading 4 and on once used */
+export function offeredQuickStyles(
+  styles: StyleMap,
+  builtIns: StyleMap,
+  used: ReadonlySet<string>,
+): StyleInfo[] {
+  const offered = [...builtIns.values()].filter((s) => (s.headingLevel ?? 0) <= 3)
+  return [...quickStyleEntries(styles, used), ...offered].sort(byPriorityThenName)
 }
 
 /** Styles pane "All styles": every paragraph and character style, same order */
@@ -134,6 +167,70 @@ export function collectUsedStyleIds(doc: PmNode | null, styles: StyleMap | undef
   return used
 }
 
+/** the paragraph style a text block resolves to: its own id, else its heading level's style, else the default */
+export function blockStyleId(node: PmNode, styles: StyleMap): string | undefined {
+  if (typeof node.attrs.styleId === 'string') return node.attrs.styleId
+  if (node.type.name === 'docHeading') {
+    const level = Number(node.attrs.level) || 1
+    return headingStyleId(styles, level) ?? `Heading${level}`
+  }
+  return defaultParagraphStyleId(styles)
+}
+
+/** Styles pane "In use": every paragraph / character style some text block or run resolves to */
+export function collectAllUsedStyleIds(doc: PmNode | null, styles: StyleMap): Set<string> {
+  const used = new Set<string>()
+  if (!doc) return used
+  doc.descendants((node) => {
+    if (!node.isTextblock) return true
+    const id = blockStyleId(node, styles)
+    if (id) used.add(id)
+    node.forEach((child) => {
+      for (const m of child.marks) {
+        if (m.type.name === 'docTextStyle' && typeof m.attrs.styleId === 'string')
+          used.add(m.attrs.styleId)
+      }
+    })
+    return false
+  })
+  return used
+}
+
+export interface DocRange {
+  readonly from: number
+  readonly to: number
+}
+
+/**
+ * Word's "Select All N Instance(s)": the text ranges carrying a style — each
+ * text block resolving to a paragraph style, or each run (adjacent runs merged)
+ * marked with a character style. Empty blocks are skipped: there is nothing to
+ * select in them.
+ */
+export function styleInstanceRanges(doc: PmNode, info: StyleInfo, styles: StyleMap): DocRange[] {
+  const out: DocRange[] = []
+  const push = (from: number, to: number) => {
+    const last = out[out.length - 1]
+    if (last && last.to === from) out[out.length - 1] = { from: last.from, to }
+    else out.push({ from, to })
+  }
+  doc.descendants((node, pos) => {
+    if (!node.isTextblock) return true
+    if (info.type === 'character') {
+      node.forEach((child, offset) => {
+        const hit = child.marks.some(
+          (m) => m.type.name === 'docTextStyle' && m.attrs.styleId === info.styleId,
+        )
+        if (hit) push(pos + 1 + offset, pos + 1 + offset + child.nodeSize)
+      })
+    } else if (node.content.size > 0 && blockStyleId(node, styles) === info.styleId) {
+      push(pos + 1, pos + 1 + node.content.size)
+    }
+    return false
+  })
+  return out
+}
+
 /** gallery / pane highlight: the character style at the caret wins, else the paragraph's style */
 export function activeStyleKey(
   fs: { charStyleId: string | null; paraStyleId: string | null; headingLevel: number | null },
@@ -181,15 +278,41 @@ export function styleLabel(info: Pick<StyleInfo, 'name'>, t: TFunc): string {
   return name.charAt(0).toUpperCase() + name.slice(1)
 }
 
+/**
+ * The name a paragraph's style goes by beside the text. A style the document
+ * does not define (no styles part) still reads as a name: the built-in one,
+ * or its id put back into words (built-in ids are the names without spaces).
+ */
+export function paragraphStyleLabel(
+  styleId: string | null,
+  styles: StyleMap | undefined,
+  t: TFunc,
+): string {
+  const id = styleId ?? defaultParagraphStyleId(styles) ?? 'Normal'
+  const info = styles?.get(id) ?? FALLBACK_STYLES.get(id)
+  if (info) return styleLabel(info, t)
+  return styleLabel({ name: id.replace(/([a-z])([A-Z0-9])|([A-Z])([0-9])/g, '$1$3 $2$4') }, t)
+}
+
+const EAST_ASIAN = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]/
+
 /** card preview: the style's resolved face, weight, slant, color and caps at gallery scale */
-export function stylePreviewCss(info: StyleInfo, docDefaults?: DocDefaults): CSSProperties {
+export function stylePreviewCss(
+  info: StyleInfo,
+  docDefaults?: DocDefaults,
+  /** point size -> preview px; the default suits the menu and the Styles pane */
+  sizePx: (pt: number) => number = (pt) => Math.min(20, Math.max(11, Math.round((pt * 15) / 11))),
+  /** the text drawn: a style may set one face for East Asian text and another for the rest */
+  sample = '',
+): CSSProperties {
   const d = info.display ?? {}
   const css: CSSProperties = {}
-  const face = d.fontAscii ?? d.font
+  const latin = d.fontAscii ?? (d.font ? docDefaults?.asciiFont : undefined)
+  const face = EAST_ASIAN.test(sample) ? (d.font ?? latin) : (latin ?? d.font)
   if (face) css.fontFamily = cssFontFamily(face)
   if (info.type === 'paragraph') {
     const pt = (d.sizeHalfPoints ?? docDefaults?.sizeHalfPoints ?? 22) / 2
-    css.fontSize = `${Math.min(20, Math.max(11, Math.round((pt * 15) / 11)))}px`
+    css.fontSize = `${sizePx(pt)}px`
   }
   if (d.bold ?? docDefaults?.bold) css.fontWeight = 700
   if (d.italic ?? docDefaults?.italic) css.fontStyle = 'italic'
@@ -198,6 +321,7 @@ export function stylePreviewCss(info: StyleInfo, docDefaults?: DocDefaults): CSS
   if (d.caps === 'small') css.fontVariant = 'small-caps'
   else if (d.caps === 'all') css.textTransform = 'uppercase'
   const color = d.color ?? docDefaults?.color
-  if (color && color !== 'auto') css.color = `#${color}`
+  // on a dark menu or pane it is drawn as on a dark page
+  if (color && color !== 'auto') css.color = `light-dark(#${color}, ${darkPageColor(`#${color}`)})`
   return css
 }

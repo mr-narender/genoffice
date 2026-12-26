@@ -1,4 +1,16 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist'
+import type { PrintJobOptions } from '../shared/ipc'
+import { jobPaper, placeOnJobPaper, type PageBox } from '../shared/print-layout'
+
+/**
+ * Whether a named-printer job may spool the flushed PDF file itself. A
+ * password-protected document stays encrypted on disk, and CUPS' pdftopdf
+ * cannot open it, so those go through the raster path (pdf.js hands the
+ * decrypted pages to the print dialog instead).
+ */
+export function maySpoolOriginal(diskPassword: string | null): boolean {
+  return diskPassword === null
+}
 
 /** Baseline raster density (previous behavior — quality never drops below this). */
 const BASE_DPI = 150
@@ -75,9 +87,30 @@ function waitForPrintDialog(timeoutMs: number): Promise<void> {
   })
 }
 
-export async function printPdf(doc: PDFDocumentProxy, pages?: number[]): Promise<void> {
+/** Keep every other page of a file-page list, Word's "odd pages / even pages" subset. */
+export function filterPageParity(pages: number[], parity: PageParity): number[] {
+  if (parity === 'all') return pages
+  return pages.filter((n) => n % 2 === (parity === 'odd' ? 1 : 0))
+}
+
+export type PageParity = 'all' | 'odd' | 'even'
+
+/** `job`: a chosen printer prints silently through the main process with its
+    copies/duplex options; omitted, the system print dialog takes over. */
+export async function printPdf(
+  doc: PDFDocumentProxy,
+  pages?: number[],
+  job?: PrintJobOptions,
+  options: {
+    /** Print in grayscale, for the raster route (a named queue also gets color: false) */
+    grayscale?: boolean
+    /** laid-out sheets (booklet, multiple pages per sheet): the system dialog opens on
+     *  their paper instead of Letter */
+    sheetPaper?: boolean
+  } = {},
+): Promise<void> {
   const root = document.createElement('div')
-  root.className = 'pdf-print-root'
+  root.className = options.grayscale ? 'pdf-print-root grayscale' : 'pdf-print-root'
   const canvas = document.createElement('canvas')
   // Integer-only: a float (1.5) passes the range check but pdf.js getPage
   // throws on it, aborting the whole job in the measure pass below.
@@ -98,12 +131,23 @@ export async function printPdf(doc: PDFDocumentProxy, pages?: number[]): Promise
   // Stream one page at a time so no PDFPageProxy outlives its render — the
   // previous two-pass held all pages alive plus 2× viewports.
   const areas: number[] = []
+  const boxes: (PageBox | undefined)[] = []
+  // the job's one paper: the first target page's (printToPDF and print() take
+  // it instead of Chromium's Letter default, which would rescale every sheet)
+  let paper: PageBox | undefined
   for (const n of targets) {
     const page = await doc.getPage(n)
     try {
       const unit = page.getViewport({ scale: 1 })
       const area = unit.width * unit.height
       areas.push(Number.isFinite(area) && area > 0 ? area : 0)
+      const measured =
+        Number.isFinite(unit.width) &&
+        unit.width > 0 &&
+        Number.isFinite(unit.height) &&
+        unit.height > 0
+      boxes.push(measured ? { width: unit.width, height: unit.height } : undefined)
+      if (measured) paper ??= jobPaper(unit)
     } finally {
       try {
         page.cleanup()
@@ -117,10 +161,17 @@ export async function printPdf(doc: PDFDocumentProxy, pages?: number[]): Promise
   // pixel budget so a single huge drawing (e.g. 200in² at 150 DPI → >1Bpx)
   // cannot OOM the renderer even at the floor scale.
   const MAX_PAGE_PIXELS = MAX_PRINT_PIXELS
-  for (const n of targets) {
+  for (const [i, n] of targets.entries()) {
     const page = await doc.getPage(n)
     try {
-      let viewport = page.getViewport({ scale })
+      // a page lying the other way from the paper is drawn turned, so it fills
+      // the sheet instead of shrinking onto it (genoffice#3250)
+      const box = boxes[i]
+      const turned =
+        box && paper && placeOnJobPaper(box, paper).rotate
+          ? { rotation: ((page.rotate ?? 0) + 270) % 360 }
+          : {}
+      let viewport = page.getViewport({ scale, ...turned })
       let w = Math.floor(viewport.width)
       let h = Math.floor(viewport.height)
       if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
@@ -131,7 +182,7 @@ export async function printPdf(doc: PDFDocumentProxy, pages?: number[]): Promise
         // A missing page is worse than a softer one: render this page at its
         // own reduced scale instead of dropping it.
         const pageScale = scale * Math.sqrt(MAX_PAGE_PIXELS / (w * h))
-        viewport = page.getViewport({ scale: pageScale })
+        viewport = page.getViewport({ scale: pageScale, ...turned })
         w = Math.floor(viewport.width)
         h = Math.floor(viewport.height)
         if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
@@ -155,10 +206,22 @@ export async function printPdf(doc: PDFDocumentProxy, pages?: number[]): Promise
   canvas.width = 0
   canvas.height = 0
   document.body.appendChild(root)
+  const pageSizeIn = paper && { width: paper.width / 72, height: paper.height / 72 }
+  const pageRule = options.sheetPaper && !job && pageSizeIn ? document.createElement('style') : null
+  if (pageRule && pageSizeIn) {
+    pageRule.textContent = `@page { size: ${pageSizeIn.width}in ${pageSizeIn.height}in; margin: 0 }`
+    document.head.appendChild(pageRule)
+  }
   try {
     await Promise.all([...root.querySelectorAll('img')].map((img) => img.decode()))
-    await waitForPrintDialog(PRINT_DIALOG_TIMEOUT_MS)
+    if (job) {
+      const r = await window.pdfApi.print({ ...job, ...(pageSizeIn ? { pageSizeIn } : {}) })
+      if (!r.ok && r.error) throw new Error(r.error)
+    } else {
+      await waitForPrintDialog(PRINT_DIALOG_TIMEOUT_MS)
+    }
   } finally {
     root.remove()
+    pageRule?.remove()
   }
 }

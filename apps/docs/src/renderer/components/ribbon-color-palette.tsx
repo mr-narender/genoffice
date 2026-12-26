@@ -1,7 +1,7 @@
-import { ColorPicker } from '@genoffice/ui'
+import { ColorPicker, type ColorPickerProps, type ColorPickerStrings } from '@genoffice/ui'
 import { useI18n, type StringKey } from '../i18n/locale'
 
-const THEME_COLORS: Array<{ nameKey: StringKey; hex: string }> = [
+export const THEME_COLORS: Array<{ nameKey: StringKey; hex: string }> = [
   { nameKey: 'ribbonColorWhite', hex: 'FFFFFF' },
   { nameKey: 'ribbonColorBlack', hex: '000000' },
   { nameKey: 'ribbonColorLightGray', hex: 'E7E6E6' },
@@ -15,7 +15,7 @@ const THEME_COLORS: Array<{ nameKey: StringKey; hex: string }> = [
 ]
 
 /** Word standard colors */
-const STANDARD_COLORS: Array<{ nameKey: StringKey; hex: string }> = [
+export const STANDARD_COLORS: Array<{ nameKey: StringKey; hex: string }> = [
   { nameKey: 'ribbonColorDarkRed', hex: 'C00000' },
   { nameKey: 'ribbonColorRed', hex: 'FF0000' },
   { nameKey: 'ribbonColorOrange', hex: 'FFC000' },
@@ -33,17 +33,33 @@ const COLOR_NAME_KEYS: Record<string, StringKey> = Object.fromEntries(
   [...THEME_COLORS, ...STANDARD_COLORS].map((c) => [c.hex, c.nameKey]),
 )
 
+export function usePaletteStrings(): Omit<ColorPickerStrings, 'auto'> {
+  const { t } = useI18n()
+  return {
+    themeColors: t('ribbonThemeColorsSection'),
+    standardColors: t('ribbonStandardColors'),
+    moreColors: t('ribbonMoreColors'),
+    shadeTip: (r, c) => t('ribbonThemeColorShadeTip', { r, c }),
+    colorName: (s) => {
+      const key = COLOR_NAME_KEYS[s.hex]
+      return key ? t(key) : s.name
+    },
+  }
+}
+
 /** Word-style theme + standard color palette (shared panel, docs anchor positioning) */
 export function RibbonColorPalette({
   current,
   noneLabel,
   onPick,
+  moreInputProps,
 }: {
   current: string | null
-  noneLabel: string
+  noneLabel?: string
   onPick: (hex: string | null) => void
+  moreInputProps?: ColorPickerProps['moreInputProps']
 }) {
-  const { t } = useI18n()
+  const strings = usePaletteStrings()
   // data-rb-panel marks the picker as "inside" for the unified dismissal
   // guard; display:contents keeps the wrapper out of layout so the panel's
   // anchor positioning still resolves against the trigger wrap.
@@ -52,18 +68,9 @@ export function RibbonColorPalette({
       <ColorPicker
         className="docs-color-pop"
         value={current ? `#${current}` : null}
-        strings={{
-          auto: noneLabel,
-          themeColors: t('ribbonThemeColorsSection'),
-          standardColors: t('ribbonStandardColors'),
-          moreColors: t('ribbonMoreColors'),
-          shadeTip: (r, c) => t('ribbonThemeColorShadeTip', { r, c }),
-          colorName: (s) => {
-            const key = COLOR_NAME_KEYS[s.hex]
-            return key ? t(key) : s.name
-          },
-        }}
+        strings={{ ...strings, auto: noneLabel }}
         onPick={(hex) => onPick(hex ? hex.slice(1) : null)}
+        moreInputProps={moreInputProps}
       />
     </div>
   )

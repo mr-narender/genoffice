@@ -18,6 +18,7 @@ import {
   VerticalMergeType,
   WidthType,
 } from 'docx'
+import { carryBookmarks, withBookmarks } from './bookmarks'
 import {
   NO_BORDER,
   NO_BORDERS,
@@ -38,18 +39,21 @@ function cellChildren(
   entry,
   depth,
   cellDxa,
-  { keepWithNext = generator.forceKeepNext } = {},
+  { keepWithNext = generator.forceKeepNext, marginDxa = 0 } = {},
 ) {
   const saved = generator.avail
+  const savedMargin = generator.lineMargin
   const savedKeep = generator.suppressKeepNext
   const savedForce = generator.forceKeepNext
   if (cellDxa) generator.avail = Math.max(300, cellDxa)
+  generator.lineMargin = marginDxa
   generator.suppressKeepNext = !keepWithNext
   generator.forceKeepNext = keepWithNext
   try {
     return cellChildrenInner(generator, entry, depth)
   } finally {
     generator.avail = saved
+    generator.lineMargin = savedMargin
     generator.suppressKeepNext = savedKeep
     generator.forceKeepNext = savedForce
   }
@@ -57,9 +61,12 @@ function cellChildren(
 
 function cellChildrenInner(generator, entry, depth) {
   let children
-  if (entry.children) children = generator.render(entry.children, depth + 1)
-  else {
-    const opts = paraOptions(generator.context, entry.style)
+  if (entry.children) {
+    // A bookmark on the cell/card itself must land on its first paragraph.
+    const carried = entry.bookmarks?.length ? carryBookmarks(entry.children, entry.bookmarks) : null
+    children = generator.render(carried || entry.children, depth + 1)
+  } else {
+    const opts = paraOptions(generator.context, entry.style, entry.runs)
     const spacing = {
       ...(opts.spacing || {}),
       before: 0,
@@ -73,7 +80,10 @@ function cellChildrenInner(generator, entry, depth) {
           : undefined
     children = [
       new Paragraph({
-        children: makeRuns(generator.context, entry.runs || [], generator.images),
+        children: withBookmarks(
+          makeRuns(generator.context, entry.runs || [], generator.images, generator.lineWidth()),
+          entry.bookmarks,
+        ),
         alignment: align,
         bidirectional: entry.rtl || undefined,
         ...opts,
@@ -226,9 +236,34 @@ function renderTable(generator, node, depth) {
         }
         const pad = cell.padPx || {}
         const tablePad = node.padPx || {}
+        const margins = layout
+          ? {
+              top: cell.shading ? 40 : 0,
+              bottom: rowIdx < node.rows.length - 1 ? rowGap : 0,
+              left: cell.shading ? 60 : 0,
+              // shaded layout cells (planner headers) form contiguous bars
+              right: cell.shading ? 60 : 200,
+            }
+          : {
+              top: context.pxToTwips(
+                (pad.top ?? 4) * padScale + (rowIdx === 0 ? tablePad.top || 0 : 0),
+              ),
+              bottom: context.pxToTwips(
+                (pad.bottom ?? 4) * padScale +
+                  (rowIdx === node.rows.length - 1 ? tablePad.bottom || 0 : 0),
+              ),
+              left: context.pxToTwips(
+                (pad.left ?? 6) * padScale + (ci === 0 ? tablePad.left || 0 : 0),
+              ),
+              right: context.pxToTwips(
+                (pad.right ?? 6) * padScale +
+                  (ci === row.cells.length - 1 ? tablePad.right || 0 : 0),
+              ),
+            }
         return new TableCell({
           children: cellChildren(generator, cell, depth, cellDxa, {
             keepWithNext: keepWhole && rowIdx < node.rows.length - 1,
+            marginDxa: margins.left + margins.right,
           }),
           width: cellDxa ? { size: cellDxa, type: WidthType.DXA } : undefined,
           columnSpan: cell.colspan > 1 ? cell.colspan : undefined,
@@ -249,30 +284,7 @@ function renderTable(generator, node, depth) {
               : cell.vAlign === 'bottom'
                 ? VerticalAlign.BOTTOM
                 : undefined,
-          margins: layout
-            ? {
-                top: cell.shading ? 40 : 0,
-                bottom: rowIdx < node.rows.length - 1 ? rowGap : 0,
-                left: cell.shading ? 60 : 0,
-                // shaded layout cells (planner headers) form contiguous bars
-                right: cell.shading ? 60 : 200,
-              }
-            : {
-                top: context.pxToTwips(
-                  (pad.top ?? 4) * padScale + (rowIdx === 0 ? tablePad.top || 0 : 0),
-                ),
-                bottom: context.pxToTwips(
-                  (pad.bottom ?? 4) * padScale +
-                    (rowIdx === node.rows.length - 1 ? tablePad.bottom || 0 : 0),
-                ),
-                left: context.pxToTwips(
-                  (pad.left ?? 6) * padScale + (ci === 0 ? tablePad.left || 0 : 0),
-                ),
-                right: context.pxToTwips(
-                  (pad.right ?? 6) * padScale +
-                    (ci === row.cells.length - 1 ? tablePad.right || 0 : 0),
-                ),
-              },
+          margins,
         })
       }),
     })
@@ -404,8 +416,9 @@ function renderPageColumns(generator, node, depth) {
 // or framed cards would show visible seams between the flattened pieces.
 function isLightShading(hex) {
   if (!hex) return true
-  if (!/^[0-9a-fA-F]{6}$/.test(hex)) return false
-  return [0, 2, 4].every((i) => parseInt(hex.slice(i, i + 2), 16) >= 0xdd)
+  const v = (hex ?? '').trim()
+  if (!/^[0-9a-fA-F]{6}$/.test(v)) return false
+  return [0, 2, 4].every((i) => parseInt(v.slice(i, i + 2), 16) >= 0xdd)
 }
 
 const FLOW_CHILD_TYPES = new Set(['para', 'heading', 'list', 'spacer', 'hr'])
@@ -610,6 +623,10 @@ function renderCard(generator, node, depth) {
   const cardDxa = node.widthPx
     ? Math.min(generator.avail, Math.max(240, context.pxToTwips(node.widthPx)))
     : generator.avail
+  if (node.bookmarks?.length) {
+    const carried = carryBookmarks(node.children, node.bookmarks)
+    if (carried) node = { ...node, children: carried, bookmarks: [] }
+  }
   // depth guard: deeply nested cards degrade to plain flow
   if (depth >= 3) return generator.render(node.children, depth)
   if (cardShouldFlatten(node, depth)) return renderCardFlattened(generator, node, depth)
@@ -757,7 +774,10 @@ function renderColorBar(generator, node) {
             new TableCell({
               children: [
                 new Paragraph({
-                  children: makeRuns(context, node.runs, generator.images),
+                  children: withBookmarks(
+                    makeRuns(context, node.runs, generator.images, generator.lineWidth()),
+                    node.bookmarks,
+                  ),
                   alignment: align,
                   bidirectional: style.rtl || undefined,
                   // header bars must not dangle at a page bottom while their
@@ -1149,6 +1169,7 @@ function renderKpiRow(generator, node, depth) {
                 cellEntry,
                 depth,
                 colDxa[ci] - (loneCard ? cellMargins.left + cellMargins.right : 0),
+                { marginDxa: loneCard ? 0 : cellMargins.left + cellMargins.right },
               ),
               width: { size: colDxa[ci], type: WidthType.DXA },
               shading:

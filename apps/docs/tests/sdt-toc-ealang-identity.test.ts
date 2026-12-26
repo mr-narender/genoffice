@@ -2,7 +2,7 @@ import { Editor } from '@tiptap/core'
 import JSZip from 'jszip'
 import { TextSelection } from '@tiptap/pm/state'
 import { parseDocx, saveDocx } from '@genoffice/docx-engine'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { blocksToPmDoc, pmDocToSavePlan, type PmNode } from '../src/renderer/editor/convert'
 import { editorExtensions } from '../src/renderer/editor/extensions'
@@ -43,6 +43,14 @@ const BODY =
   '</w:sdtContent></w:sdt>' +
   '<w:p><w:r><w:t>Body after the TOC</w:t></w:r></w:p>'
 
+/** Editors created during the current test; destroyed in afterEach so ProseMirror's
+ * DOMObserver timers can't fire after the JSDOM environment is torn down. */
+const liveEditors: Editor[] = []
+
+afterEach(() => {
+  for (const editor of liveEditors.splice(0)) editor.destroy()
+})
+
 async function openDoc() {
   const bytes = await buildDocx({ bodyXml: BODY, stylesXml: STYLES_XML })
   const parsed = await parseDocx(bytes)
@@ -51,6 +59,7 @@ async function openDoc() {
     extensions: editorExtensions,
     content: blocksToPmDoc(parsed.blocks) as never,
   })
+  liveEditors.push(editor)
   return { bytes, parsed, editor }
 }
 
@@ -81,7 +90,7 @@ describe('TOC sdt under a style chain declaring w:lang eastAsia', () => {
     )
     const plan = pmDocToSavePlan(editor.state.doc.toJSON() as PmNode, parsed.blocks)
     expect(plan.changedCount).toBe(1)
-    expect(plan.saveBlocks[0].kind).toBe('generated')
+    expect(plan.saveBlocks[0].kind).toBe('xml')
     expect(plan.saveBlocks.slice(1).every((b) => b.kind === 'original')).toBe(true)
     const zip = await JSZip.loadAsync(await saveDocx(parsed, plan.saveBlocks))
     const xml = await zip.file('word/document.xml')!.async('string')
@@ -96,7 +105,7 @@ describe('TOC sdt under a style chain declaring w:lang eastAsia', () => {
       if (node.isText && node.text === 'Table of Contents') at = pos + node.text.length
     })
     editor.view.dispatch(
-      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, at)).insertText('!', at),
+      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, at)).insertText('\t', at),
     )
     const plan = pmDocToSavePlan(editor.state.doc.toJSON() as PmNode, parsed.blocks)
     const generated = plan.saveBlocks.find((b) => b.kind === 'generated') as

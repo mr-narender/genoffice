@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
-import { printPdf, printScaleForAreas, PRINT_DIALOG_TIMEOUT_MS } from '../src/renderer/print'
+import {
+  filterPageParity,
+  maySpoolOriginal,
+  printPdf,
+  printScaleForAreas,
+  PRINT_DIALOG_TIMEOUT_MS,
+} from '../src/renderer/print'
 
 function fakeDoc(numPages: number, render = vi.fn(() => ({ promise: Promise.resolve() }))) {
   const getPage = vi.fn(async () => ({
@@ -183,6 +189,171 @@ describe('printPdf', () => {
 /** US-Letter page area at scale 1 (PDF points²) */
 const LETTER_AREA = 612 * 792
 
+describe('printPdf with a printer job', () => {
+  it('prints through the main process instead of the system dialog', async () => {
+    const { doc } = fakeDoc(2)
+    let imgsAtPrintTime = 0
+    const print = vi.fn(async () => {
+      imgsAtPrintTime = document.querySelectorAll('.pdf-print-root img').length
+      return { ok: true }
+    })
+    ;(window as unknown as { pdfApi: unknown }).pdfApi = { print }
+
+    const job = { deviceName: 'HP', copies: 2, collate: true, duplex: 'longEdge' as const }
+    await printPdf(doc, undefined, job)
+
+    // the measured first page rides along for the CUPS print route's paper size
+    expect(print).toHaveBeenCalledWith({ ...job, pageSizeIn: { width: 8.5, height: 11 } })
+    expect(imgsAtPrintTime).toBe(2)
+    expect(window.print).not.toHaveBeenCalled()
+    expect(document.querySelector('.pdf-print-root')).toBeNull()
+  })
+
+  it('surfaces a main-process failure and still releases the print root', async () => {
+    const { doc } = fakeDoc(1)
+    ;(window as unknown as { pdfApi: unknown }).pdfApi = {
+      print: vi.fn(async () => ({ ok: false, error: 'printer offline' })),
+    }
+    await expect(printPdf(doc, undefined, { deviceName: '' })).rejects.toThrow('printer offline')
+    expect(document.querySelector('.pdf-print-root')).toBeNull()
+  })
+})
+
+describe('printPdf on the one paper of a job', () => {
+  /** pages of the given sizes (as shown, /Rotate applied); the viewport honours a rotation */
+  function sizedDoc(sizes: { width: number; height: number; rotate?: number }[]) {
+    const getPage = vi.fn(async (n: number) => {
+      const { width, height, rotate = 0 } = sizes[n - 1]!
+      return {
+        rotate,
+        getViewport: ({ scale, rotation = rotate }: { scale: number; rotation?: number }) => {
+          const turned = ((rotation - rotate + 360) % 360) % 180 === 90
+          return {
+            width: (turned ? height : width) * scale,
+            height: (turned ? width : height) * scale,
+            rotation,
+          }
+        },
+        render: vi.fn(() => ({ promise: Promise.resolve() })),
+      }
+    })
+    return { numPages: sizes.length, getPage } as unknown as PDFDocumentProxy
+  }
+
+  /** the print root's images at print time, as [width, height, rotation] of each raster */
+  async function rasters(
+    doc: PDFDocumentProxy,
+    ...rest: [number[]?, Parameters<typeof printPdf>[2]?, Parameters<typeof printPdf>[3]?]
+  ) {
+    const drawn: number[][] = []
+    const render = (p: { canvas: HTMLCanvasElement; viewport: { rotation: number } }) => {
+      drawn.push([p.canvas.width, p.canvas.height, p.viewport.rotation])
+      return { promise: Promise.resolve() }
+    }
+    const getPage = doc.getPage.bind(doc)
+    doc.getPage = (async (n: number) => ({ ...(await getPage(n)), render })) as never
+    let pageRule: string | null = null
+    ;(window.print as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      pageRule =
+        [...document.head.querySelectorAll('style')].find((s) => s.textContent?.includes('@page'))
+          ?.textContent ?? null
+      window.dispatchEvent(new Event('afterprint'))
+    })
+    const print = vi.fn(async (_job: unknown) => ({ ok: true }))
+    ;(window as unknown as { pdfApi: unknown }).pdfApi = { print }
+    await printPdf(doc, ...rest)
+    return { drawn, print, pageRule }
+  }
+
+  const PORTRAIT = { width: 612, height: 792 }
+  const LANDSCAPE = { width: 792, height: 612 }
+  const K = 200 / 72
+  const TALL = [Math.floor(612 * K), Math.floor(792 * K)]
+
+  it('draws a landscape page turned a quarter counter-clockwise among portrait ones', async () => {
+    const job = { deviceName: 'HP' }
+    const { drawn, print } = await rasters(
+      sizedDoc([PORTRAIT, LANDSCAPE, PORTRAIT]),
+      undefined,
+      job,
+    )
+    expect(drawn).toEqual([
+      [...TALL, 0],
+      [...TALL, 270],
+      [...TALL, 0],
+    ])
+    expect(print).toHaveBeenCalledWith({ ...job, pageSizeIn: { width: 8.5, height: 11 } })
+  })
+
+  it('states a portrait paper for a document of landscape pages and turns them all', async () => {
+    const { drawn, print } = await rasters(sizedDoc([LANDSCAPE, LANDSCAPE]), undefined, {
+      deviceName: '',
+    })
+    expect(drawn).toEqual([
+      [...TALL, 270],
+      [...TALL, 270],
+    ])
+    expect(print).toHaveBeenCalledWith({ deviceName: '', pageSizeIn: { width: 8.5, height: 11 } })
+  })
+
+  it("turns from the page's own /Rotate, not from zero", async () => {
+    const { drawn } = await rasters(sizedDoc([PORTRAIT, { ...LANDSCAPE, rotate: 90 }]))
+    expect(drawn).toEqual([
+      [...TALL, 0],
+      [...TALL, 0],
+    ])
+    const upright = await rasters(sizedDoc([{ ...PORTRAIT, rotate: 180 }]))
+    expect(upright.drawn).toEqual([[...TALL, 180]])
+  })
+
+  it('goes by the first page of the selection that is printed', async () => {
+    const { drawn, print } = await rasters(sizedDoc([PORTRAIT, LANDSCAPE, PORTRAIT]), [2], {
+      deviceName: 'HP',
+    })
+    expect(drawn).toEqual([[...TALL, 270]])
+    expect(print.mock.calls[0]![0]).toMatchObject({ pageSizeIn: { width: 8.5, height: 11 } })
+  })
+
+  it('leaves pages of another size and the same orientation upright', async () => {
+    const { drawn } = await rasters(sizedDoc([PORTRAIT, { width: 842, height: 1191 }]))
+    expect(drawn.map((d) => d[2])).toEqual([0, 0])
+    expect(drawn[1]![0]).toBeLessThan(drawn[1]![1]!)
+  })
+
+  it('does not turn a square page', async () => {
+    const { drawn } = await rasters(sizedDoc([PORTRAIT, { width: 600, height: 600 }]))
+    expect(drawn.map((d) => d[2])).toEqual([0, 0])
+  })
+
+  it('laid-out sheets through the system dialog: a portrait @page, landscape sheets turned', async () => {
+    const { drawn, pageRule } = await rasters(
+      sizedDoc([LANDSCAPE, LANDSCAPE]),
+      undefined,
+      undefined,
+      { sheetPaper: true },
+    )
+    expect(pageRule).toBe('@page { size: 8.5in 11in; margin: 0 }')
+    expect(drawn.map((d) => d[2])).toEqual([270, 270])
+    expect(document.head.querySelector('style')).toBeNull()
+  })
+
+  it('a plain print through the system dialog states no paper of its own', async () => {
+    const { drawn, pageRule } = await rasters(sizedDoc([PORTRAIT, LANDSCAPE]))
+    expect(pageRule).toBeNull()
+    expect(drawn.map((d) => d[2])).toEqual([0, 270])
+  })
+})
+
+describe('filterPageParity', () => {
+  it('keeps odd or even file pages and passes everything through for all', () => {
+    const pages = [1, 2, 3, 4, 5]
+    expect(filterPageParity(pages, 'all')).toBe(pages)
+    expect(filterPageParity(pages, 'odd')).toEqual([1, 3, 5])
+    expect(filterPageParity(pages, 'even')).toEqual([2, 4])
+    expect(filterPageParity([3], 'even')).toEqual([])
+  })
+})
+
 describe('printScaleForAreas', () => {
   it('uses the 200 DPI target while the document fits the pixel budget', () => {
     expect(printScaleForAreas([LETTER_AREA])).toBeCloseTo(200 / 72, 10)
@@ -277,5 +448,12 @@ describe('printPdf render scale', () => {
     // NaN pages are skipped and huge pages render at their own reduced scale
     // rather than aborting the whole print
     expect(imgsAtPrintTime).toBe(2)
+  })
+})
+
+describe('maySpoolOriginal', () => {
+  it('spools the original only when the file is not password-protected on disk', () => {
+    expect(maySpoolOriginal(null)).toBe(true)
+    expect(maySpoolOriginal('secret')).toBe(false)
   })
 })

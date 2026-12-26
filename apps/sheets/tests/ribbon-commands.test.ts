@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { HorizontalAlign } from '@univerjs/core'
+import { EDITOR_ACTIVATED, HorizontalAlign } from '@univerjs/core'
 
 import {
   handleRibbonCommand,
@@ -179,5 +179,135 @@ describe('use-in-formula cell guard', () => {
     const { ctx, writes } = makeUseInFormulaHarness({})
     handleRibbonCommand(ctx, 'use-in-formula:Revenue')
     expect(writes).toEqual([{ f: '=Revenue' }])
+  })
+})
+
+describe('in-cell editor inline formatting', () => {
+  function makeEditorHarness(editing: boolean) {
+    const cellWrites: Record<string, unknown[]> = {
+      fontColor: [],
+      fontWeight: [],
+      fontFamily: [],
+      fontSize: [],
+    }
+    const inlineCommands: Array<{ id: string; params: unknown }> = []
+    const range = {
+      getCellStyleData: () => ({}),
+      getFontSize: () => 11,
+      setFontColor: (value: unknown) => cellWrites.fontColor!.push(value),
+      setFontWeight: (value: unknown) => cellWrites.fontWeight!.push(value),
+      setFontFamily: (value: unknown) => cellWrites.fontFamily!.push(value),
+      setFontSize: (value: unknown) => cellWrites.fontSize!.push(value),
+    }
+    const workbook = {
+      getActiveSheet: () => undefined,
+      getActiveRange: () => range,
+    }
+    const contextService = {
+      getContextValue: (key: string) => editing && key === EDITOR_ACTIVATED,
+    }
+    const runtime = {
+      univerAPI: {
+        getActiveWorkbook: () => workbook,
+        executeCommand: (id: string, params?: unknown) => {
+          inlineCommands.push({ id, params })
+          return Promise.resolve(true)
+        },
+      },
+      univer: { __getInjector: () => ({ get: () => contextService }) },
+    }
+    const ctx = {
+      univerRef: { current: runtime },
+      setMessage: () => {},
+    } as unknown as RibbonCommandContext
+    return { ctx, cellWrites, inlineCommands }
+  }
+
+  it('font color goes to the run-level inline command while editing', () => {
+    const { ctx, cellWrites, inlineCommands } = makeEditorHarness(true)
+    handleRibbonCommand(ctx, 'font-color:#C00000')
+    expect(cellWrites.fontColor).toHaveLength(0)
+    expect(inlineCommands).toEqual([
+      { id: 'doc.command.set-inline-format-text-color', params: { value: '#C00000' } },
+    ])
+  })
+
+  it('font color "auto" clears the run color while editing', () => {
+    const { ctx, inlineCommands } = makeEditorHarness(true)
+    handleRibbonCommand(ctx, 'font-color:auto')
+    expect(inlineCommands).toEqual([
+      { id: 'doc.command.set-inline-format-text-color', params: { value: null } },
+    ])
+  })
+
+  it('font color still styles the whole cell when not editing', () => {
+    const { ctx, cellWrites, inlineCommands } = makeEditorHarness(false)
+    handleRibbonCommand(ctx, 'font-color:#C00000')
+    expect(inlineCommands).toHaveLength(0)
+    expect(cellWrites.fontColor).toEqual(['#C00000'])
+  })
+
+  it('bold toggle routes inline while editing, absolute :on stays cell-wide', () => {
+    const { ctx, cellWrites, inlineCommands } = makeEditorHarness(true)
+    handleRibbonCommand(ctx, 'bold')
+    expect(inlineCommands).toEqual([
+      { id: 'doc.command.set-inline-format-bold', params: undefined },
+    ])
+    expect(cellWrites.fontWeight).toHaveLength(0)
+    handleRibbonCommand(ctx, 'bold:on')
+    expect(cellWrites.fontWeight).toEqual(['bold'])
+  })
+
+  it('font family and size route inline with their values while editing', () => {
+    const { ctx, cellWrites, inlineCommands } = makeEditorHarness(true)
+    handleRibbonCommand(ctx, 'font-family:Arial')
+    handleRibbonCommand(ctx, 'font-size:14')
+    expect(inlineCommands).toEqual([
+      { id: 'doc.command.set-inline-format-font-family', params: { value: 'Arial' } },
+      { id: 'doc.command.set-inline-format-fontsize', params: { value: 14 } },
+    ])
+    expect(cellWrites.fontFamily).toHaveLength(0)
+    expect(cellWrites.fontSize).toHaveLength(0)
+  })
+})
+
+describe('handleRibbonCommand row height and column width (genoffice#3300)', () => {
+  function harness() {
+    const calls: string[] = []
+    const worksheet = {
+      setRowHeightsForced: (start: number, count: number, px: number) =>
+        calls.push(`rows ${start}+${count} ${px}px`),
+      setColumnWidths: (start: number, count: number, px: number) =>
+        calls.push(`cols ${start}+${count} ${px}px`),
+      hideRows: (start: number, count: number) => calls.push(`hide rows ${start}+${count}`),
+      hideColumns: (start: number, count: number) => calls.push(`hide cols ${start}+${count}`),
+    }
+    const range = {
+      getRange: () => ({ startRow: 2, endRow: 4, startColumn: 1, endColumn: 2 }),
+    }
+    const workbook = { getActiveSheet: () => worksheet, getActiveRange: () => range }
+    const ctx = {
+      univerRef: { current: { univerAPI: { getActiveWorkbook: () => workbook } } },
+      setMessage: () => {},
+    } as unknown as RibbonCommandContext
+    return { ctx, calls }
+  }
+
+  it('sets a height that comes to at least a pixel', () => {
+    const { ctx, calls } = harness()
+    handleRibbonCommand(ctx, 'row-height:15')
+    expect(calls).toEqual(['rows 2+3 20px'])
+  })
+
+  it.each(['0', '0.1', '0.3'])('hides the rows for a height of %s, which is no pixels', (pt) => {
+    const { ctx, calls } = harness()
+    handleRibbonCommand(ctx, `row-height:${pt}`)
+    expect(calls).toEqual(['hide rows 2+3'])
+  })
+
+  it('hides the columns for a width of 0', () => {
+    const { ctx, calls } = harness()
+    handleRibbonCommand(ctx, 'col-width:0')
+    expect(calls).toEqual(['hide cols 1+2'])
   })
 })

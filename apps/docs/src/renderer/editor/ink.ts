@@ -1,3 +1,4 @@
+import { PENCIL_GRAIN_ALPHA, pencilGrain } from '@genoffice/ui'
 import type { InkInfo, NewInkImage } from '@genoffice/docx-engine'
 
 /**
@@ -12,7 +13,11 @@ import type { InkInfo, NewInkImage } from '@genoffice/docx-engine'
  * file in our editor restores live, erasable strokes.
  */
 
-export type InkTool = 'select' | 'pen' | 'highlighter' | 'eraser'
+export type InkPenKind = 'pen' | 'highlighter' | 'pencil'
+export type InkTool = 'select' | InkPenKind | 'eraser'
+
+export const isPenKind = (tool: InkTool): tool is InkPenKind =>
+  tool === 'pen' || tool === 'highlighter' || tool === 'pencil'
 
 export interface InkPoint {
   x: number
@@ -20,7 +25,7 @@ export interface InkPoint {
 }
 
 export interface InkStroke {
-  tool: 'pen' | 'highlighter'
+  tool: InkPenKind
   /** hex without '#' */
   color: string
   /** stroke width in px at 100% zoom */
@@ -79,7 +84,7 @@ export function decodeInkPayload(payload: string): InkStroke | null {
       return null
     }
     return {
-      tool: data.tool === 'highlighter' ? 'highlighter' : 'pen',
+      tool: data.tool === 'highlighter' || data.tool === 'pencil' ? data.tool : 'pen',
       color: typeof data.color === 'string' ? data.color : '000000',
       width: typeof data.width === 'number' && data.width > 0 ? data.width : 2,
       points: data.points.map(([x, y]) => ({ x, y })),
@@ -117,7 +122,7 @@ export interface InkBounds {
   h: number
 }
 
-/** bounding box of a stroke including its line width (+1px antialias margin) */
+/** bounding box including line width (+1px antialias margin; more for the pencil's loose specks) */
 export function strokeBounds(stroke: InkStroke): InkBounds {
   let minX = Infinity
   let minY = Infinity
@@ -129,13 +134,8 @@ export function strokeBounds(stroke: InkStroke): InkBounds {
     if (p.x > maxX) maxX = p.x
     if (p.y > maxY) maxY = p.y
   }
-  const pad = stroke.width / 2 + 1
-  return {
-    x: minX - pad,
-    y: minY - pad,
-    w: maxX - minX + pad * 2,
-    h: maxY - minY + pad * 2,
-  }
+  const pad = stroke.width / 2 + 1 + (stroke.tool === 'pencil' ? stroke.width * 0.5 : 0)
+  return { x: minX - pad, y: minY - pad, w: maxX - minX + pad * 2, h: maxY - minY + pad * 2 }
 }
 
 /** distance from a point to the segment ab */
@@ -173,6 +173,26 @@ export function strokePathD(points: InkPoint[]): string {
 
 export const HIGHLIGHTER_ALPHA = 0.45
 
+/** how a stroke is painted: along its points, or along `d` when it has one */
+export interface InkLayer {
+  points: InkPoint[]
+  width: number
+  alpha: number
+  /** the pencil's grain, as path data */
+  d?: string
+}
+
+/** A pencil is drawn in specks of graphite, the other pens as one line. */
+export function strokeLayers(stroke: InkStroke): InkLayer[] {
+  const { tool, points, width } = stroke
+  if (tool === 'highlighter') return [{ points, width, alpha: HIGHLIGHTER_ALPHA }]
+  if (tool === 'pen') return [{ points, width, alpha: 1 }]
+  const grain = pencilGrain(points, width)
+  return grain
+    ? [{ points, width: grain.speck, alpha: PENCIL_GRAIN_ALPHA, d: grain.d }]
+    : [{ points, width, alpha: 0.6 }]
+}
+
 // ---- save-time rasterization ----
 
 /** raster output of one annotation: transparent PNG + placement */
@@ -195,16 +215,22 @@ export function rasterizeStroke(stroke: InkStroke): InkRaster {
   ctx.scale(scale, scale)
   ctx.translate(-bounds.x, -bounds.y)
   ctx.strokeStyle = `#${stroke.color}`
-  ctx.lineWidth = stroke.width
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
-  if (stroke.tool === 'highlighter') ctx.globalAlpha = HIGHLIGHTER_ALPHA
-  ctx.beginPath()
-  const pts = stroke.points
-  ctx.moveTo(pts[0].x, pts[0].y)
-  if (pts.length === 1) ctx.lineTo(pts[0].x + 0.01, pts[0].y)
-  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y)
-  ctx.stroke()
+  for (const layer of strokeLayers(stroke)) {
+    ctx.lineWidth = layer.width
+    ctx.globalAlpha = layer.alpha
+    if (layer.d !== undefined) {
+      ctx.stroke(new Path2D(layer.d))
+      continue
+    }
+    ctx.beginPath()
+    const pts = layer.points
+    ctx.moveTo(pts[0].x, pts[0].y)
+    if (pts.length === 1) ctx.lineTo(pts[0].x + 0.01, pts[0].y)
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y)
+    ctx.stroke()
+  }
   return {
     base64: canvas.toDataURL('image/png').split(',')[1],
     widthPx: Math.max(1, Math.ceil(bounds.w)),

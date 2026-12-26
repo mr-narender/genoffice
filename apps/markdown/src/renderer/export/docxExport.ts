@@ -66,6 +66,10 @@ function runsFromInline(content: JSONContent[] | undefined): Run[] {
       runs.push(altTextRun(child))
       continue
     }
+    if (child.type === 'footnoteReference') {
+      runs.push({ text: `[^${String(child.attrs?.label ?? '')}]` })
+      continue
+    }
     if (child.type !== 'text' || !child.text) continue
     const run: Run = { text: child.text }
     for (const mark of child.marks ?? []) {
@@ -184,7 +188,7 @@ function walkList(
       } else if (child.type === 'bulletList' || child.type === 'taskList') {
         walkList(ctx, child, 'bullet', ilvl + 1, BLANK_BULLET_NUM_ID, base)
       } else if (child.type === 'orderedList') {
-        walkList(ctx, child, 'ordered', ilvl + 1, allocOrderedNumId(ctx), base)
+        walkList(ctx, child, 'ordered', ilvl + 1, allocOrderedNumId(ctx, child, ilvl + 1), base)
       } else {
         walkBlock(ctx, child, mergeFormat(base, { indentLeft: INDENT_STEP * (ilvl + 1) }))
       }
@@ -192,12 +196,13 @@ function walkList(
   }
 }
 
-function allocOrderedNumId(ctx: WalkContext): string {
+function allocOrderedNumId(ctx: WalkContext, list: JSONContent, ilvl: number): string {
+  const start = Number(list.attrs?.start ?? 1)
   const numId = String(ctx.nextOrderedNumId++)
   ctx.restartNums.push({
     numId,
     abstractNumId: DECIMAL_ABSTRACT_NUM_ID,
-    startOverrides: { 0: 1, 1: 1, 2: 1, 3: 1, 4: 1 },
+    startOverrides: { 0: 1, 1: 1, 2: 1, 3: 1, 4: 1, [Math.min(ilvl, MAX_LIST_LEVEL)]: start },
   })
   return numId
 }
@@ -245,7 +250,7 @@ function walkBlock(ctx: WalkContext, node: JSONContent, base?: ParaFormat): void
       walkList(ctx, node, 'bullet', 0, BLANK_BULLET_NUM_ID, base)
       break
     case 'orderedList':
-      walkList(ctx, node, 'ordered', 0, allocOrderedNumId(ctx), base)
+      walkList(ctx, node, 'ordered', 0, allocOrderedNumId(ctx, node, 0), base)
       break
     case 'taskList':
       walkList(ctx, node, 'bullet', 0, BLANK_BULLET_NUM_ID, base)
@@ -291,6 +296,24 @@ function walkBlock(ctx: WalkContext, node: JSONContent, base?: ParaFormat): void
           format: base,
         })
       }
+      break
+    }
+    case 'footnoteDefinition': {
+      // docx has its own footnote model; until it is mapped, the note stays a
+      // visible paragraph in the label's own `[^label]: ` form
+      const label = String(node.attrs?.label ?? '')
+      const runs: Run[] = [{ text: `[^${label}]: ` }]
+      let first = true
+      for (const child of node.content ?? []) {
+        if (!first) runs.push({ text: ' ' })
+        first = false
+        runs.push(...runsFromInline(child.content))
+      }
+      pushParagraph(ctx, {
+        type: 'paragraph',
+        runs,
+        format: mergeFormat(base, { indentLeft: INDENT_STEP }),
+      })
       break
     }
     default: {
@@ -345,8 +368,9 @@ export async function exportDocxBytes(
   doc: JSONContent,
   loadImage: ImageLoader,
   renderDiagram?: DiagramRenderer,
+  blankOptions?: { omitGeneratorFields?: boolean },
 ): Promise<Uint8Array> {
   const mapping = await mapDocToSaveBlocks(doc, loadImage, renderDiagram)
-  const parsed = await parseDocx(await buildBlankDocx())
+  const parsed = await parseDocx(await buildBlankDocx(blankOptions))
   return saveDocx(parsed, mapping.blocks, mapping.options)
 }

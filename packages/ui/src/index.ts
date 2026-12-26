@@ -1,5 +1,39 @@
-export { AiPanelSideButton } from './AiPanelSideButton'
+export {
+  GensparkPanel,
+  GensparkChat,
+  GensparkEmptyState,
+  GensparkComposer,
+  GensparkLoginButton,
+  GensparkRetryIcon,
+  GensparkMark,
+  IconSidebarCollapse,
+  IconNewChat,
+} from './GensparkPanel'
+export { shortFileError } from './file-error'
 export { AiComposer } from './AiComposer'
+export {
+  AiAskBox,
+  aiAskPosition,
+  aiAskStartsRtl,
+  type AiAskAction,
+  type AiAskAnchor,
+  type AiAskBoxProps,
+} from './AiAskBox'
+export { AiAskIcon, type AiAskIconName } from './ai-ask-icons'
+export { AiQueueStrip } from './AiQueueStrip'
+export { useChatRunQueue, type ChatRunQueue, type QueuedChatMessage } from './chat-run-queue'
+export { useAiStreamScroll } from './ai-stream-scroll'
+export { AI_QUEUE_LABELS, type AiQueueStripLabels } from './strings-ai-queue'
+export { AI_SKILLS_LABELS, type AiSkillsLabels } from './strings-ai-skills'
+export { AiSkillsMenu, AiSkillChips, type AiSkillsMenuEntry } from './AiSkillsMenu'
+export {
+  AiUsageChip,
+  addTokenUsage,
+  formatTokenCount,
+  usageTipLines,
+  type AiTokenUsageView,
+} from './AiUsageChip'
+export { AI_USAGE_LABELS, type AiUsageLabels } from './strings-ai-usage'
 export { AiScopeQuote, type AiScopeQuoteData } from './AiScopeQuote'
 export {
   AI_CUSTOM_FONT_MAX_PX,
@@ -20,24 +54,57 @@ export {
   aiPanelInitiallyOpen,
   rememberAiPanelOpen,
   useAiPanelPrefs,
+  useAiSidebarEnabled,
   aiPanelWidthAtPointer,
 } from './ai-panel-prefs-store'
 export {
   ColorPicker,
+  ColorPickerThemeContext,
   THEME_COLORS,
   THEME_COLOR_SHADES,
   STANDARD_COLORS,
   type ColorPickerProps,
   type ColorPickerStrings,
   type ColorSwatch,
+  type ThemeColorPick,
+  type ThemePaletteCell,
 } from './color-picker'
 export { installScreenTips } from './screentip'
+export { installDialogDrag } from './dialog-drag'
+export {
+  SentAttachments,
+  truncateCardName,
+  formatAttachmentSize,
+  AttachmentCardIcon,
+  ATTACHMENT_IMAGE_EXTS,
+  fileImageIcon,
+  fileGeneralIcon,
+  fileDocumentIcon,
+  type AiAttachmentLike,
+} from './ai-attachments'
+export {
+  AI_PANEL_WIDTH_DEFAULT,
+  AI_PANEL_WIDTH_MIN,
+  AI_PANEL_WIDTH_MAX,
+  maxAiPanelWidth,
+  clampAiPanelWidth,
+  loadAiPanelWidth,
+  saveAiPanelWidth,
+} from './ai-panel-width'
 export {
   installPopoverDismiss,
+  pushEscapeLayer,
   useDismissablePopover,
+  useEscapeLayer,
+  useEscapeToClose,
   type PopoverDismissOptions,
 } from './popover-dismiss'
 export { Dropdown, type DropdownOption } from './dropdown'
+export { ColorDropdown } from './color-dropdown'
+export { SpinField, stepOnGrid, type StepDirection } from './spin-field'
+export { NumberSpin } from './number-spin'
+export { dialogTitle, fieldLabel } from './dialog-labels'
+export { rangeAt } from './range-at'
 export {
   FindPanel,
   type FindFocusRequest,
@@ -47,19 +114,64 @@ export {
 export { findInText, foldCase, isWordChar, type FindOptions } from './find-text'
 export {
   useRibbonCollapse,
+  RibbonAiButton,
   RibbonCollapseButton,
   RibbonExpandButton,
+  isRibbonCompactShortcut,
   isRibbonToggleShortcut,
   readRibbonCollapsed,
+  readRibbonDensity,
+  RIBBON_COMPACT_SHORTCUT,
   RIBBON_TOGGLE_SHORTCUT,
   type RibbonCollapse,
   type RibbonCollapseLabels,
+  type RibbonDensity,
 } from './ribbon-collapse'
+export { RibbonEdgeScroll, ribbonEdges, type RibbonEdges } from './ribbon-edge-scroll'
+export { ribbonMotionRunning, withRibbonMotion, type RibbonMotionSpec } from './ribbon-fit-motion'
 export { AiTypingIndicator } from './AiTypingIndicator'
-export { IconSend, IconStop, type IconProps } from './icons'
+export { AiRollbackButton, AiRolledBackNote } from './AiRollbackButton'
+export {
+  boundRollbackPoints,
+  markRolledBack,
+  settleRolledBack,
+  unmarkRolledBack,
+  type RollbackEntry,
+} from './ai-rollback-points'
+export {
+  AiWorkSession,
+  formatWorkDuration,
+  planWorkSessions,
+  type AiWorkSessionPlan,
+  type AiWorkStep,
+} from './AiWorkSession'
+export {
+  IconAiSpark,
+  IconComposerEnter,
+  IconComposerStop,
+  IconSend,
+  IconStop,
+  type IconProps,
+} from './icons'
+export { InkPenBarrel, InkPenMenuIcon, type InkPenGlyphKind } from './ink-pen-barrel'
+export { InkPenProperties, InkPenRule } from './ink-pen-props'
+export { PENCIL_GRAIN_ALPHA, pencilGrain } from './ink-grain'
 export { Markdown, type MarkdownNav } from './Markdown'
+export {
+  FILE_NAV_SCHEME,
+  createFileNav,
+  fileNavHref,
+  parseFileNavHref,
+  type FileNavTarget,
+} from './file-nav'
 export { isSymbolFontFamily } from './symbol-fonts'
-export { BUILTIN_FONT_FAMILIES, fontFamiliesFor } from './font-list'
+export { suggestFileName, type SuggestFileNameOptions } from './ai-naming-client'
+export {
+  BUILTIN_FONT_FAMILIES,
+  fontFamiliesFor,
+  partitionFontFamilies,
+  systemFamiliesBesidesCandidates,
+} from './font-list'
 export {
   WORDART_PRESETS,
   wordArtSolidColor,
@@ -89,6 +201,7 @@ export {
   type CropEdge,
   type CropFractions,
   type ImageDialogLabels,
+  type PictureSize,
 } from './image-dialogs'
 export { CROP_EDGE_LABELS } from './strings-crop-edges'
 export { ImageViewer, type ImageViewerLabels } from './image-viewer'
@@ -100,6 +213,16 @@ export {
   type PixelImage,
   type RGB,
 } from './cutout'
+export {
+  SUBJECT_TOLERANCE,
+  cutoutGuard,
+  cutoutGuardOf,
+  shownPixels,
+  type CutoutCounts,
+  type CutoutGuard,
+  type CutoutJudge,
+  type CutoutPicture,
+} from './cutout-guard'
 export {
   encodeAutoSaveOverride,
   isAutoSaveDefault,
@@ -117,3 +240,17 @@ export {
   notchStep,
   type ZoomWheelIntent,
 } from './wheel-zoom'
+export { AiModelPicker, type AiModelPickerBridge } from './AiModelPicker'
+export {
+  aiModelPickerGroups,
+  aiModelPickerSelection,
+  withAiModelSelection,
+  type AiModelPickerGroup,
+  type AiModelPickerSelection,
+} from './ai-model-picker-options'
+export { ProviderLogo } from './provider-logos'
+export { RedactDialog, type RedactDialogProps } from './RedactDialog'
+export { REDACT_LABELS } from './strings-redact'
+export { useScrollWindow } from './scroll-window'
+export { createImeEnterGuard, useImeEnterGuard, type ImeEnterGuard } from './ime-enter'
+export { IS_MAC_PLATFORM, isCommandKey } from './command-key'

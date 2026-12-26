@@ -1,7 +1,8 @@
-export type TabKind = 'home' | 'docs' | 'sheets' | 'slides' | 'pdf' | 'markdown' | 'html'
+export type TabKind =
+  'home' | 'docs' | 'sheets' | 'slides' | 'pdf' | 'markdown' | 'html' | 'whiteboard' | 'help'
 
-/** a tab that holds a document — every kind except the Home screen */
-export type DocumentTabKind = Exclude<TabKind, 'home'>
+/** a tab that holds a document — every kind except the Home screen and the in-app manual */
+export type DocumentTabKind = Exclude<TabKind, 'home' | 'help'>
 
 /** one open tab in the top tab strip; Home is always id 'home' and not closable */
 export interface TabSummary {
@@ -12,6 +13,10 @@ export interface TabSummary {
   active: boolean
   /** absolute path behind the tab; absent while the document is untitled */
   filePath?: string
+  /** renderer released to free memory; reopens its file when shown */
+  dormant?: boolean
+  /** excluded from sleeping (tab context menu) */
+  pinned?: boolean
 }
 
 /**
@@ -37,8 +42,10 @@ export interface TabsApi {
    * pop up the native "all tabs" list menu at (x, y) in window CSS coordinates.
    * Native because the content area below the strip is a WebContentsView that
    * would cover any DOM dropdown rendered by the shell.
+   * `collapsedIds` are the tabs the strip has no room to show: the list puts
+   * them first, in a group of their own.
    */
-  showMenu(x: number, y: number): Promise<void>
+  showMenu(x: number, y: number, collapsedIds?: readonly string[]): Promise<void>
   /**
    * pop up the native "+" new-file menu (new doc/sheet/slides, open local
    * file) at (x, y) in window CSS coordinates. Native for the same reason
@@ -97,6 +104,18 @@ export interface TabsApi {
    * triggers; the shell's own popovers subscribe so a title-bar drag — which
    * produces no DOM event — still dismisses them */
   onChromePressed(handler: () => void): () => void
+  /** subscribe to main process requesting inline rename of a tab */
+  onStartRename?(handler: (id: string) => void): () => void
+  /**
+   * fire-and-forget: the pointer has rested on a tab — show its card (the whole
+   * name, and the folder when another open tab has the same name) under it.
+   * `left` and `right` are the tab's edges in window CSS coordinates. The card
+   * is a window of its own for the reason the menus are native: the editors
+   * cover whatever the strip's page draws below itself.
+   */
+  showHoverCard(id: string, left: number, right: number): void
+  /** fire-and-forget: take the card down (the pointer left or pressed, or the strip changed) */
+  hideHoverCard(): void
 }
 
 export const TABS_CHANNELS = {
@@ -117,4 +136,6 @@ export const TABS_CHANNELS = {
   reorder: 'tabs:reorder',
   changed: 'tabs:changed',
   chromePressed: 'tabs:chrome-pressed',
+  startRename: 'tabs:start-rename',
+  hoverCard: 'tabs:hover-card',
 } as const
