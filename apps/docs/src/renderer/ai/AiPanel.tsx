@@ -1,13 +1,53 @@
-import { aiPanelWidthAtPointer, AiPanelSideButton } from '@genoffice/ui'
-import { useEffect, useRef, useState } from 'react'
+import { showToast } from '../components/toast-bus'
+import {
+  aiPanelWidthAtPointer,
+  AiModelPicker,
+  type AiModelPickerBridge,
+  AiSkillChips,
+  AiSkillsMenu,
+  AiQueueStrip,
+  AI_QUEUE_LABELS,
+  AiUsageChip,
+  AiWorkSession,
+  addTokenUsage,
+  planWorkSessions,
+  type AiTokenUsageView,
+  useAiStreamScroll,
+  useChatRunQueue,
+} from '@genoffice/ui'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { aiRevisionAuthor } from './revision-author'
 import type { Editor } from '@tiptap/core'
 import type { Block } from '@genoffice/docx-engine'
-import { AgentLoop, composeSkills, streamText, type AgentImage } from '@genoffice/agent-core'
+import {
+  AgentLoop,
+  composeSkills,
+  withAttachedSkills,
+  createKnowledgeBaseSkill,
+  streamText,
+  type AgentImage,
+  type KbFileInfo,
+  type MindMapTreeNode,
+} from '@genoffice/agent-core'
+import { redactTextBetween, type RedactableNode } from './redact-view'
 import { imageGenerationAvailable, mediaAnalysisAvailable } from '@genoffice/ai-provider/browser'
 import type { AiSettings, AttachmentAddResult, AttachmentMeta } from '../../shared/ipc'
 import { ATTACHMENT_IMAGE_EXTS } from '../../shared/ipc'
+import {
+  AI_PANEL_WIDTH_DEFAULT,
+  AttachmentCardIcon,
+  clampAiPanelWidth,
+  fileImageIcon,
+  formatAttachmentSize,
+  loadAiPanelWidth,
+  saveAiPanelWidth,
+  SentAttachments,
+  truncateCardName,
+} from '@genoffice/ui'
 import type { PmNode } from '../editor/convert'
 import { TABLE_TRAILING_SKIP } from '../editor/extensions'
+import { PERM_REGIONS_LOAD } from '../editor/perm-regions'
+import { SECTION_GUARD_PASS } from '../editor/section-edit-guard'
 import { countWords, findNumId, type NumIds } from './protocol'
 import { DOC_NAV_SCHEME, navigateToBlock, parseDocNavHref } from './doc-nav'
 import {
@@ -19,6 +59,8 @@ import {
 import type { AiPageSetupAccess } from './page-setup'
 import type { AiNotesAccess } from './note-ops'
 import { createDocsSkill } from './docs-skill'
+import { MindMapCard } from './MindMapCard'
+import { insertPictureAtSelection } from '../editor/insert-picture'
 import {
   buildDocWriterRequest,
   countFragmentBlocks,
@@ -36,30 +78,53 @@ import {
   type DocsEditQueueItem,
 } from './edit-queue'
 import { setInactiveSelectionShown } from '../editor/inactive-selection'
-import { applyRevisionsBy } from '../editor/revisions'
+import type { RevisionRange } from '../editor/revisions'
+import type { ReviewEntry } from '../editor/revision-filters'
+import { groupReviewEntries, type ReviewGroup } from '../editor/review-groups'
+import { KIND_LABEL } from '../components/ReviewingPane'
+import { STORY_LABEL } from '../editor/story-revisions'
 import { DOCS_CONTINUE_INSTRUCTION } from './continuation'
 import { waitForFullContent } from '../phased-content'
 import { currentDocGeneration } from '../file-actions'
 import { createFilesSkill } from './files-skill'
+import { createSkillsSkill } from './skills-skill'
+import { boundChatHistory } from './chat-retention'
 import { createElectronTransport } from './transport'
 import { useI18n, t as tModule, aiLangDirective, type StringKey } from '../i18n/locale'
-import { Markdown } from '@genoffice/ui'
-import { AiComposer, AiScopeQuote, AiTypingIndicator, type AiScopeQuoteData } from '@genoffice/ui'
-import { GensparkMark } from '../components/icons'
-import sendEnterOn from '../assets/send-enter-on.png'
-import sendEnterOff from '../assets/send-enter-off.png'
-import sendStop from '../assets/send-stop.png'
-import attachIcon from '../assets/attach-icon.png'
-import filePdfIcon from '../assets/file-pdf.png'
-import fileWordIcon from '../assets/file-word.png'
-import fileExcelIcon from '../assets/file-excel.png'
-import filePptIcon from '../assets/file-ppt.png'
-import fileImageIcon from '../assets/file-image.png'
-import fileVideoIcon from '../assets/file-video.png'
-import fileVoiceIcon from '../assets/file-voice.png'
-import fileDocumentIcon from '../assets/file-document.png'
-import fileGeneralIcon from '../assets/file-general.png'
-import { IconNewChat, IconSidebarCollapse } from '../components/icons'
+import { createFileNav, Markdown } from '@genoffice/ui'
+import {
+  GensparkChat,
+  GensparkComposer,
+  GensparkEmptyState,
+  GensparkLoginButton,
+  GensparkMark,
+  GensparkPanel,
+  GensparkRetryIcon,
+  AiRollbackButton,
+  AiRolledBackNote,
+  AiScopeQuote,
+  AiTypingIndicator,
+  markRolledBack,
+  settleRolledBack,
+  unmarkRolledBack,
+  type AiScopeQuoteData,
+} from '@genoffice/ui'
+import { IconNewChat, IconSidebarCollapse, IconTrackChangesPill } from '../components/icons'
+
+const jsonByDoc = new WeakMap<object, RedactableNode>()
+
+/** The document as JSON, once per document: the scope chip asks on every
+ *  selection change, and serialising a long document each time made a drag
+ *  across text stutter. */
+function redactableDoc(editor: Editor): RedactableNode {
+  const { doc } = editor.state
+  let json = jsonByDoc.get(doc)
+  if (!json) {
+    json = doc.toJSON() as RedactableNode
+    jsonByDoc.set(doc, json)
+  }
+  return json
+}
 
 interface ToolActivity {
   name: string
@@ -69,6 +134,8 @@ interface ToolActivity {
   isError?: boolean
   /** Tool output (truncated on the UI side); when set, the row can be expanded for details */
   output?: string
+  /** running with a live progress label (a write streaming in): drawn as the pulsing row under the timeline */
+  live?: boolean
 }
 
 /** Max characters of tool output in the UI expansion panel */
@@ -77,10 +144,62 @@ const TOOL_OUTPUT_MAX_CHARS = 2000
 /** progress chip refresh while a write streams */
 const CHIP_UPDATE_MS = 400
 
+/** Widest a mind map picture is placed into the document; narrower maps keep
+ *  their layout size (the markdown app's diagram fallback width). */
+const MIND_MAP_PICTURE_MAX_WIDTH_PX = 620
+
+/** Rasterize the baked mind-map SVG at 2x and insert it as a picture. */
+async function insertSvgAsPng(
+  editor: Editor,
+  svg: string,
+  size: { width: number; height: number },
+  label: string,
+): Promise<void> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const blobUrl = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }))
+    const img = new Image()
+    img.onload = () => {
+      URL.revokeObjectURL(blobUrl)
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.round(size.width * 2)
+      canvas.height = Math.round(size.height * 2)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) {
+        reject(new Error('canvas 2d context unavailable'))
+        return
+      }
+      ctx.scale(2, 2)
+      ctx.drawImage(img, 0, 0)
+      resolve(canvas.toDataURL('image/png'))
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(blobUrl)
+      reject(new Error('the mind map SVG could not be rasterized'))
+    }
+    img.src = blobUrl
+  })
+  const scale = Math.min(1, MIND_MAP_PICTURE_MAX_WIDTH_PX / Math.max(1, size.width))
+  insertPictureAtSelection(editor, {
+    dataUrl,
+    base64: dataUrl.slice(dataUrl.indexOf(',') + 1),
+    mime: 'image/png',
+    widthPx: Math.max(1, Math.round(size.width * scale)),
+    heightPx: Math.max(1, Math.round(size.height * scale)),
+    label,
+  })
+}
+
 /** Cap on tool args/output persisted in the transcript (the store layer has another 16k truncation fallback) */
 const PERSIST_TOOL_FIELD_MAX = 16_000
 
 /** Tool args → JSON string (truncated; returns undefined on serialization failure, doesn't block persistence) */
+/** the selection as the scope chip quotes it; empty when nothing with text is selected */
+function scopeSelectionText(editor: Editor): string {
+  const { from, to, empty } = editor.state.selection
+  if (empty) return ''
+  return redactTextBetween(redactableDoc(editor), from, to, '\n').replace(/\s+/g, ' ').trim()
+}
+
 function safeJsonInput(input: unknown): string | undefined {
   try {
     const s = JSON.stringify(input)
@@ -100,12 +219,23 @@ interface ChatEntry {
   loginRequired?: boolean
   /** tool executions performed during this assistant turn */
   tools?: ToolActivity[]
+  /** interactive mind map from generate_mindmap's side-channel display (session-only;
+   * the persisted transcript keeps the tool call, so a reopened file can regenerate) */
+  mindmap?: MindMapTreeNode
   /** document state before this turn's first edit — rendered as an inline roll-back action */
   snapshot?: PmNode
+  /** this turn's edits were rolled back: the footer says so where it has no action to offer */
+  rolledBack?: boolean
+  /** the roll-back was started from this reply and can still be undone from it: the footer offers that instead */
+  rollbackUndo?: boolean
   /** attachments consumed from the composer by this user message (read-only echo chips) */
   attachments?: AttachmentMeta[]
+  /** skills the user attached to this message from the composer menu */
+  skills?: string[]
   /** the selection this user message targeted, frozen at send */
   scope?: AiScopeQuoteData
+  /** tokens the provider billed for this reply, summed across its turns (absent when unreported) */
+  usage?: AiTokenUsageView
 }
 
 /** longest selection excerpt echoed on a user bubble */
@@ -127,30 +257,8 @@ const EDIT_STARTER_PROMPTS: StringKey[] = [
 
 /** resizable panel width: persisted, clamped so neither pane collapses */
 const PANEL_WIDTH_KEY = 'docs-ai-panel-width'
-const PANEL_WIDTH_DEFAULT = 360
-const PANEL_WIDTH_MIN = 280
-
-function maxPanelWidth(): number {
-  // The viewport can be transiently tiny (a WebContentsView is 0×0 until the
-  // shell lays it out), so never let the ceiling drop below the minimum
-  return Math.max(PANEL_WIDTH_MIN, Math.min(720, Math.round(window.innerWidth * 0.6)))
-}
-
-function clampPanelWidth(w: number): number {
-  return Math.min(Math.max(w, PANEL_WIDTH_MIN), maxPanelWidth())
-}
-
-function loadPanelWidth(): number {
-  const saved = Number(localStorage.getItem(PANEL_WIDTH_KEY))
-  // static bounds only — clamping against the window here would bake a
-  // transiently small viewport into the restored preference
-  return Number.isFinite(saved) && saved > 0
-    ? Math.min(Math.max(saved, PANEL_WIDTH_MIN), 720)
-    : PANEL_WIDTH_DEFAULT
-}
 
 /** persisted UI preference: highlight AI edits in yellow and ask for confirmation */
-const TRACK_CHANGES_KEY = 'ai-docs-track-changes'
 
 /** Clipboard bitmap MIME → attachment extension (corresponds to ATTACHMENT_IMAGE_EXTS) */
 const PASTE_MIME_EXT: Record<string, string> = {
@@ -162,124 +270,8 @@ const PASTE_MIME_EXT: Record<string, string> = {
 
 /** File-type icons for attachment cards (Genspark attachment icon set); exts the
  *  attachment allowlist doesn't accept yet are mapped ahead so they light up when added */
-const ATTACHMENT_CARD_ICON_GROUPS: [icon: string, exts: string[]][] = [
-  [fileWordIcon, ['doc', 'docx']],
-  [fileExcelIcon, ['xls', 'xlsx', 'xlsm', 'csv', 'tsv']],
-  [filePptIcon, ['ppt', 'pptx']],
-  [filePdfIcon, ['pdf']],
-  [fileImageIcon, ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'tiff', 'heic']],
-  [fileVideoIcon, ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v']],
-  [fileVoiceIcon, ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus']],
-  [
-    fileDocumentIcon,
-    [
-      'txt',
-      'md',
-      'markdown',
-      'rtf',
-      'log',
-      'json',
-      'yaml',
-      'yml',
-      'xml',
-      'html',
-      'htm',
-      'js',
-      'ts',
-      'tsx',
-      'jsx',
-      'py',
-      'java',
-      'c',
-      'h',
-      'cpp',
-      'go',
-      'rs',
-      'rb',
-      'sh',
-      'sql',
-      'css',
-    ],
-  ],
-]
 
-const ATTACHMENT_CARD_ICONS: Record<string, string> = Object.fromEntries(
-  ATTACHMENT_CARD_ICON_GROUPS.flatMap(([icon, exts]) => exts.map((ext) => [ext, icon])),
-)
-
-function AttachmentCardIcon({ ext }: { ext: string }) {
-  return <img src={ATTACHMENT_CARD_ICONS[ext] ?? fileGeneralIcon} alt="" aria-hidden />
-}
-
-/** Card name slot width: 190 card - 2 border - 8/14 padding - 40 icon - 10 gap */
-const CARD_NAME_MAX_WIDTH = 116
-let cardNameCtx: CanvasRenderingContext2D | null = null
-
-/** Ellipsize like the design: cut at the limit, strip trailing -_./spaces so
- *  punctuation never sits against the …; CSS text-overflow stays as fallback */
-function truncateCardName(name: string): string {
-  cardNameCtx ??= document.createElement('canvas').getContext('2d')
-  if (!cardNameCtx) return name
-  // must match the stack the card name actually renders with (body font in styles.css)
-  cardNameCtx.font =
-    "500 13px 'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif"
-  if (cardNameCtx.measureText(name).width <= CARD_NAME_MAX_WIDTH) return name
-  let lo = 1
-  let hi = name.length
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1
-    if (cardNameCtx.measureText(`${name.slice(0, mid)}…`).width <= CARD_NAME_MAX_WIDTH) lo = mid
-    else hi = mid - 1
-  }
-  return `${name.slice(0, lo).replace(/[-_.\s]+$/, '')}…`
-}
-
-function formatAttachmentSize(bytes: number): string {
-  return bytes >= 1024 * 1024
-    ? `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-    : `${(bytes / 1024).toFixed(2)} KB`
-}
-
-/** Read-only echo of the attachments a user message consumed from the composer
- *  (image previews when the file is still readable; otherwise the placeholder icon) */
-function SentAttachments({
-  atts,
-  previews,
-}: {
-  atts: AttachmentMeta[]
-  previews: Record<string, string>
-}) {
-  return (
-    <div className="ai-msg-attachments">
-      {atts.map((a) =>
-        ATTACHMENT_IMAGE_EXTS.has(a.ext) ? (
-          <span key={a.path} className="ai-attachment-thumb" title={a.name}>
-            {previews[a.path] ? (
-              <img src={previews[a.path]} alt={a.name} />
-            ) : (
-              <span className="ai-attachment-thumb-pending" aria-hidden>
-                <img src={fileImageIcon} alt="" />
-              </span>
-            )}
-          </span>
-        ) : (
-          <span key={a.path} className="ai-attachment-card" title={a.name}>
-            <span className="ai-attachment-card-icon">
-              <AttachmentCardIcon ext={a.ext} />
-            </span>
-            <span className="ai-attachment-card-meta">
-              <span className="ai-attachment-card-name">{truncateCardName(a.name)}</span>
-              <span className="ai-attachment-card-size">{formatAttachmentSize(a.sizeBytes)}</span>
-            </span>
-          </span>
-        ),
-      )}
-    </div>
-  )
-}
-
-/** author name on AI-generated tracked revisions (accept/reject via Review) */
-export const AI_REVISION_AUTHOR = 'AI Assistant'
+export { aiRevisionAuthor }
 
 interface AiPanelProps {
   editor: Editor
@@ -290,9 +282,16 @@ interface AiPanelProps {
   /** fallback numbering ids for documents created from the blank template */
   numIdFallback?: NumIds | null
   /** preset instruction pushed from the ribbon or start screen; autoRun sends it immediately */
-  preset?: { text: string; nonce: number; autoRun?: boolean } | null
+  preset?: {
+    text: string
+    nonce: number
+    autoRun?: boolean
+    attachments?: AttachmentMeta[]
+  } | null
   /** false shows only the collapsed rail; the component stays mounted so panel state survives */
   open?: boolean
+  /** true suppresses even the collapsed rail (the "show the AI sidebar" setting is off) */
+  hideRail?: boolean
   /** expand from the collapsed rail */
   onExpand?: () => void
   /** collapse the panel to the sidebar rail */
@@ -318,6 +317,40 @@ interface AiPanelProps {
   docExtras?: AiDocExtras
   /** footnote / endnote lists for insert_footnote, insert_endnote, delete_note, read_notes */
   notesAccess?: AiNotesAccess
+  /** the document's Track Changes state (shared with the Review ribbon and status bar) */
+  trackChanges?: boolean
+  /** protection (read-only or forced trackedChanges): the pill and the accept / reject bar cannot act */
+  trackChangesLocked?: boolean
+  onTrackChangesToggle?: () => void
+  /** pending revisions in the document, drives the accept-all / reject-all bar */
+  revisionCount?: number
+  onRevisions?: (action: 'accept' | 'reject') => void
+  /** the pending revisions one by one (Reviewing Pane data) for the expandable list under the bar */
+  reviewEntries?: ReviewEntry[]
+  activeReviewIndex?: number
+  onRevisionSelect?: (rev: RevisionRange) => void
+  /** one listed change: the revisions it stands for resolve together */
+  onRevisionRanges?: (action: 'accept' | 'reject', revs: RevisionRange[]) => void
+}
+
+const EMPTY_REVIEW: ReviewEntry[] = []
+const EMPTY_GROUPS: ReviewGroup[] = []
+
+/** what a listed change is called; a revision listed on its own keeps the reviewing pane's name for it */
+const GROUP_KIND_LABEL: Record<Exclude<ReviewGroup['kind'], 'single'>, StringKey> = {
+  replace: 'aiRevisionKindReplace',
+  // "added", not the reviewing pane's "insert": a row says what changed, it is not a step to run
+  insert: 'aiRevisionKindInsert',
+  delete: 'appRevKindDel',
+  format: 'appRevKindFormat',
+}
+
+const MODEL_BRIDGE: AiModelPickerBridge = {
+  getSettings: () => window.desktop.getAiSettings(),
+  setSettings: (settings) => window.desktop.setAiSettings(settings),
+  onSettingsChanged: (handler) => window.desktop.onAiSettingsChanged(handler),
+  gskLoggedIn: () => window.desktop.aiGskStatus().then((s) => !!s?.loggedIn),
+  openModelSettings: () => window.desktop.openAiModelSettings().catch(() => {}),
 }
 
 export function AiPanel({
@@ -328,6 +361,7 @@ export function AiPanel({
   numIdFallback,
   preset,
   open = true,
+  hideRail = false,
   onExpand,
   onCollapse,
   filePath,
@@ -342,16 +376,52 @@ export function AiPanel({
   pageSetupAccess,
   docExtras,
   notesAccess,
+  trackChanges = false,
+  trackChangesLocked = false,
+  onTrackChangesToggle,
+  revisionCount = 0,
+  onRevisions,
+  reviewEntries = EMPTY_REVIEW,
+  activeReviewIndex = -1,
+  onRevisionSelect,
+  onRevisionRanges,
 }: AiPanelProps) {
   const { t, lang } = useI18n()
   // Panel chrome follows the UI language; message text follows its own content (dir=auto below)
   const isRtl = lang === 'ar' || lang === 'he'
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
+  /** messages queued while a reply runs; the pump re-runs them through runWith on settle */
+  const msgQueue = useChatRunQueue<{
+    attachments: AttachmentMeta[]
+    scope: AiScopeQuoteData | null
+  }>({
+    busy,
+    submit: (text, meta) => {
+      const loop = loopRef.current
+      if (!loop || loop.busy || pendingSendRef.current) return false
+      runWith(text, text, meta.attachments, meta.scope)
+      return true
+    },
+  })
   /** Wall-clock start of the current run, drives the elapsed badge */
   const runStartedAtRef = useRef(0)
+  /** the same start as render state: the running work-session row counts up from it */
+  const [workSince, setWorkSince] = useState<number | null>(null)
   /** a send waiting on a phased open's tail; Stop / New chat abort it before it runs */
   const pendingSendRef = useRef<{ aborted: boolean } | null>(null)
+  // snapshot of the starred files feeding the knowledge-base skill; refreshed
+  // on mount and before each send so a freshly starred file is answerable
+  const kbFilesRef = useRef<KbFileInfo[]>([])
+  const refreshKbFiles = (): Promise<void> => {
+    if (typeof window.desktop?.kbList !== 'function') return Promise.resolve()
+    return window.desktop
+      .kbList()
+      .then((files) => {
+        kbFilesRef.current = files
+      })
+      .catch(() => undefined)
+  }
   const [chat, setChat] = useState<ChatEntry[]>([])
   /** a streamed write stopped early: the draft stays in the document until the user keeps or discards it */
   const [activePartial, setActivePartial] = useState<{ blocks: number } | null>(null)
@@ -360,11 +430,25 @@ export function AiPanel({
   const writerEpochRef = useRef(0)
   /** Past conversation restored from JSONL (read-only transcript, not fed to the model) */
   const [historicChat, setHistoricChat] = useState<ChatEntry[]>([])
-  const [trackChanges, setTrackChanges] = useState(
-    () => localStorage.getItem(TRACK_CHANGES_KEY) === '1',
-  )
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
+  const [revisionListOpen, setRevisionListOpen] = useState(false)
+  // the list shows changes, not recorded revisions: a rewrite's deleted and
+  // inserted text are one row (see review-groups)
+  const reviewGroups = useMemo(
+    () =>
+      editor && reviewEntries.length
+        ? groupReviewEntries(editor.state.doc, reviewEntries)
+        : EMPTY_GROUPS,
+    [editor, reviewEntries],
+  )
+  // while a reply is still editing the document nothing can be resolved:
+  // accepting a deletion removes its paragraphs, and the reply's next edit
+  // would land on block numbers it read before they went. Looking is free —
+  // the list opens and its rows still go to their change
+  const reviewLocked = trackChangesLocked || busy
+  const revisionListShown = revisionListOpen && reviewGroups.length > 0
   const [attachments, setAttachments] = useState<AttachmentMeta[]>([])
+  const [attachedSkills, setAttachedSkills] = useState<string[]>([])
   const [attachNotice, setAttachNotice] = useState<string | null>(null)
   /** data-URL previews for image attachments, keyed by path (Genspark composer thumbnails) */
   const [attachmentPreviews, setAttachmentPreviews] = useState<Record<string, string>>({})
@@ -374,6 +458,27 @@ export function AiPanel({
       files skill must keep reading them mid-run and in follow-up turns. Deduped by path
       against the live composer list. */
   const sentAttachmentsRef = useRef<AttachmentMeta[]>([])
+  useEffect(() => {
+    void refreshKbFiles()
+  }, [])
+
+  // A browser-approved Genspark login landed (from this panel's sign-in button
+  // or any other surface): confirm it where the user is and retire the inline
+  // sign-in buttons — nothing else in an editor view changes visibly on login.
+  useEffect(
+    () =>
+      window.desktop?.onGskLoginLanded?.(() => {
+        gskLoggedInRef.current = true
+        setChat((prev) =>
+          prev.some((e) => e.loginRequired)
+            ? prev.map((e) => (e.loginRequired ? { ...e, loginRequired: false } : e))
+            : prev,
+        )
+        showToast(tModule('aiGskLoginOk'), 'success')
+      }),
+    [],
+  )
+
   useEffect(() => {
     // previews cover the composer plus every image echoed on a sent/history message
     // (history chips re-read the file by its stored path; a deleted file keeps the placeholder)
@@ -428,8 +533,8 @@ export function AiPanel({
   // preferred = the user's chosen width (the only value persisted); panelWidth =
   // what fits the current window. Deriving the display width from the preference
   // means a transiently small window never permanently shrinks the panel.
-  const preferredWidthRef = useRef(loadPanelWidth())
-  const [panelWidth, setPanelWidth] = useState(() => clampPanelWidth(preferredWidthRef.current))
+  const preferredWidthRef = useRef(loadAiPanelWidth(PANEL_WIDTH_KEY) ?? AI_PANEL_WIDTH_DEFAULT)
+  const [panelWidth, setPanelWidth] = useState(() => clampAiPanelWidth(preferredWidthRef.current))
   const [resizing, setResizing] = useState(false)
   const asideRef = useRef<HTMLElement>(null)
 
@@ -444,7 +549,7 @@ export function AiPanel({
   // Re-derive the display width on window resize (max is 60% of the window);
   // growing the window back restores the preferred width
   useEffect(() => {
-    const onResize = () => setPanelWidth(clampPanelWidth(preferredWidthRef.current))
+    const onResize = () => setPanelWidth(clampAiPanelWidth(preferredWidthRef.current))
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
@@ -499,6 +604,8 @@ export function AiPanel({
   numIdFallbackRef.current = numIdFallback
   const attachmentsRef = useRef(attachments)
   attachmentsRef.current = attachments
+  const attachedSkillsRef = useRef(attachedSkills)
+  attachedSkillsRef.current = attachedSkills
   /** attachments consumed by the most recent send — retry resends the same set */
   const lastAttachmentsRef = useRef<AttachmentMeta[]>([])
   /** the scope quote of the last send, so a retry reuses it instead of re-reading the live selection */
@@ -512,6 +619,12 @@ export function AiPanel({
   }
   const trackChangesRef = useRef(trackChanges)
   trackChangesRef.current = trackChanges
+  /** "Selection only" (genoffice#3161): off by default; a send with a selection then carries only that selection */
+  const [selectionOnly, setSelectionOnly] = useState(false)
+  const selectionOnlyRef = useRef(selectionOnly)
+  selectionOnlyRef.current = selectionOnly
+  /** the run about to start is limited to the selection; read by the docs skill as its context is built */
+  const scopedRunRef = useRef(false)
   const commentsAccessRef = useRef(commentsAccess)
   commentsAccessRef.current = commentsAccess
   const hfAccessRef = useRef(hfAccess)
@@ -546,6 +659,13 @@ export function AiPanel({
   /** document state before the run's first edit — attached to the turn's final
       segment at run end (mid-turn segments never show the action toolbar) */
   const runSnapshotRef = useRef<PmNode | null>(null)
+  /** the last roll-back while it can still be undone: the document it replaced (as content to
+      put back, and as the node to recognize) and the one it left */
+  const rollbackUndoRef = useRef<{
+    before: PmNode
+    beforeDoc: Editor['state']['doc']
+    afterDoc: Editor['state']['doc']
+  } | null>(null)
   /** last sent instruction, for one-click retry */
   const lastInstructionRef = useRef('')
   /** Tool activity of the whole run (with args/output, accumulated across turns) — for full
@@ -553,6 +673,10 @@ export function AiPanel({
   const runToolsRef = useRef<
     Array<{ name: string; summary: string; isError?: boolean; input?: string; output?: string }>
   >([])
+  /** tokens billed so far in the in-flight run (summed across turns; usage chips read it live) */
+  const runUsageRef = useRef<AiTokenUsageView | undefined>(undefined)
+  /** tokens billed across the panel's session (the composer chip) */
+  const [sessionUsage, setSessionUsage] = useState<AiTokenUsageView | undefined>(undefined)
 
   // ── Chat-history persistence ────────────────────────────────────────────
   useEffect(() => {
@@ -661,7 +785,8 @@ export function AiPanel({
       const last = next[next.length - 1]
       if (!last || last.role !== 'assistant') return prev
       next[next.length - 1] = { ...last, ...(typeof patch === 'function' ? patch(last) : patch) }
-      return next
+      // bounded: this is where a finished run's full-document snapshot lands
+      return boundChatHistory(next)
     })
   }
 
@@ -690,7 +815,9 @@ export function AiPanel({
       const blocks = countFragmentBlocks(latest)
       patchLastAssistant((last) => ({
         tools: last.tools?.map((tl) =>
-          tl.running ? { ...tl, summary: tModule('aiWritingDocument', { blocks }) } : tl,
+          tl.running
+            ? { ...tl, summary: tModule('aiWritingDocument', { blocks }), live: true }
+            : tl,
         ),
       }))
     }
@@ -751,11 +878,24 @@ export function AiPanel({
     loopRef.current = new AgentLoop<PmNode>({
       transport: transportRef.current,
       systemSuffix: aiLangDirective,
-      skill: composeSkills('docs+files', '', [
+      skill: composeSkills('docs+files+skills', '', [
+        // the reader's starred files; empty while the user stars nothing —
+        // buildContext then returns '' and the skill stays out of the way.
+        // Mounted only when the bridge carries the kb channel at all: a test
+        // mock or an older preload must not grow tools that cannot execute.
+        ...(typeof window.desktop?.kbList === 'function'
+          ? [
+              createKnowledgeBaseSkill({
+                listFiles: () => kbFilesRef.current,
+                search: (query, limit) => window.desktop.kbSearch({ q: query, limit }),
+                read: (path, offset) => window.desktop.kbRead(path, offset),
+              }),
+            ]
+          : []),
         createDocsSkill(
           () => editorRef.current,
           numIds,
-          () => (trackChangesRef.current ? { author: AI_REVISION_AUTHOR } : undefined),
+          () => (trackChangesRef.current ? { author: aiRevisionAuthor() } : undefined),
           () => commentsAccessRef.current,
           () => hfAccessRef.current,
           () => imageGenerationAvailable(settingsRef.current, gskLoggedInRef.current),
@@ -766,8 +906,10 @@ export function AiPanel({
           () => docExtrasRef.current,
           () => notesAccessRef.current,
           () => mediaAnalysisAvailable(settingsRef.current, gskLoggedInRef.current),
+          () => scopedRunRef.current,
         ),
         createFilesSkill(availableAttachments),
+        createSkillsSkill(),
       ]),
       captureSnapshot: () => editorRef.current.getJSON() as PmNode,
       events: {
@@ -789,6 +931,9 @@ export function AiPanel({
             // tracking on: revisions stay pending, handled in the Review tab
             if (!trackChangesRef.current) clearAiHighlights(true)
           }
+          // mind maps ride the UI-only display side channel onto the message
+          const display = execution.display
+          const mindmap = display?.kind === 'mindmap' ? display.tree : undefined
           runToolsRef.current.push({
             name: call.name,
             summary: execution.summary,
@@ -814,12 +959,20 @@ export function AiPanel({
                     : undefined,
                 },
               ],
+              ...(mindmap ? { mindmap } : {}),
             }
           })
         },
         onTurnEnd: () => {
           patchLastAssistant({ streaming: false })
-          setChat((prev) => [...prev, { role: 'assistant', text: '', streaming: true }])
+          setChat((prev) =>
+            boundChatHistory([...prev, { role: 'assistant', text: '', streaming: true }]),
+          )
+        },
+        onUsage: (usage) => {
+          runUsageRef.current = addTokenUsage(runUsageRef.current, usage)
+          setSessionUsage((prev) => addTokenUsage(prev, usage))
+          patchLastAssistant({ usage: runUsageRef.current })
         },
         onDone: ({ text, cancelled, turnLimit, truncated }) => {
           // module-level t: the loop instance is created only once; the component's t goes stale with the first-render closure
@@ -860,14 +1013,17 @@ export function AiPanel({
                 snapshot: runSnapshotRef.current ?? undefined,
               }
             }
-            return next
+            return boundChatHistory(next)
           })
           // Signed-out failures get an inline sign-in button; detected via
-          // gsk status rather than matching the localized error text
+          // gsk status rather than matching the localized error text — but only
+          // when Genspark is the provider: a BYOK user's error (e.g. their own
+          // provider's rate limit) must not advertise a Genspark sign-in (genoffice#1948)
           void window.desktop
             .aiGskStatus()
             .then((status) => {
               if (status.loggedIn) return
+              if ((settingsRef.current?.provider ?? 'genspark') !== 'genspark') return
               setChat((prev) => {
                 const next = [...prev]
                 const last = next.at(-1)
@@ -886,6 +1042,16 @@ export function AiPanel({
 
   useEffect(() => {
     if (!preset) return
+    // into the composer first, so the run consumes them like picked files; by path, safe when the effect runs twice
+    if (preset.attachments?.length) {
+      const seen = new Set(attachmentsRef.current.map((a) => a.path))
+      const merged = [
+        ...attachmentsRef.current,
+        ...preset.attachments.filter((a) => !seen.has(a.path)),
+      ]
+      attachmentsRef.current = merged
+      setAttachments(merged)
+    }
     if (preset.autoRun) runWith(preset.text)
     else {
       setInput(preset.text)
@@ -908,11 +1074,27 @@ export function AiPanel({
     }
   }, [editor])
 
+  // A roll-back stays undoable from its reply until the document changes again. Undo in the
+  // editor takes the roll-back back as well, so the reply follows that; any other change
+  // retires the offer.
+  useEffect(() => {
+    const onDocChange = () => {
+      const pending = rollbackUndoRef.current
+      if (!pending) return
+      const doc = editor.state.doc
+      if (doc.eq(pending.afterDoc)) return
+      rollbackUndoRef.current = null
+      const undone = doc.eq(pending.beforeDoc)
+      setChat((prev) => (undone ? unmarkRolledBack(prev) : settleRolledBack(prev)))
+    }
+    editor.on('update', onDocChange)
+    return () => {
+      editor.off('update', onDocChange)
+    }
+  }, [editor])
+
   // scope chip data, recomputed per render (the scope tick above keeps it fresh)
-  const liveSelection = editor.state.selection
-  const selectionText = liveSelection.empty
-    ? ''
-    : editor.state.doc.textBetween(liveSelection.from, liveSelection.to, '\n', ' ').trim()
+  const selectionText = scopeSelectionText(editor)
   const hasScopeSelection = selectionText.length > 0
 
   /** the × on the scope chip: collapse the selection so the run targets the whole document */
@@ -923,10 +1105,13 @@ export function AiPanel({
   const selectionScopeQuote = (): AiScopeQuoteData | undefined => {
     const { from, to, empty } = editor.state.selection
     if (empty) return undefined
-    const text = editor.state.doc.textBetween(from, to, ' ', ' ').replace(/\s+/g, ' ').trim()
+    const text = redactTextBetween(redactableDoc(editor), from, to, ' ').replace(/\s+/g, ' ').trim()
     if (!text) return undefined
+    const words = countWords(text)
     return {
-      label: t('aiScopeSelection', { words: countWords(text) }),
+      label: selectionOnlyRef.current
+        ? t('aiScopeOnlyQuote', { words })
+        : t('aiScopeSelection', { words }),
       text: text.length > SCOPE_TEXT_MAX ? `${text.slice(0, SCOPE_TEXT_MAX)}…` : text,
     }
   }
@@ -951,22 +1136,16 @@ export function AiPanel({
       if (index !== null) navigateToBlock(editorRef.current, index)
     },
   }
+  // [name](filenav:///abs/path) citations open the cited file in its own app
+  const fileNav = createFileNav((path, page) => {
+    void window.desktop.openSourcePath(path, page !== undefined ? { page } : undefined)
+  })
 
-  // follow the stream, but stop yanking once the user scrolls up to read;
   // `open` dep: re-expanding lands on messages streamed while collapsed
-  useEffect(() => {
-    if (stickToBottomRef.current) {
-      logRef.current?.scrollTo({ top: logRef.current.scrollHeight })
-    }
-  }, [chat, open])
+  // a sent query rests at the top of the stream; the reply follows unless the reader scrolls up
+  const onLogScroll = useAiStreamScroll(logRef, stickToBottomRef, [chat, open])
 
-  const onLogScroll = () => {
-    const el = logRef.current
-    if (!el) return
-    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48
-  }
-
-  const run = () => runWith(input.trim())
+  const run = () => runWith(input.trim(), input.trim(), undefined, undefined, true)
 
   /** Image attachments are read as base64 and go multimodal with this user message (≤5MB per image, max 20) */
   const MAX_IMAGES_PER_MESSAGE = 20
@@ -998,6 +1177,8 @@ export function AiPanel({
     attachmentsOverride?: AttachmentMeta[],
     /** null = a retry that had no scope; undefined = capture the live selection */
     retryScope?: AiScopeQuoteData | null,
+    /** only the composer's own send takes the attached skills along */
+    attachSkills = false,
   ) => {
     const loop = loopRef.current
     if (!instruction || !loop || loop.busy || pendingSendRef.current) return
@@ -1014,6 +1195,9 @@ export function AiPanel({
       setAttachments([])
     }
     lastAttachmentsRef.current = sentAtts
+    // skills ride with this one message only: the chips clear like attachments do
+    const sentSkills = attachSkills ? attachedSkillsRef.current : []
+    if (sentSkills.length > 0) setAttachedSkills([])
     // the queue batch and the continue action carry their own display text: no selection quote
     const scope =
       retryScope !== undefined
@@ -1028,18 +1212,23 @@ export function AiPanel({
     lastInstructionRef.current = instruction
     runToolsRef.current = []
     runSnapshotRef.current = null
+    runUsageRef.current = undefined
     stickToBottomRef.current = true
-    setChat((prev) => [
-      ...prev,
-      {
-        role: 'user',
-        text: displayInstruction,
-        ...(sentAtts.length > 0 ? { attachments: sentAtts } : {}),
-        ...(scope ? { scope } : {}),
-      },
-      { role: 'assistant', text: '', streaming: true },
-    ])
+    setChat((prev) =>
+      boundChatHistory([
+        ...prev,
+        {
+          role: 'user',
+          text: displayInstruction,
+          ...(sentAtts.length > 0 ? { attachments: sentAtts } : {}),
+          ...(sentSkills.length > 0 ? { skills: sentSkills } : {}),
+          ...(scope ? { scope } : {}),
+        },
+        { role: 'assistant', text: '', streaming: true },
+      ]),
+    )
     runStartedAtRef.current = Date.now()
+    setWorkSince(runStartedAtRef.current)
     setBusy(true)
     // claimed before the async image read so Stop / New chat can flag this send at any point
     const generation = currentDocGeneration()
@@ -1055,7 +1244,7 @@ export function AiPanel({
       })
       // a phased open still streaming its tail: the context must describe the whole document
       .then(async (images) => {
-        await waitForFullContent()
+        await Promise.all([waitForFullContent(), refreshKbFiles()])
         // a newer send (after New chat) owns the panel now: leave its state alone
         if (pendingSendRef.current !== pending) return
         pendingSendRef.current = null
@@ -1070,11 +1259,43 @@ export function AiPanel({
           setBusy(false)
           return
         }
-        return loop.run(instruction, images)
+        const body = await withSkillBodies(instruction, sentSkills)
+        // decided in the same tick the skill builds its context, from the same selection.
+        // Only a selection the scope chip shows (one with text) scopes the run.
+        const scopedRun =
+          selectionOnlyRef.current && scopeSelectionText(editorRef.current).length > 0
+        scopedRunRef.current = scopedRun
+        return loop.run(body, images, scopedRun ? { isolated: true } : undefined)
       })
   }
 
+  /** the attached skills' full text in front of the request; a skill that vanished is skipped */
+  const withSkillBodies = async (instruction: string, names: readonly string[]) => {
+    if (names.length === 0) return instruction
+    const bodies = await Promise.all(
+      names.map(async (name) => {
+        try {
+          return { name, body: await window.desktop.skillText(name) }
+        } catch {
+          return null
+        }
+      }),
+    )
+    return withAttachedSkills(
+      instruction,
+      bodies.filter((b): b is { name: string; body: string } => b !== null),
+    )
+  }
+
+  const listSkillsForMenu = async () =>
+    (await window.desktop.skillsList()).map(({ name, description }) => ({ name, description }))
+  const toggleSkill = (name: string) =>
+    setAttachedSkills((prev) =>
+      prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name],
+    )
+
   const cancel = () => {
+    msgQueue.hold()
     if (pendingSendRef.current) pendingSendRef.current.aborted = true
     loopRef.current?.cancel()
   }
@@ -1106,7 +1327,27 @@ export function AiPanel({
 
   const continueRun = () => runWith(DOCS_CONTINUE_INSTRUCTION, t('aiContinue'))
 
+  /** Enter while a reply runs: the draft joins the queue above the composer */
+  const enqueueDraft = () => {
+    const text = input.trim()
+    if (!text) return
+    // snapshot + consume the composer attachments exactly like a send does: the
+    // queued message owns them, and pump time hands them to runWith as an override
+    const attachments = attachmentsRef.current
+    if (attachments.length > 0) {
+      const seen = new Set(sentAttachmentsRef.current.map((a) => a.path))
+      sentAttachmentsRef.current = [
+        ...sentAttachmentsRef.current,
+        ...attachments.filter((a) => !seen.has(a.path)),
+      ]
+      setAttachments([])
+    }
+    msgQueue.enqueue(text, { attachments, scope: selectionScopeQuote() ?? null })
+    setInput('')
+  }
+
   const newChat = () => {
+    msgQueue.clear()
     if (pendingSendRef.current) {
       pendingSendRef.current.aborted = true
       pendingSendRef.current = null
@@ -1114,6 +1355,7 @@ export function AiPanel({
     abandonWriter()
     loopRef.current?.reset()
     setBusy(false)
+    rollbackUndoRef.current = null
     setChat([])
     // Restored history is painted above the live turn: without this the
     // previous conversation survives "New chat" on screen (#195).
@@ -1122,6 +1364,7 @@ export function AiPanel({
     // file context (availableAttachments merges sent + live). The typed
     // draft itself is kept — only staged files are dropped.
     setAttachments([])
+    setAttachedSkills([])
     setAttachNotice(null)
     sentAttachmentsRef.current = []
     inputRef.current?.focus()
@@ -1177,30 +1420,40 @@ export function AiPanel({
   const removeAttachment = (path: string) =>
     setAttachments((prev) => prev.filter((a) => a.path !== path))
 
-  const acceptChanges = () => {
-    applyRevisionsBy(editorRef.current, AI_REVISION_AUTHOR, 'accept')
-    clearAiHighlights()
-  }
-
   const toggleTrackChanges = () => {
-    const next = !trackChanges
-    setTrackChanges(next)
-    localStorage.setItem(TRACK_CHANGES_KEY, next ? '1' : '0')
-    // switching off keeps nothing pending: accept whatever is still highlighted
-    if (!next) acceptChanges()
+    if (trackChangesLocked) return
+    onTrackChangesToggle?.()
   }
 
-  const rollback = (entryIdx: number, snapshot: PmNode) => {
+  /** Replace the whole document with a kept copy, as loading one does */
+  const putDocument = (content: PmNode) => {
     editor
       .chain()
       .setMeta(TABLE_TRAILING_SKIP, true)
-      .setContent(snapshot as never)
+      .setMeta(PERM_REGIONS_LOAD, true)
+      .setMeta(SECTION_GUARD_PASS, true)
+      .setContent(content as never)
       .run()
-    // The document rewound to before this turn, so this and every later
-    // rollback point now describe discarded futures
-    setChat((prev) =>
-      prev.map((e, i) => (i >= entryIdx && e.snapshot ? { ...e, snapshot: undefined } : e)),
-    )
+  }
+
+  const rollback = (entryIdx: number, snapshot: PmNode) => {
+    // an earlier roll-back can no longer be undone: this one starts from the document as it is
+    rollbackUndoRef.current = null
+    const before = editor.getJSON() as PmNode
+    const beforeDoc = editor.state.doc
+    putDocument(snapshot)
+    rollbackUndoRef.current = { before, beforeDoc, afterDoc: editor.state.doc }
+    // The document rewound to before this turn: this reply and every later one say so
+    setChat((prev) => markRolledBack(prev, entryIdx))
+  }
+
+  /** Put back the document the last roll-back replaced */
+  const undoRollback = () => {
+    const pending = rollbackUndoRef.current
+    if (busy || !pending) return
+    rollbackUndoRef.current = null
+    putDocument(pending.before)
+    setChat((prev) => unmarkRolledBack(prev))
   }
 
   const resizeCleanupRef = useRef<(() => void) | null>(null)
@@ -1214,7 +1467,7 @@ export function AiPanel({
     document.body.style.cursor = 'col-resize'
     document.body.style.userSelect = 'none'
     const onMove = (ev: PointerEvent) => {
-      const w = clampPanelWidth(aiPanelWidthAtPointer(ev.clientX))
+      const w = clampAiPanelWidth(aiPanelWidthAtPointer(ev.clientX))
       preferredWidthRef.current = w
       setPanelWidth(w)
     }
@@ -1230,7 +1483,7 @@ export function AiPanel({
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
       setResizing(false)
-      localStorage.setItem(PANEL_WIDTH_KEY, String(Math.round(preferredWidthRef.current)))
+      saveAiPanelWidth(PANEL_WIDTH_KEY, preferredWidthRef.current)
     }
     resizeCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
@@ -1243,6 +1496,8 @@ export function AiPanel({
 
   // collapsed: rail only — after all hooks, so the instance and its state survive
   if (!open) {
+    // the sidebar setting is off: nothing to show until an explicit AI action opens the panel
+    if (hideRail) return null
     return (
       <button
         className="ai-rail"
@@ -1255,12 +1510,16 @@ export function AiPanel({
     )
   }
 
+  // which assistant rounds share one work-session row (cheap: one pass over the bounded transcript)
+  const workPlan = planWorkSessions(chat)
+
   return (
-    <aside
+    <GensparkPanel
       ref={asideRef}
+      title={t('aiPanelTitle')}
       style={{ width: '100%' }}
       dir={isRtl ? 'rtl' : undefined}
-      className={`ai-panel${dragOver ? ' ai-panel-dragover' : ''}${resizing ? ' ai-panel-resizing' : ''}`}
+      className={`${dragOver ? 'ai-panel-dragover' : ''}${resizing ? ' ai-panel-resizing' : ''}`}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault()
@@ -1272,24 +1531,17 @@ export function AiPanel({
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false)
       }}
       onDrop={onDrop}
-    >
-      <div
-        className="ai-panel-resizer"
-        onPointerDown={startResize}
-        role="separator"
-        aria-orientation="vertical"
-        aria-label={t('aiPanelTitle')}
-      />
-      <div className="ai-panel-header">
-        <span className="ai-panel-title">
-          <GensparkMark size={22} />
-          {t('aiPanelTitle')}
-        </span>
-        <div className="ai-panel-header-actions">
-          <AiPanelSideButton
-            lang={lang}
-            onMove={(side) => window.desktop.setAiPanelPrefs({ side })}
-          />
+      leading={
+        <div
+          className="ai-panel-resizer"
+          onPointerDown={startResize}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t('aiPanelTitle')}
+        />
+      }
+      actions={
+        <>
           {(chat.length > 0 || historicChat.length > 0) && (
             <button
               className="ai-header-btn"
@@ -1297,7 +1549,7 @@ export function AiPanel({
               data-tip={t('aiNewChatTitle')}
               aria-label={t('aiNewChatTitle')}
             >
-              <IconNewChat size={16} />
+              <IconNewChat size={15} />
             </button>
           )}
           {onCollapse && (
@@ -1310,10 +1562,10 @@ export function AiPanel({
               <IconSidebarCollapse size={15} />
             </button>
           )}
-        </div>
-      </div>
-
-      <div ref={logRef} className="ai-chat" onScroll={onLogScroll}>
+        </>
+      }
+    >
+      <GensparkChat ref={logRef} onScroll={onLogScroll}>
         {/* past conversation (read-only transcript, not fed to the model), shown continuously with the current turn */}
         {historicChat.length > 0 && (
           <>
@@ -1323,10 +1575,21 @@ export function AiPanel({
                 {entry.role === 'user' && entry.attachments && entry.attachments.length > 0 && (
                   <SentAttachments atts={entry.attachments} previews={attachmentPreviews} />
                 )}
-                {entry.tools && entry.tools.length > 0 && <ToolChipList tools={entry.tools} />}
+                {entry.role === 'user' && entry.skills && (
+                  <AiSkillChips lang={lang} names={entry.skills} />
+                )}
+                {entry.tools && entry.tools.length > 0 && (
+                  <AiWorkSession
+                    steps={entry.tools}
+                    running={false}
+                    since={null}
+                    workingLabel={t('aiGroupWorking')}
+                    doneLabel={t('aiWorkedSteps', { n: entry.tools.length })}
+                  />
+                )}
                 {entry.text && (
                   <div dir="auto">
-                    <Markdown text={entry.text} nav={docNav} />
+                    <Markdown text={entry.text} navs={[docNav, fileNav]} />
                   </div>
                 )}
               </div>
@@ -1335,41 +1598,24 @@ export function AiPanel({
           </>
         )}
         {chat.length === 0 && historicChat.length === 0 && (
-          <div className="ai-chat-empty">
-            <div className="ai-chat-empty-title">
-              {t(docEmpty ? 'aiEmptyDraftTitle' : 'aiEmptyTitle')}
-            </div>
-            <div className="ai-chat-empty-body">
-              {t(docEmpty ? 'aiEmptyDraftBody1' : 'aiEmptyBody1')}
-              <br />
-              {t(docEmpty ? 'aiEmptyDraftBody2' : 'aiEmptyBody2')}
-            </div>
-            <div className="ai-starter-list">
-              {(docEmpty ? DRAFT_STARTER_PROMPTS : EDIT_STARTER_PROMPTS).map((p) => (
-                <button
-                  key={p}
-                  className="ai-starter"
-                  onClick={() => {
-                    setInput(t(p))
-                    inputRef.current?.focus()
-                  }}
-                >
-                  {t(p)}
-                </button>
-              ))}
-            </div>
-          </div>
+          <GensparkEmptyState
+            title={t(docEmpty ? 'aiEmptyDraftTitle' : 'aiEmptyTitle')}
+            body={
+              <>
+                {t(docEmpty ? 'aiEmptyDraftBody1' : 'aiEmptyBody1')}{' '}
+                {t(docEmpty ? 'aiEmptyDraftBody2' : 'aiEmptyBody2')}
+              </>
+            }
+            prompts={(docEmpty ? DRAFT_STARTER_PROMPTS : EDIT_STARTER_PROMPTS).map((p) => ({
+              label: t(p),
+              onSelect: () => {
+                setInput(t(p))
+                inputRef.current?.focus()
+              },
+            }))}
+          />
         )}
         {chat.map((entry, i) => {
-          if (
-            entry.role === 'assistant' &&
-            !entry.text &&
-            !entry.streaming &&
-            !entry.error &&
-            !entry.tools?.length
-          ) {
-            return null
-          }
           const isLast = i === chat.length - 1
           // Action row appears once per completed reply: on the turn's final segment only
           // (mid-turn segments have a following assistant entry; the live turn ends when !busy)
@@ -1380,7 +1626,36 @@ export function AiPanel({
             !entry.streaming &&
             turnEnded &&
             // edits-only turns have no text but still carry the rollback point
-            !!(entry.text || entry.error || entry.snapshot)
+            !!(entry.text || entry.error || entry.snapshot || entry.rolledBack)
+          // Rounds with no prose between them share one work session, drawn by the first
+          const sessionSpan = workPlan.owners.get(i)
+          const inSession = sessionSpan !== undefined || workPlan.absorbed.has(i)
+          const sessionSteps = sessionSpan?.flatMap((j) => chat[j]?.tools ?? [])
+          // still working while the live turn's tail is part of this session (a step
+          // is running, or the model is deciding the next one)
+          const sessionRunning =
+            busy && sessionSpan !== undefined && sessionSpan.at(-1) === chat.length - 1
+          // the request's token total shows once, at the end of its reply's action row, after
+          // the run ends (earlier rounds only hold running subtotals of the same figure)
+          const showUsage = entry.role === 'assistant' && !!entry.usage && turnEnded
+          // the session row carries the running state for its rounds
+          const showTyping =
+            entry.role === 'assistant' && !entry.text && !!entry.streaming && !inSession
+          const showContinue = !!entry.turnLimit && isLast && !busy
+          if (
+            entry.role === 'assistant' &&
+            !entry.text &&
+            !entry.error &&
+            !sessionSteps &&
+            !showTyping &&
+            !showUsage &&
+            !showToolbar &&
+            !showContinue &&
+            !entry.mindmap &&
+            !entry.loginRequired
+          ) {
+            return null
+          }
           return (
             <div
               key={i}
@@ -1390,29 +1665,62 @@ export function AiPanel({
               {entry.role === 'user' && entry.attachments && entry.attachments.length > 0 && (
                 <SentAttachments atts={entry.attachments} previews={attachmentPreviews} />
               )}
-              {entry.role === 'assistant' && !entry.text && entry.streaming ? (
+              {entry.role === 'user' && entry.skills && (
+                <AiSkillChips lang={lang} names={entry.skills} />
+              )}
+              {showTyping ? (
                 <span className="ai-typing-row">
                   <AiTypingIndicator
-                    label={entry.tools?.length ? t('aiWorking') : t('aiThinking')}
+                    label={chat[i - 1]?.role === 'assistant' ? t('aiWorking') : t('aiThinking')}
                   />
                 </span>
               ) : entry.role === 'assistant' ? (
-                <div dir="auto">
-                  <Markdown text={entry.text} nav={docNav} />
-                </div>
+                entry.text && (
+                  <div dir="auto">
+                    <Markdown text={entry.text} navs={[docNav, fileNav]} />
+                  </div>
+                )
               ) : (
                 <span dir="auto">{entry.text}</span>
               )}
-              {entry.tools && entry.tools.length > 0 && <ToolChipList tools={entry.tools} />}
+              {sessionSteps && (
+                <AiWorkSession
+                  steps={sessionSteps}
+                  running={sessionRunning}
+                  since={sessionRunning ? workSince : null}
+                  workingLabel={t('aiGroupWorking')}
+                  doneLabel={t('aiWorkedSteps', {
+                    n: sessionSteps.filter((step) => !step.running).length,
+                  })}
+                />
+              )}
+              {entry.mindmap && (
+                <MindMapCard
+                  tree={entry.mindmap}
+                  onAsk={(label) => {
+                    setInput(t('aiMindMapAskPrompt', { label }))
+                    inputRef.current?.focus()
+                  }}
+                  onJumpBlock={(index) => navigateToBlock(editorRef.current, index)}
+                  onInsert={(svg, size) => {
+                    const editor = editorRef.current
+                    if (!editor || !entry.mindmap) return
+                    insertSvgAsPng(editor, svg, size, t('aiMindMapTitle')).catch((err: unknown) =>
+                      showToast(err instanceof Error ? err.message : String(err), 'error'),
+                    )
+                  }}
+                />
+              )}
               {entry.error && (
                 <div className="ai-msg-error">{t('aiErrorPrefix', { error: entry.error })}</div>
               )}
               {entry.loginRequired && (
-                <button className="ai-login-btn" onClick={() => void window.desktop.aiGskLogin()}>
+                <GensparkLoginButton onClick={() => void window.desktop.aiGskLogin()}>
                   {t('aiGskLoginBtn')}
-                </button>
+                </GensparkLoginButton>
               )}
-              {showToolbar && (
+              {/* reply footer: actions lead, the request's token total rests at the far end */}
+              {(showToolbar || showUsage) && (
                 <div className="ai-msg-toolbar">
                   {entry.text && (
                     <button
@@ -1435,7 +1743,13 @@ export function AiPanel({
                           <polyline points="20 6 9 17 4 12" />
                         </svg>
                       ) : (
-                        <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                        <svg
+                          className="ai-copy-glyph"
+                          width="18"
+                          height="18"
+                          viewBox="0 0 20 20"
+                          fill="none"
+                        >
                           <path
                             d="M14.6113 5.34253C16.0608 5.3428 17.2363 6.518 17.2363 7.96753V15.5066C17.2361 16.956 16.0607 18.1313 14.6113 18.1316H7.07227C5.62267 18.1316 4.44751 16.9561 4.44727 15.5066V7.96753C4.44732 6.51783 5.62255 5.34253 7.07227 5.34253H14.6113ZM7.07227 6.59253C6.31291 6.59253 5.69732 7.20819 5.69727 7.96753V15.5066C5.69751 16.2658 6.31302 16.8816 7.07227 16.8816H14.6113C15.3703 16.8813 15.9861 16.2656 15.9863 15.5066V7.96753C15.9863 7.20835 15.3705 6.5928 14.6113 6.59253H7.07227ZM10.0176 2.8689C10.3626 2.86905 10.6426 3.14882 10.6426 3.4939C10.6425 3.83888 10.3626 4.11874 10.0176 4.1189H4.59961C3.84022 4.1189 3.22461 4.73451 3.22461 5.4939V11.324C3.22433 11.6689 2.94461 11.949 2.59961 11.949C2.25461 11.949 1.97489 11.6689 1.97461 11.324V5.4939C1.97461 4.04415 3.14987 2.8689 4.59961 2.8689H10.0176Z"
                             fill="currentColor"
@@ -1444,46 +1758,51 @@ export function AiPanel({
                       )}
                     </button>
                   )}
-                  {isLast && !busy && lastInstructionRef.current && (
+                  {showToolbar && isLast && !busy && lastInstructionRef.current && (
                     <button
                       className="ai-msg-tool-btn"
                       onClick={retry}
                       aria-label={t('aiRegenerateTitle')}
                       data-tip={t('aiRegenerateTitle')}
                     >
-                      {/* 24-canvas glyph at 18px (near-full-bleed paths, sized for optical
-                          parity with the copy icon): stroke 1.5 paints 1.125px (1:16) */}
-                      <svg
-                        style={{ width: 18, height: 18 }}
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="1.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        aria-hidden
-                      >
-                        <path d="M3.68881 9.85339C4.1791 8.0054 5.28205 6.30704 6.9459 5.09101C10.8046 2.27085 16.2188 3.11279 19.0389 6.97147C19.7242 7.90904 20.1932 8.93842 20.4553 10.0001" />
-                        <path d="M2.00452 8.46411L2.87229 10.7059C2.96814 10.9535 3.24658 11.0765 3.4942 10.9807L5.73594 10.1129" />
-                        <path d="M20.3308 14.4908C19.8405 16.3388 18.7376 18.0372 17.0738 19.2532C13.215 22.0734 7.80083 21.2314 4.98071 17.3728C4.22167 16.3342 3.72792 15.183 3.48686 13.9999" />
-                        <path d="M22.0151 15.8801L21.1474 13.6384C21.0515 13.3908 20.7731 13.2677 20.5255 13.3636L18.2837 14.2314" />
-                      </svg>
+                      <GensparkRetryIcon />
                     </button>
                   )}
-                  {entry.snapshot && (
+                  {entry.rolledBack && !entry.rollbackUndo && (
+                    <>
+                      <span className="ai-rollback-sep" aria-hidden />
+                      <AiRolledBackNote label={t('aiRolledBack')} />
+                    </>
+                  )}
+                  {entry.rollbackUndo && (
+                    <>
+                      <span className="ai-rollback-sep" aria-hidden />
+                      <AiRollbackButton
+                        reapply
+                        label={t('aiRollbackUndo')}
+                        disabled={busy}
+                        onClick={undoRollback}
+                      />
+                    </>
+                  )}
+                  {entry.snapshot && !entry.rolledBack && (
                     <>
                       {/* hairline between reply actions (icons) and the document action (icon+label);
                           CSS shows it only when an icon button actually precedes it */}
                       <span className="ai-rollback-sep" aria-hidden />
-                      <RollbackButton
+                      <AiRollbackButton
+                        label={t('aiRollback')}
                         disabled={busy}
                         onClick={() => rollback(i, entry.snapshot!)}
                       />
                     </>
                   )}
+                  {showUsage && entry.usage && (
+                    <AiUsageChip usage={entry.usage} conversation={sessionUsage} lang={lang} />
+                  )}
                 </div>
               )}
-              {entry.turnLimit && isLast && !busy && (
+              {showContinue && (
                 <button className="ai-continue-btn" onClick={continueRun}>
                   {t('aiContinue')}
                 </button>
@@ -1491,7 +1810,7 @@ export function AiPanel({
             </div>
           )
         })}
-      </div>
+      </GensparkChat>
 
       <div className="ai-composer">
         {attachNotice && <div className="ai-attach-notice">{attachNotice}</div>}
@@ -1517,6 +1836,108 @@ export function AiPanel({
             </div>
           </div>
         )}
+        {revisionCount > 0 && (
+          <div className="ai-revision-bar" role="group" aria-label={t('aiRevisionBarTitle')}>
+            <button
+              type="button"
+              className={`ai-revision-count${revisionListShown ? ' open' : ''}`}
+              disabled={reviewGroups.length === 0}
+              aria-expanded={revisionListShown}
+              onClick={() => setRevisionListOpen((v) => !v)}
+            >
+              {/* the rows below are what is counted; with no list to show, the document's own count */}
+              {t('aiRevisionCount', { count: reviewGroups.length || revisionCount })}
+              {reviewGroups.length > 0 && <span className="ai-revision-chevron" aria-hidden />}
+            </button>
+            <button
+              type="button"
+              className="ai-queue-discard"
+              disabled={reviewLocked}
+              onClick={() => onRevisions?.('reject')}
+            >
+              {t('aiRevisionRejectAll')}
+            </button>
+            <button
+              type="button"
+              className="ai-queue-send"
+              disabled={reviewLocked}
+              onClick={() => onRevisions?.('accept')}
+            >
+              {t('aiRevisionAcceptAll')}
+            </button>
+            {revisionListShown && (
+              <div className="ai-revision-list">
+                {reviewGroups.map((g) => {
+                  const first = g.entries[0]!.rev
+                  const revs = g.entries.map((e) => e.rev)
+                  const active = g.entries.some((e) => e.index === activeReviewIndex)
+                  // going to a change selects all of it in the document, so where it
+                  // is and how much it covers show there, not only where it starts
+                  const span = first.story
+                    ? first
+                    : {
+                        ...first,
+                        from: Math.min(...revs.map((r) => r.from)),
+                        to: Math.max(...revs.map((r) => r.to)),
+                      }
+                  return (
+                    <div
+                      key={first.story?.id ?? `${first.from}-${first.kind}-${first.author}`}
+                      className={`ai-revision-row${active ? ' active' : ''}`}
+                      onClick={() => onRevisionSelect?.(span)}
+                    >
+                      {/* what the change is, then its text; a rewrite shows the text
+                          that goes over the text that comes; a change outside the
+                          body says where */}
+                      <span className="ai-revision-row-kind">
+                        {t(g.kind === 'single' ? KIND_LABEL[first.kind] : GROUP_KIND_LABEL[g.kind])}
+                      </span>
+                      <span className="ai-revision-row-main">
+                        {g.kind === 'replace' ? (
+                          <span className="ai-revision-row-pair">
+                            <del className="ai-revision-row-text">{g.text}</del>
+                            <ins className="ai-revision-row-text">{g.newText}</ins>
+                          </span>
+                        ) : (
+                          g.text && <span className="ai-revision-row-text">{g.text}</span>
+                        )}
+                        {first.story && (
+                          <span className="ai-revision-row-where">
+                            {t(STORY_LABEL[first.story.kind])}
+                          </span>
+                        )}
+                      </span>
+                      <div className="ai-revision-row-actions">
+                        <button
+                          type="button"
+                          className="ai-revision-reject"
+                          disabled={reviewLocked}
+                          onClick={(ev) => {
+                            ev.stopPropagation()
+                            onRevisionRanges?.('reject', revs)
+                          }}
+                        >
+                          {t('appRevReject')}
+                        </button>
+                        <button
+                          type="button"
+                          className="ai-revision-accept"
+                          disabled={reviewLocked}
+                          onClick={(ev) => {
+                            ev.stopPropagation()
+                            onRevisionRanges?.('accept', revs)
+                          }}
+                        >
+                          {t('appRevAccept')}
+                        </button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
         <EditQueueCard
           items={editQueue}
           editor={editor}
@@ -1527,10 +1948,25 @@ export function AiPanel({
           onSend={sendQueue}
           onFocus={(qid) => onQueueFocus?.(qid)}
         />
-        <AiComposer
+        <GensparkComposer
+          queueStrip={
+            <AiQueueStrip
+              items={msgQueue.queued}
+              labels={AI_QUEUE_LABELS[lang]}
+              onUpdate={msgQueue.update}
+              onRemove={msgQueue.remove}
+              onClear={msgQueue.clear}
+              paused={msgQueue.paused}
+              onTogglePause={msgQueue.togglePaused}
+              onMove={msgQueue.move}
+            />
+          }
+          onQueue={enqueueDraft}
+          queuePlaceholder={AI_QUEUE_LABELS[lang].queuePlaceholder}
           header={
-            (hasScopeSelection || attachments.length > 0) && (
+            (hasScopeSelection || attachments.length > 0 || attachedSkills.length > 0) && (
               <>
+                <AiSkillChips lang={lang} names={attachedSkills} onRemove={toggleSkill} />
                 {hasScopeSelection && (
                   <div className="ai-scope-row">
                     <span className="ai-scope-hint">
@@ -1558,6 +1994,15 @@ export function AiPanel({
                         </svg>
                       </button>
                     </span>
+                    <button
+                      type="button"
+                      className={`ai-track-btn ai-scope-only-btn${selectionOnly ? ' on' : ''}`}
+                      onClick={() => setSelectionOnly((v) => !v)}
+                      aria-pressed={selectionOnly}
+                      data-tip={t(selectionOnly ? 'aiScopeOnlyOnTitle' : 'aiScopeOnlyOffTitle')}
+                    >
+                      <span className="ai-track-label">{t('aiScopeOnly')}</span>
+                    </button>
                     {scopePreviewOpen && (
                       <div className="ai-scope-preview">
                         {selectionText.length > 400
@@ -1639,10 +2084,6 @@ export function AiPanel({
           hintIdleTitle={t('aiHintIdleTitle')}
           sendLabel={t('aiSend')}
           stopLabel={t('aiStop')}
-          iconOnly
-          sendIconEnabled={<img src={sendEnterOn} alt="" aria-hidden />}
-          sendIconDisabled={<img src={sendEnterOff} alt="" aria-hidden />}
-          stopIcon={<img src={sendStop} alt="" aria-hidden />}
           textareaRef={inputRef}
           onChange={setInput}
           onSend={run}
@@ -1650,186 +2091,31 @@ export function AiPanel({
           onPasteFiles={(files) => void onPasteFiles(files)}
           footerStart={
             <>
+              <AiSkillsMenu
+                lang={lang}
+                listSkills={listSkillsForMenu}
+                selected={attachedSkills}
+                onToggle={toggleSkill}
+                onAddFile={() => void pickAttachments()}
+                onManage={() => void window.desktop.openSkillsSettings?.()}
+              />
+              <AiModelPicker bridge={MODEL_BRIDGE} lang={lang} />
               <button
-                className="ai-attach-btn"
-                onClick={pickAttachments}
-                data-tip={t('aiAttachTitle')}
-                aria-label={t('aiAttachTitle')}
-              >
-                <img src={attachIcon} alt="" aria-hidden />
-              </button>
-              <button
+                type="button"
                 className={`ai-track-btn${trackChanges ? ' on' : ''}`}
                 onClick={toggleTrackChanges}
+                aria-pressed={trackChanges}
+                disabled={trackChangesLocked}
                 data-tip={trackChanges ? t('aiTrackOnTitle') : t('aiTrackOffTitle')}
               >
-                <span className="ai-track-dot" aria-hidden />
-                {t('aiTrackChanges')}
+                {/* 18px: draws about 14 x 15px, the size (and area) of the lined icons in Genspark's pills */}
+                <IconTrackChangesPill size={18} />
+                <span className="ai-track-label">{t('aiTrackChanges')}</span>
               </button>
             </>
           }
         />
       </div>
-    </aside>
-  )
-}
-
-/** Tool row list (unified with slides/sheets): dot + summary; expandable details when there's output; arrow shows on hover */
-/** Step-row status icons (timeline glyphs: 14px in a 20px slot, 1.6 stroke) */
-function StepIcon({ status }: { status: 'running' | 'done' | 'error' }) {
-  if (status === 'running') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <path d="M6.5 3.5h11M6.5 20.5h11M8 3.5v3.2c0 2.6 4 4.2 4 5.3 0 1.1 4 2.7 4 5.3v3.2M16 3.5v3.2c0 2.6-4 4.2-4 5.3 0 1.1-4 2.7-4 5.3v3.2" />
-      </svg>
-    )
-  }
-  if (status === 'error') {
-    return (
-      <svg
-        viewBox="0 0 24 24"
-        width="14"
-        height="14"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.6"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <circle cx="12" cy="12" r="9" />
-        <path d="m9.2 9.2 5.6 5.6M14.8 9.2l-5.6 5.6" />
-      </svg>
-    )
-  }
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      width="14"
-      height="14"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.6"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-    >
-      <circle cx="12" cy="12" r="9" />
-      <path d="m8.5 12.4 2.4 2.4 4.6-5" />
-    </svg>
-  )
-}
-
-/** Quiet roll-back action in the message toolbar: restores the document to before the run's edits */
-function RollbackButton({ disabled, onClick }: { disabled: boolean; onClick: () => void }) {
-  const { t: tr } = useI18n()
-  return (
-    <button type="button" className="ai-rollback-btn" disabled={disabled} onClick={onClick}>
-      {/* 24-canvas glyph at 18px (optical parity with the toolbar icons): stroke 1.5 paints 1.125px (1:16) */}
-      <svg
-        width="18"
-        height="18"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden
-      >
-        <path d="M5.91026 4L2.5 7.14791L5.91026 10.8205" />
-        <path d="M3.96154 7.41028H15.1636C18.5169 7.41028 21.3646 10.1484 21.4953 13.5C21.6334 17.0416 18.707 20.0769 15.1636 20.0769H6.88384" />
-      </svg>
-      {tr('aiRollback')}
-    </button>
-  )
-}
-
-/** Tool activity group: a single quiet summary row
- *  that auto-opens while tools run, auto-collapses into "Worked · N steps" when they finish,
- *  and a manual toggle that always wins. Rows inside are step rows with 1px connectors. */
-function ToolChipList({ tools }: { tools: ToolActivity[] }) {
-  const { t: tr } = useI18n()
-  const [expanded, setExpanded] = useState<Set<number>>(new Set())
-  const [userOpen, setUserOpen] = useState<boolean | null>(null)
-
-  const toggle = (j: number) => {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(j)) next.delete(j)
-      else next.add(j)
-      return next
-    })
-  }
-
-  const anyRunning = tools.some((tool) => tool.running)
-  const open = userOpen ?? anyRunning
-  const label = anyRunning ? tr('aiGroupWorking') : tr('aiWorkedSteps', { n: tools.length })
-
-  return (
-    <div className="ai-work-group">
-      <button
-        type="button"
-        className={`ai-work-group-summary${anyRunning ? ' running' : ''}`}
-        aria-expanded={open}
-        onClick={() => setUserOpen(!open)}
-      >
-        {anyRunning && !open && <span className="ai-tool-chip-spinner" aria-hidden />}
-        <span className="ai-work-group-label">{label}</span>
-        <span className={`ai-tool-chip-caret${open ? ' open' : ''}`} aria-hidden>
-          ›
-        </span>
-      </button>
-      <div className={`ai-work-group-body${open ? ' open' : ''}`}>
-        <div className="ai-work-group-body-inner">
-          {tools.map((tool, j) => {
-            const hasOutput = !tool.running && !!tool.output
-            const isOpen = expanded.has(j)
-            const stepStatus = tool.running ? 'running' : tool.isError ? 'error' : 'done'
-            return (
-              <div key={j} className="ai-step-row">
-                <span className={`ai-step-icon ${stepStatus}`} aria-hidden>
-                  <StepIcon status={stepStatus} />
-                </span>
-                <div className="ai-step-content">
-                  {hasOutput ? (
-                    <button
-                      type="button"
-                      className="ai-step-title clickable"
-                      data-tip={tool.name}
-                      aria-expanded={isOpen}
-                      onClick={() => toggle(j)}
-                    >
-                      {tool.summary}
-                    </button>
-                  ) : (
-                    <span className="ai-step-title" data-tip={tool.name}>
-                      {tool.summary}
-                    </span>
-                  )}
-                  {hasOutput && isOpen && (
-                    <div className="ai-step-detail">
-                      <div className="ai-tool-output">
-                        <div className="ai-tool-output-pre">{tool.output}</div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-    </div>
+    </GensparkPanel>
   )
 }

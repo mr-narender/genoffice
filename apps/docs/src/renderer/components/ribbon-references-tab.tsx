@@ -1,237 +1,20 @@
+import { RibbonGroup } from '@genoffice/ui/ribbon-group'
 import { useState } from 'react'
-import type { Editor } from '@tiptap/core'
-import type { ZoteroCommand } from '../../shared/ipc'
 import {
-  bibliographyLine,
+  CITATION_STYLES,
   citationText,
-  generateCaptionXml,
-  generateIndexFieldXml,
-  generateTocFieldXml,
-  type Block,
+  type CitationStyleId,
   type SourceInfo,
-  type TocEntry,
 } from '@genoffice/docx-engine'
 import { Dropdown } from '@genoffice/ui'
-import { PromptModal } from './PromptModal'
-import { collectHeadings } from '../editor/headings'
-import { t, useI18n, type StringKey } from '../i18n/locale'
-import {
-  IconBook,
-  IconCaption,
-  IconCaret,
-  IconCitation,
-  IconEndnote,
-  IconFootnote,
-  IconIndex,
-  IconRefresh,
-  IconToc,
-} from './icons'
+import { useI18n, type StringKey } from '../i18n/locale'
+import type { ActionCommandId } from '../../shared/commands'
+import { RbCommand, useRunCommand } from './ribbon-command'
+import { IconCaret } from './icons'
+import { WordIcon } from './word-icons'
 
 /** icon size for the big icon-over-label ribbon buttons (slides ribbon parity) */
-import { BIG, TabProps, toggleDropdown } from './ribbon-tabs'
-
-function collectTocEntries(editor: Editor): TocEntry[] {
-  return collectHeadings(editor.state.doc, editor.storage.listNumbering?.styles).map(
-    ({ level, text }) => ({ level, text }),
-  )
-}
-
-/** Heading entries + real page numbers (headingPages and collectTocEntries share document order) */
-function collectTocEntriesWithPages(
-  editor: Editor,
-  headingPages?: () => number[] | null,
-): TocEntry[] {
-  const entries = collectTocEntries(editor)
-  const pages = headingPages?.()
-  if (pages && pages.length === entries.length) {
-    return entries.map((e, i) => ({ ...e, pageNo: pages[i] }))
-  }
-  return entries
-}
-
-/** PM nodes for a freshly generated TOC field (one docProtected per line) */
-function tocFieldNodes(entries: TocEntry[]): Array<Record<string, unknown>> {
-  return generateTocFieldXml(entries).map((xml, i) => ({
-    type: 'docProtected',
-    attrs: {
-      docxIndex: null,
-      blockType: 'passthrough',
-      label: t('ribbonTocFieldLabel'),
-      genXml: xml,
-      fieldDisplay: {
-        kind: 'tocLine',
-        left: entries[i].text,
-        right: entries[i].pageNo !== undefined ? String(entries[i].pageNo) : '',
-        level: entries[i].level,
-      },
-    },
-  }))
-}
-
-const PAGE_BREAK_PARAGRAPH_XML = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
-
-/** OOXML of a top-level PM node: editor-generated fragment or original slice */
-function xmlOfNode(node: { attrs: Record<string, unknown> }, blocks: Block[]): string {
-  if (node.attrs.genXml) return String(node.attrs.genXml)
-  const idx = node.attrs.docxIndex
-  if (idx === null || idx === undefined) return ''
-  return blocks.find((b) => b.docxIndex === idx)?.originalXml ?? ''
-}
-
-/**
- * Find the TOC field region (field begin ... matching end, tracked by fldChar
- * depth across top-level blocks) and replace it with a regenerated dirty TOC
- * field built from the current headings.
- */
-function updateTocField(
-  editor: Editor,
-  blocks: Block[],
-  headingPages?: () => number[] | null,
-): void {
-  const entries = collectTocEntriesWithPages(editor, headingPages)
-  if (entries.length === 0) {
-    window.alert(t('ribbonTocNoHeadings'))
-    return
-  }
-
-  const doc = editor.state.doc
-  let from = -1
-  let to = -1
-  let keepPageBreak = false
-  let depth = 0
-  let found = false
-  doc.forEach((node, offset) => {
-    if (found) return
-    const xml = xmlOfNode(node as never, blocks)
-    if (from === -1) {
-      if (/<w:instrText[^>]*>\s*TOC[\s\\]/.test(xml)) {
-        from = offset
-        depth = 0
-      } else {
-        return
-      }
-    }
-    depth += (xml.match(/w:fldCharType="begin"/g) ?? []).length
-    depth -= (xml.match(/w:fldCharType="end"/g) ?? []).length
-    if (depth <= 0) {
-      to = offset + node.nodeSize
-      keepPageBreak = /<w:br\s[^>]*w:type="page"/.test(xml)
-      found = true
-    }
-  })
-
-  const nodes = tocFieldNodes(entries)
-  if (keepPageBreak) {
-    nodes.push({
-      type: 'docProtected',
-      attrs: {
-        docxIndex: null,
-        blockType: 'passthrough',
-        label: t('ribbonPageBreak'),
-        genXml: PAGE_BREAK_PARAGRAPH_XML,
-        fieldDisplay: { kind: 'pageBreak' },
-      },
-    })
-  }
-
-  if (from === -1 || !found) {
-    window.alert(t('ribbonTocNotFound'))
-    return
-  }
-  editor
-    .chain()
-    .focus()
-    .deleteRange({ from, to })
-    .insertContentAt(from, nodes as never)
-    .run()
-}
-
-const CAPTION_LABEL_KEYS = [
-  'ribbonCaptionFigure',
-  'ribbonCaptionTable',
-  'ribbonCaptionEquation',
-] as const
-
-/** Caption dialog: label + optional description, numbered by existing SEQ fields */
-function CaptionModal({
-  editor,
-  blocks,
-  onClose,
-}: {
-  editor: Editor
-  blocks: Block[]
-  onClose: () => void
-}) {
-  const { t } = useI18n()
-  const CAPTION_LABELS = CAPTION_LABEL_KEYS.map((k) => t(k))
-  const [label, setLabel] = useState<string>(() => t(CAPTION_LABEL_KEYS[0]))
-  const [text, setText] = useState('')
-
-  const nextNumber = (lbl: string): number => {
-    let count = 0
-    const re = new RegExp(`SEQ\\s+${lbl}[\\s\\\\]`)
-    editor.state.doc.forEach((node) => {
-      if (node.type.name !== 'docProtected') return
-      if (re.test(xmlOfNode(node as never, blocks))) count += 1
-    })
-    return count + 1
-  }
-
-  const insert = () => {
-    const number = nextNumber(label)
-    const xml = generateCaptionXml(label, number, text.trim())
-    const display = `${label} ${number}${text.trim() ? ` ${text.trim()}` : ''}`
-    editor
-      .chain()
-      .focus()
-      .insertContent({
-        type: 'docProtected',
-        attrs: {
-          docxIndex: null,
-          blockType: 'passthrough',
-          label: t('ribbonCaption'),
-          genXml: xml,
-          fieldDisplay: { kind: 'text', left: display },
-        },
-      } as never)
-      .run()
-    onClose()
-  }
-
-  return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal">
-        <h2>{t('ribbonCaptionInsertTitle')}</h2>
-        <label>
-          {t('ribbonCaptionLabel')}
-          <Dropdown
-            value={label}
-            ariaLabel={t('ribbonCaptionLabel')}
-            options={CAPTION_LABELS.map((l) => ({ value: l, label: l }))}
-            onPick={setLabel}
-          />
-        </label>
-        <label>
-          {t('ribbonCaption')}
-          <input
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            placeholder={t('ribbonCaptionPh', { label, n: nextNumber(label) })}
-            onKeyDown={(e) => e.key === 'Enter' && insert()}
-          />
-        </label>
-        <div className="modal-actions">
-          <button className="btn-ghost" onClick={onClose}>
-            {t('ribbonCancel')}
-          </button>
-          <button className="btn-primary" onClick={insert}>
-            {t('ribbonInsert')}
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
+import { TabProps, toggleDropdown } from './ribbon-tabs'
 
 const SOURCE_TYPES: Array<{ key: string; nameKey: StringKey }> = [
   { key: 'Book', nameKey: 'ribbonSourceBook' },
@@ -339,265 +122,94 @@ function SourceModal({
 }
 
 interface ReferencesTabProps extends TabProps {
-  blocks: Block[]
-  onInsertNote: (kind: 'footnote' | 'endnote') => void
   sources: SourceInfo[]
-  /** footnotes/endnotes hold Zotero citation fields the bridge cannot see yet */
-  zoteroNoteFields?: boolean
+  citationStyle: CitationStyleId | null
   onAddSource: (source: SourceInfo) => void
-  /** TOC page-number backfill: docHeadings in document order → real page numbers */
-  headingPages?: () => number[] | null
 }
 
 export function ReferencesTab({
-  editor,
   hasDoc,
-  blocks,
   dropdown,
   setDropdown,
-  onInsertNote,
   sources,
-  zoteroNoteFields,
+  citationStyle,
   onAddSource,
-  headingPages,
 }: ReferencesTabProps) {
   const { t } = useI18n()
-  const [captionOpen, setCaptionOpen] = useState(false)
   const [sourceOpen, setSourceOpen] = useState(false)
-  const [zoteroBusy, setZoteroBusy] = useState<ZoteroCommand | null>(null)
-
-  const runZotero = async (command: ZoteroCommand) => {
-    if (zoteroBusy) return
+  const runCommand = useRunCommand()
+  /** a pick from a menu: run the command, close the menu */
+  const pick = (id: ActionCommandId, payload?: string) => {
+    runCommand(id, payload)
     setDropdown(() => null)
-    // every command lets Zotero rebuild the bibliography from the fields it can see;
-    // note citations are not among them yet, so their works would silently drop out
-    if (zoteroNoteFields) {
-      window.alert(t('zoteroNoteFieldsUnsupported'))
-      return
-    }
-    setZoteroBusy(command)
-    try {
-      const result = await window.desktop.zoteroCommand(command)
-      if (!result.ok) {
-        console.error('Zotero integration failed', result.error)
-        window.alert(
-          t(
-            result.errorCode === 'connection-refused'
-              ? 'zoteroConnectionError'
-              : 'zoteroOperationError',
-          ),
-        )
-      }
-    } catch (error) {
-      console.error('Zotero integration failed', error)
-      window.alert(t('zoteroOperationError'))
-    } finally {
-      setZoteroBusy(null)
-    }
-  }
-
-  const insertToc = () => {
-    const entries = collectTocEntriesWithPages(editor, headingPages)
-    if (entries.length === 0) {
-      window.alert(t('ribbonTocNoHeadings'))
-      return
-    }
-    editor
-      .chain()
-      .focus()
-      .insertContent(tocFieldNodes(entries) as never)
-      .run()
-  }
-
-  const insertCitation = (source: SourceInfo) => {
-    editor
-      .chain()
-      .focus()
-      .insertContent({ type: 'text', text: citationText(source) } as never)
-      .run()
-    setDropdown(() => null)
-  }
-
-  const insertBibliography = () => {
-    if (sources.length === 0) {
-      window.alert(t('ribbonNoSources'))
-      return
-    }
-    const nodes: Array<Record<string, unknown>> = [
-      {
-        type: 'docHeading',
-        attrs: { docxIndex: null, styleId: null, aiChanged: false, level: 1 },
-        content: [{ type: 'text', text: t('ribbonBibliographyHeading') }],
-      },
-      ...sources.map((s) => ({
-        type: 'docParagraph',
-        attrs: { docxIndex: null, styleId: null, aiChanged: false },
-        content: [{ type: 'text', text: bibliographyLine(s) }],
-      })),
-    ]
-    editor
-      .chain()
-      .focus()
-      .insertContent(nodes as never)
-      .run()
-    setDropdown(() => null)
-  }
-
-  const [xePrompt, setXePrompt] = useState<{ initial: string; at: number } | null>(null)
-
-  const markIndexEntry = () => {
-    const { from, to } = editor.state.selection
-    setXePrompt({ initial: editor.state.doc.textBetween(from, to, ' ').trim(), at: to })
-  }
-
-  const submitIndexEntry = (term: string) => {
-    if (!xePrompt) return
-    editor
-      .chain()
-      .focus()
-      .insertContentAt(Math.min(xePrompt.at, editor.state.doc.content.size), {
-        type: 'docXeMark',
-        attrs: { term },
-      } as never)
-      .run()
-  }
-
-  const insertIndex = () => {
-    const terms: string[] = []
-    editor.state.doc.descendants((node) => {
-      if (node.type.name === 'docXeMark') terms.push(String(node.attrs.term))
-    })
-    if (terms.length === 0) {
-      window.alert(t('ribbonNoIndexEntries'))
-      return
-    }
-    const unique = [...new Set(terms.map((t) => t.trim()).filter(Boolean))].sort((a, b) =>
-      a.localeCompare(b, 'zh-CN'),
-    )
-    const nodes = generateIndexFieldXml(unique).map((xml, i) => ({
-      type: 'docProtected',
-      attrs: {
-        docxIndex: null,
-        blockType: 'passthrough',
-        label: t('ribbonIndexFieldLabel'),
-        genXml: xml,
-        fieldDisplay: { kind: 'tocLine', left: unique[i], right: '', level: 1 },
-      },
-    }))
-    editor
-      .chain()
-      .focus()
-      .insertContent(nodes as never)
-      .run()
   }
 
   return (
     <>
-      <div className="ribbon-group">
-        <div className="ribbon-group-items">
-          <button
-            className="rb-big"
-            disabled={!hasDoc || zoteroBusy !== null}
-            data-tip={t('zoteroCitationTip')}
-            onClick={() => void runZotero('addEditCitation')}
-          >
-            <span className="rb-big-icon">
-              <IconCitation size={BIG} />
-            </span>
-            <span>{t('zoteroCitation')}</span>
-          </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc || zoteroBusy !== null}
-            data-tip={t('zoteroBibliographyTip')}
-            onClick={() => void runZotero('addEditBibliography')}
-          >
-            <span className="rb-big-icon">
-              <IconBook size={BIG} />
-            </span>
-            <span>{t('zoteroBibliography')}</span>
-          </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc || zoteroBusy !== null}
-            data-tip={t('zoteroRefreshTip')}
-            onClick={() => void runZotero('refresh')}
-          >
-            <span className="rb-big-icon">
-              <IconRefresh size={BIG} />
-            </span>
-            <span>{t('zoteroRefresh')}</span>
-          </button>
-          <div className="rb-split-wrap">
-            <button
-              className="rb-big"
-              disabled={!hasDoc || zoteroBusy !== null}
-              data-tip={t('zoteroDocumentSettingsTip')}
-              onClick={() => toggleDropdown(setDropdown, 'zotero-settings')}
-            >
-              <span className="rb-big-icon">
-                <IconCitation size={BIG} />
-                <IconCaret />
-              </span>
-              <span>{t('zoteroDocumentSettings')}</span>
-            </button>
-            {dropdown === 'zotero-settings' && (
-              <div data-rb-panel="" className="layout-menu">
-                <button onClick={() => void runZotero('setDocPrefs')}>
-                  {t('zoteroDocumentPreferences')}
-                </button>
-                <button onClick={() => void runZotero('removeCodes')}>
-                  {t('zoteroRemoveCodes')}
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-        <div className="ribbon-group-label">{t('zoteroGroup')}</div>
-      </div>
-
-      <div className="ribbon-sep" />
-
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonToc')}>
         <div className="ribbon-group-items">
           <button
             className="rb-big"
             disabled={!hasDoc}
             data-tip={t('ribbonTocTip')}
-            onClick={insertToc}
+            onClick={() => runCommand('insert-toc')}
           >
             <span className="rb-big-icon">
-              <IconToc size={BIG} />
+              <WordIcon name="refToc" />
             </span>
             <span>{t('ribbonToc')}</span>
           </button>
-          <button
-            className="rb-big"
-            disabled={!hasDoc}
-            data-tip={t('ribbonTocUpdateTip')}
-            onClick={() => updateTocField(editor, blocks, headingPages)}
-          >
-            <span className="rb-big-icon">
-              <IconRefresh size={BIG} />
-            </span>
-            <span>{t('ribbonTocUpdate')}</span>
-          </button>
+          <div className="rb-col rb-pair">
+            <div className="rb-split-wrap">
+              <button
+                className="rb-small"
+                disabled={!hasDoc}
+                data-tip={t('ribbonAddText')}
+                onClick={() => toggleDropdown(setDropdown, 'add-text')}
+              >
+                <WordIcon name="refAddText" />
+                <span className="rb-small-label">{t('ribbonAddText')}</span>
+                <IconCaret />
+              </button>
+              {dropdown === 'add-text' && (
+                <div data-rb-panel="" className="layout-menu">
+                  <button onClick={() => pick('toc-add-text', '0')}>
+                    {t('ribbonAddTextNone')}
+                  </button>
+                  {[1, 2, 3].map((n) => (
+                    <button key={n} onClick={() => pick('toc-add-text', String(n))}>
+                      {t('appParaOutlineLevelN', { n })}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <button
+              className="rb-small"
+              disabled={!hasDoc}
+              data-tip={t('ribbonTocUpdateTip')}
+              onClick={() => runCommand('update-toc')}
+            >
+              <WordIcon name="refUpdateTable" />
+              <span className="rb-small-label">{t('ribbonTocUpdate')}</span>
+            </button>
+          </div>
         </div>
         <div className="ribbon-group-label">{t('ribbonToc')}</div>
-      </div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
 
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupFootnotes')}>
         <div className="ribbon-group-items">
           <button
             className="rb-big"
             disabled={!hasDoc}
             data-tip={t('ribbonFootnoteTip')}
-            onClick={() => onInsertNote('footnote')}
+            onClick={() => runCommand('insert-footnote')}
           >
             <span className="rb-big-icon">
-              <IconFootnote size={BIG} />
+              <WordIcon name="refFootnote" />
             </span>
             <span>{t('ribbonFootnote')}</span>
           </button>
@@ -605,20 +217,28 @@ export function ReferencesTab({
             className="rb-big"
             disabled={!hasDoc}
             data-tip={t('ribbonEndnoteTip')}
-            onClick={() => onInsertNote('endnote')}
+            onClick={() => runCommand('insert-endnote')}
           >
             <span className="rb-big-icon">
-              <IconEndnote size={BIG} />
+              <WordIcon name="refEndnote" />
             </span>
             <span>{t('ribbonEndnote')}</span>
           </button>
+          <div className="rb-col rb-pair">
+            <RbCommand cmd="footnote-next" look="small">
+              <WordIcon name="refNextFootnote" />
+            </RbCommand>
+            <RbCommand cmd="view-footnotes" look="small">
+              <WordIcon name="refShowNotes" />
+            </RbCommand>
+          </div>
         </div>
         <div className="ribbon-group-label">{t('ribbonGroupFootnotes')}</div>
-      </div>
+      </RibbonGroup>
 
       <div className="ribbon-sep" />
 
-      <div className="ribbon-group">
+      <RibbonGroup ownItems label={t('ribbonGroupCitationsBibliography')}>
         <div className="ribbon-group-items">
           <div className="rb-split-wrap">
             <button
@@ -628,7 +248,7 @@ export function ReferencesTab({
               onClick={() => toggleDropdown(setDropdown, 'citation')}
             >
               <span className="rb-big-icon">
-                <IconCitation size={BIG} />
+                <WordIcon name="refCitation" />
                 <IconCaret />
               </span>
               <span>{t('ribbonCitation')}</span>
@@ -636,7 +256,11 @@ export function ReferencesTab({
             {dropdown === 'citation' && (
               <div data-rb-panel="" className="layout-menu">
                 {sources.map((s) => (
-                  <button key={s.tag} data-tip={s.title} onClick={() => insertCitation(s)}>
+                  <button
+                    key={s.tag}
+                    data-tip={s.title}
+                    onClick={() => pick('insert-citation', s.tag)}
+                  >
                     {citationText(s)} {s.title.slice(0, 12)}
                   </button>
                 ))}
@@ -651,80 +275,123 @@ export function ReferencesTab({
               </div>
             )}
           </div>
-          <button
-            className="rb-big"
-            disabled={!hasDoc}
-            data-tip={t('ribbonBibliographyTip')}
-            onClick={insertBibliography}
-          >
-            <span className="rb-big-icon">
-              <IconBook size={BIG} />
-            </span>
-            <span>{t('ribbonBibliography')}</span>
-          </button>
+          <RbCommand cmd="citations-pane" look="big">
+            <WordIcon name="refCitationsPane" />
+          </RbCommand>
+          <div className="rb-col rb-pair">
+            <div className="rb-split-wrap">
+              <button
+                className="rb-small"
+                disabled={!hasDoc}
+                data-tip={t('ribbonCitationStyle')}
+                aria-haspopup="menu"
+                onClick={() => toggleDropdown(setDropdown, 'citation-style')}
+              >
+                <WordIcon name="refCitationStyle" />
+                <span className="rb-small-label">{t('ribbonCitationStyle')}</span>
+                <small>{CITATION_STYLES.find((s) => s.id === citationStyle)?.name ?? ''}</small>
+                <IconCaret />
+              </button>
+              {dropdown === 'citation-style' && (
+                <div data-rb-panel="" className="layout-menu" role="menu">
+                  {CITATION_STYLES.map((style) => (
+                    <button
+                      key={style.id}
+                      role="menuitemradio"
+                      aria-checked={style.id === citationStyle}
+                      onClick={() => pick('citation-style', style.id)}
+                    >
+                      {style.name}
+                      {style.id === citationStyle ? ' ✓' : ''}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+            <button
+              className="rb-small"
+              disabled={!hasDoc}
+              data-tip={t('ribbonBibliographyTip')}
+              onClick={() => pick('insert-bibliography')}
+            >
+              <WordIcon name="refBibliography" />
+              <span className="rb-small-label">{t('ribbonBibliography')}</span>
+            </button>
+          </div>
+        </div>
+        <div className="ribbon-group-label">{t('ribbonGroupCitationsBibliography')}</div>
+      </RibbonGroup>
+
+      <div className="ribbon-sep" />
+
+      <RibbonGroup ownItems label={t('ribbonGroupCaptions')}>
+        <div className="ribbon-group-items">
           <button
             className="rb-big"
             disabled={!hasDoc}
             data-tip={t('ribbonCaptionTip')}
-            onClick={() => setCaptionOpen(true)}
+            onClick={() => runCommand('insert-caption')}
           >
             <span className="rb-big-icon">
-              <IconCaption size={BIG} />
+              <WordIcon name="refCaption" />
             </span>
-            <span>{t('ribbonCaption')}</span>
+            <span>{t('ribbonInsertCaption')}</span>
           </button>
-          <div className="rb-split-wrap">
-            <button
-              className="rb-big"
-              disabled={!hasDoc}
-              data-tip={t('ribbonIndexTip')}
-              onClick={() => toggleDropdown(setDropdown, 'index')}
-            >
-              <span className="rb-big-icon">
-                <IconIndex size={BIG} />
-                <IconCaret />
-              </span>
-              <span>{t('ribbonIndex')}</span>
-            </button>
-            {dropdown === 'index' && (
-              <div data-rb-panel="" className="layout-menu">
-                <button
-                  onClick={() => {
-                    markIndexEntry()
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonMarkEntry')}
-                </button>
-                <button
-                  onClick={() => {
-                    insertIndex()
-                    setDropdown(() => null)
-                  }}
-                >
-                  {t('ribbonInsertIndex')}
-                </button>
-              </div>
-            )}
+          <RbCommand cmd="insert-table-of-figures" look="big">
+            <WordIcon name="refTableOfFigures" />
+          </RbCommand>
+          <div className="rb-col rb-pair">
+            <RbCommand cmd="update-table-of-figures" look="small">
+              <WordIcon name="refUpdateTable" />
+            </RbCommand>
+            <RbCommand cmd="insert-cross-reference" look="small">
+              <WordIcon name="refCrossRef" />
+            </RbCommand>
           </div>
         </div>
-        <div className="ribbon-group-label">{t('ribbonGroupCitationsIndex')}</div>
-      </div>
+        <div className="ribbon-group-label">{t('ribbonGroupCaptions')}</div>
+      </RibbonGroup>
 
-      {captionOpen && (
-        <CaptionModal editor={editor} blocks={blocks} onClose={() => setCaptionOpen(false)} />
-      )}
+      <div className="ribbon-sep" />
+
+      <RibbonGroup ownItems label={t('ribbonIndex')}>
+        <div className="ribbon-group-items">
+          <RbCommand cmd="mark-index-entry" look="big">
+            <WordIcon name="refMarkEntry" />
+          </RbCommand>
+          <div className="rb-col rb-pair">
+            <RbCommand cmd="insert-index" look="small">
+              <WordIcon name="refIndex" />
+            </RbCommand>
+            <RbCommand cmd="update-index" look="small">
+              <WordIcon name="refUpdateTable" />
+            </RbCommand>
+          </div>
+        </div>
+        <div className="ribbon-group-label">{t('ribbonIndex')}</div>
+      </RibbonGroup>
+
+      <div className="ribbon-sep" />
+
+      <RibbonGroup ownItems label={t('ribbonItAuthorities')}>
+        <div className="ribbon-group-items">
+          <RbCommand cmd="toa-mark-citation" look="big">
+            <WordIcon name="refMarkCitation" />
+          </RbCommand>
+          <div className="rb-col rb-pair">
+            <RbCommand cmd="toa-insert" look="small">
+              <WordIcon name="refTableOfAuthorities" />
+            </RbCommand>
+            <RbCommand cmd="toa-update" look="small">
+              <WordIcon name="refUpdateTable" />
+            </RbCommand>
+          </div>
+        </div>
+        <div className="ribbon-group-label">{t('ribbonItAuthorities')}</div>
+      </RibbonGroup>
+
       {sourceOpen && (
         <SourceModal sources={sources} onAdd={onAddSource} onClose={() => setSourceOpen(false)} />
-      )}
-      {xePrompt && (
-        <PromptModal
-          title={t('ribbonMarkEntryTitle')}
-          placeholder={t('ribbonMarkEntryPh')}
-          initial={xePrompt.initial}
-          onSubmit={submitIndexEntry}
-          onClose={() => setXePrompt(null)}
-        />
       )}
     </>
   )

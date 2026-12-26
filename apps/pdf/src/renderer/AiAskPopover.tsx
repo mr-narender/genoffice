@@ -9,7 +9,9 @@
  * focus, so nothing here re-reads the live selection).
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { IconClose } from '@genoffice/ui/chrome-icons'
 import type { ReactElement } from 'react'
+import { useImeEnterGuard } from '@genoffice/ui'
 import { useI18n, type StringKey } from './i18n/locale'
 
 export interface AskAnchorRect {
@@ -45,6 +47,7 @@ export function AiAskPopover({
   const [text, setText] = useState('')
   const boxRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const ime = useImeEnterGuard()
   // real height measured before first paint — placing by the estimate and
   // re-reading offsetHeight on later renders would make the box jump/flip
   const [measuredH, setMeasuredH] = useState<number | null>(null)
@@ -110,14 +113,7 @@ export function AiAskPopover({
         aria-label={t('noteClose')}
         onClick={onClose}
       >
-        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" aria-hidden>
-          <path
-            d="M6 6l12 12M18 6L6 18"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-          />
-        </svg>
+        <IconClose size={12} />
       </button>
       <div className="ai-ask-pop-title">{t('aiAskTitle')}</div>
       {shortExcerpt && (
@@ -132,8 +128,10 @@ export function AiAskPopover({
         maxLength={INSTRUCTION_MAX}
         placeholder={t('aiAskPlaceholder')}
         onChange={(e) => setText(e.target.value)}
+        onCompositionStart={ime.handleCompositionStart}
+        onCompositionEnd={ime.handleCompositionEnd}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+          if (e.key === 'Enter' && !ime.isImeConfirm(e.nativeEvent)) {
             e.preventDefault()
             submit()
           }

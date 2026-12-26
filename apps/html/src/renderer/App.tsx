@@ -9,6 +9,9 @@ import {
   type FindTarget,
   aiPanelInitiallyOpen,
   rememberAiPanelOpen,
+  useAiSidebarEnabled,
+  IS_MAC_PLATFORM,
+  isCommandKey,
 } from '@genoffice/ui'
 import {
   pollUntilReady,
@@ -16,20 +19,25 @@ import {
 } from '@genoffice/electron-utils/headless-export'
 import { useI18n } from './i18n/locale'
 import { parseDocText, serializeDocText, type Envelope } from './document/envelope'
-import { SourceEditor, type CursorInfo, type SourceEditorHandle } from './source/SourceEditor'
+import {
+  SourceEditor,
+  type CursorInfo,
+  type SourceRange,
+  type SourceEditorHandle,
+} from './source/SourceEditor'
 import { PreviewFrame, type PreviewFrameHandle } from './preview/PreviewFrame'
 import { instrumentForPreview } from './preview/instrument'
 import type { ComputedSnapshot, ElementRect, FromInspector } from './preview/inspector-protocol'
 import inspectorSource from './preview/inspector.js?raw'
-import { AiPanel, GensparkMark, type AiPreset, type HtmlAiDeps } from './ai/AiPanel'
+import { AiPanel, type AiPreset, type HtmlAiDeps } from './ai/AiPanel'
 import { AiAskPopover, type AnchorRect, type AskMode } from './components/AiAskPopover'
 import {
   EDIT_QUEUE_MAX,
   buildSelectionInstruction,
-  excerptOf,
   resolveQueueItem,
   type EditQueueItem,
 } from './ai/edit-queue'
+import { buildProjection } from './ai/redact'
 import { Breadcrumb, type NodeState } from './components/Breadcrumb'
 import {
   Ribbon,
@@ -39,7 +47,19 @@ import {
   type ViewMode,
 } from './components/Ribbon'
 import { CropDialog, CutoutDialog, type ImageDialogLabels } from '@genoffice/ui'
+import {
+  scrolledTo,
+  viewError,
+  viewFlow,
+  viewOk,
+  viewTimes,
+  type ViewReply,
+  type ViewRequest,
+} from '@genoffice/ui/view-control'
 import { FloatToolbar } from './components/FloatToolbar'
+import { Fl } from './components/icons'
+import { RedactDialog } from './components/RedactDialog'
+import { redactClearPlan, redactMarkPlan, type RedactPlan } from './document/redact-edit'
 import {
   insertOp,
   insertPresetHtml,
@@ -47,6 +67,8 @@ import {
   TEXT_INSERT_KINDS,
   type InsertKind,
 } from './document/insert-presets'
+import { isDocEmpty } from './document/blank'
+import { documentSkeleton } from './document/skeleton'
 import { moveTarget } from './document/move-target'
 import { StylePanel } from './components/StylePanel'
 import { floatPosition, parseDeclarations } from './document/float-position'
@@ -61,7 +83,9 @@ import { compileOps, type HtmlOp, type OpError } from './document/ops'
 import { injectBrief, parseBrief, type Brief } from './document/brief'
 import { applyPatches } from './document/patch'
 import { adoptImageRewrites } from './document/image-rewrites'
-import { deriveAutoFileName, deriveNameFromPrompt, derivePageTitleName } from './document/auto-name'
+import { deriveAutoFileName, deriveNameFromPrompt } from './document/auto-name'
+import { localFileName, modelSaveAsName } from './file-naming'
+import { runGuardedPrint } from './print-guard'
 import type { ExportFormat, SaveMode } from '../shared/ipc'
 
 type LoadStatus = 'loading' | 'ready' | 'error'
@@ -82,6 +106,8 @@ const inTextField = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   !!target.closest('.cm-editor, input, textarea, [contenteditable=""], [contenteditable="true"]')
 const PREVIEW_DEBOUNCE_MS = 150
+const LARGE_HTML_CHARS = 300_000
+const PREVIEW_DEBOUNCE_LARGE_MS = 450
 const DEFAULT_ENVELOPE: Envelope = { bom: false, eol: '\n', trailingNewline: true }
 /** live style pokes are written to the source as one set_style op this long after the last change */
 const STYLE_COMMIT_MS = 600
@@ -136,6 +162,8 @@ export default function App() {
   const [draftHtml, setDraftHtml] = useState<string | null>(null)
   const [historyState, setHistoryState] = useState({ undo: false, redo: false })
   const [aiOpen, setAiOpen] = useState(() => aiPanelInitiallyOpen('htmlapp.showAi'))
+  // the sidebar switch still closes the panel when it turns off; collapsed, it leaves no rail either way
+  useAiSidebarEnabled(setAiOpen)
   const [aiPreset, setAiPreset] = useState<AiPreset | null>(null)
   const [editQueue, setEditQueue] = useState<EditQueueItem[]>([])
   const [askMode, setAskMode] = useState<AskMode | null>(null)
@@ -193,12 +221,23 @@ export default function App() {
     src: string
     image: string
   } | null>(null)
+  /** the range awaiting a label, with the selection text it was opened on */
+  const [redactDialog, setRedactDialog] = useState<(SourceRange & { seed: string }) | null>(null)
 
   const editorRef = useRef<SourceEditorHandle>(null)
   const previewRef = useRef<PreviewFrameHandle>(null)
   const envelopeRef = useRef<Envelope>(DEFAULT_ENVELOPE)
   const textRef = useRef('')
   const savedTextRef = useRef('')
+  /** text last read from or written to disk; a watcher tick that reads the same text is a touch, not an edit */
+  const diskTextRef = useRef<string | null>(null)
+  const overwriteRef = useRef(false)
+  const [diskNotice, setDiskNoticeState] = useState<'changed' | 'conflict' | null>(null)
+  const diskNoticeRef = useRef<'changed' | 'conflict' | null>(null)
+  const setDiskNotice = (next: 'changed' | 'conflict' | null) => {
+    diskNoticeRef.current = next
+    setDiskNoticeState(next)
+  }
   const savingRef = useRef(false)
   const statusRef = useRef<LoadStatus>('loading')
   const pushedTextRef = useRef<string | null>(null)
@@ -210,6 +249,9 @@ export default function App() {
   const frameVersionsRef = useRef<Set<number>>(new Set())
   /** window scroll of the running frame, restored after an edit reloads it */
   const frameScrollRef = useRef<number | null>(null)
+  const viewAtRef = useRef<((at: { moved: boolean; top: number; range: number }) => void) | null>(
+    null,
+  )
   /** bumped on every text change; AI staleness checks compare against lastManualVersionRef */
   const versionRef = useRef(0)
   const lastManualVersionRef = useRef(0)
@@ -229,8 +271,12 @@ export default function App() {
   const flushingStylesRef = useRef(false)
   const stageRef = useRef<HTMLDivElement>(null)
   const barRef = useRef<HTMLDivElement>(null)
+  const viewRef = useRef<ViewMode>(view)
+  const aiMarksShownRef = useRef(false)
+  const stageBoxRef = useRef({ width: 0, offsetX: 0, offsetY: 0 })
   pathRef.current = path
   textRef.current = text
+  viewRef.current = view
   editQueueRef.current = editQueue
   canvasModeRef.current = canvasMode
   savedTextRef.current = savedText
@@ -259,6 +305,7 @@ export default function App() {
         ])
         const raw = pending ? await window.htmlApi.readFile(pending) : ''
         if (cancelled) return
+        diskTextRef.current = raw
         const doc = parseDocText(raw)
         envelopeRef.current = doc.envelope
         textRef.current = doc.text
@@ -316,19 +363,20 @@ export default function App() {
   )
   // push the instrumented buffer to html-preview:// and reload the frame, debounced per keystroke
   useEffect(() => {
-    if (status !== 'ready' || pushedTextRef.current === text) return
+    if (status !== 'ready' || view === 'source' || pushedTextRef.current === text) return
     if (previewTimerRef.current !== null) window.clearTimeout(previewTimerRef.current)
+    const delay = text.length >= LARGE_HTML_CHARS ? PREVIEW_DEBOUNCE_LARGE_MS : PREVIEW_DEBOUNCE_MS
     previewTimerRef.current = window.setTimeout(() => {
       previewTimerRef.current = null
       pushPreview(text)
-    }, PREVIEW_DEBOUNCE_MS)
+    }, delay)
     return () => {
       if (previewTimerRef.current !== null) {
         window.clearTimeout(previewTimerRef.current)
         previewTimerRef.current = null
       }
     }
-  }, [text, status, pushPreview])
+  }, [text, view, status, pushPreview])
 
   useEffect(() => {
     localStorage.setItem('htmlapp.viewMode', view)
@@ -355,14 +403,30 @@ export default function App() {
     localStorage.setItem('htmlapp.stylePanel', panelOpen ? '1' : '0')
   }, [panelOpen])
 
+  const measureStage = useCallback(() => {
+    const stage = stageRef.current?.getBoundingClientRect()
+    const host = stageRef.current?.querySelector('.preview-host')?.getBoundingClientRect()
+    const width = stage?.width ?? 0
+    const offsetX = stage && host ? host.left - stage.left : 0
+    const offsetY = stage && host ? host.top - stage.top : 0
+    const prev = stageBoxRef.current
+    if (prev.width === width && prev.offsetX === offsetX && prev.offsetY === offsetY) return
+    stageBoxRef.current = { width, offsetX, offsetY }
+    setStageTick((n) => n + 1)
+  }, [])
+
   // the device host is centred in the stage: any stage resize (split view, AI dock, device) moves it
   useEffect(() => {
     const stage = stageRef.current
     if (!stage || status !== 'ready') return
-    const ro = new ResizeObserver(() => setStageTick((n) => n + 1))
+    const ro = new ResizeObserver(measureStage)
     ro.observe(stage)
     return () => ro.disconnect()
-  }, [status])
+  }, [status, measureStage])
+
+  useLayoutEffect(() => {
+    measureStage()
+  }, [status, view, device, zoom, aiOpen, panelOpen, panelDismissedSid, selectedSid, measureStage])
 
   useLayoutEffect(() => {
     const el = barRef.current
@@ -380,8 +444,14 @@ export default function App() {
 
   const refreshHistory = useCallback(() => {
     const editor = editorRef.current
-    if (editor) setHistoryState({ undo: editor.canUndo(), redo: editor.canRedo() })
+    if (!editor) return
+    const undo = editor.canUndo()
+    const redo = editor.canRedo()
+    setHistoryState((prev) => (prev.undo === undo && prev.redo === redo ? prev : { undo, redo }))
   }, [])
+
+  /** told of every text change (the AI panel retires an undoable roll-back when the document moves on) */
+  const docListenersRef = useRef(new Set<() => void>())
 
   /** every text change goes through here so the version counter and the map cache stay coherent */
   const commitText = useCallback(
@@ -401,16 +471,23 @@ export default function App() {
       }
       setText(next)
       refreshHistory()
+      for (const handler of docListenersRef.current) handler()
     },
     [refreshHistory],
   )
 
+  const clearAiMarks = useCallback(() => {
+    if (!aiMarksShownRef.current) return
+    aiMarksShownRef.current = false
+    editorRef.current?.clearHighlights()
+  }, [])
+
   const onEditorChange = useCallback(
     (next: string) => {
-      editorRef.current?.clearHighlights()
+      clearAiMarks()
       commitText(next, true)
     },
-    [commitText],
+    [clearAiMarks, commitText],
   )
 
   /** compile + apply one batch; manual batches are not highlighted and count as user edits for AI staleness */
@@ -426,6 +503,7 @@ export default function App() {
       const ranges = editor
         ? editor.applyPatches(compiled.patches, !manual)
         : compiled.patches.map((p) => [p.from, p.from + p.text.length] as [number, number])
+      if (!manual && compiled.patches.length > 0) aiMarksShownRef.current = true
       commitText(applyPatches(base, compiled.patches), manual)
       return { ok: true, ranges }
     },
@@ -435,6 +513,58 @@ export default function App() {
   const flushStylesRef = useRef<(() => void) | null>(null)
   const flushDraftsRef = useRef<(() => void) | null>(null)
   /** land live style pokes and open panel drafts in the source before anything reads, saves or edits it */
+  // experimental voice control hands a request to the panel from the main process
+  useEffect(() => {
+    const ask = (event: Event): void => {
+      const text = (event as CustomEvent<unknown>).detail
+      if (typeof text === 'string' && text.trim()) {
+        setAiOpen(true)
+        setAiPreset({ text, nonce: Date.now() })
+      }
+    }
+    window.addEventListener('genoffice:ask-assistant', ask)
+    return () => window.removeEventListener('genoffice:ask-assistant', ask)
+  }, [])
+
+  // voice control ("scroll down", "zoom in"): the shell evaluates this hook
+  useEffect(() => {
+    ;(window as unknown as Record<string, unknown>).__genofficeControl = (req: {
+      cmd: string
+      view?: ViewRequest
+    }): ViewReply | Promise<ViewReply> => {
+      if (req.cmd !== 'view' || !req.view) {
+        return viewError('unsupported', 'an HTML tab only moves its view')
+      }
+      if (status !== 'ready') return { status: 'not_ready' }
+      const request = req.view
+      const flow = (scroller: () => HTMLElement | null): ViewReply =>
+        viewFlow(request, {
+          scroller,
+          zoom: { now: zoom, min: MIN_ZOOM, max: MAX_ZOOM, step: ZOOM_STEP, set: setZoom },
+        })
+      if (view === 'source') {
+        return flow(() => document.querySelector<HTMLElement>('.source-editor .cm-scroller'))
+      }
+      if (!('step' in request)) return flow(() => null)
+      // the page is in a frame of another origin: it scrolls itself and says where it landed
+      return new Promise((resolve) => {
+        const timer = window.setTimeout(() => {
+          viewAtRef.current = null
+          resolve(viewError('unsupported', 'the page did not answer'))
+        }, 1000)
+        viewAtRef.current = (at) => {
+          window.clearTimeout(timer)
+          resolve(viewOk(at.moved, scrolledTo(at.top, at.range)))
+        }
+        previewRef.current?.post({
+          type: 'gx:scrollView',
+          step: request.step,
+          times: viewTimes(request.times),
+        })
+      })
+    }
+  })
+
   const flushPending = useCallback(() => {
     flushDraftsRef.current?.()
     flushStylesRef.current?.()
@@ -449,6 +579,7 @@ export default function App() {
           ? injectBrief(html, briefRef.current)
           : html
       editorRef.current?.replaceDoc(pinned, highlight)
+      aiMarksShownRef.current = highlight
       // a new page, not an edit of the one on screen: it opens at the top
       frameScrollRef.current = null
       commitText(pinned, false)
@@ -522,6 +653,72 @@ export default function App() {
     [applyOps, getMap, flushPending, pushPreview],
   )
 
+  /**
+   * Land a redaction plan. The marks the op vocabulary can express go through
+   * `runManual`, so they are validated, journaled and undoable like any toolbar
+   * edit; the one insertion that no op can address (the comment in front of a
+   * `<script>` literal) is spliced through the same patch primitive and the same
+   * commit path, one step earlier in the pipeline.
+   */
+  const applyRedaction = useCallback(
+    (plan: RedactPlan | null): boolean => {
+      if (!plan) return false
+      if (plan.ops.length > 0) return runManual(plan.ops, 'keep')
+      if (plan.patches.length === 0) return false
+      // pending style pokes land first: they move the offsets the plan was built on
+      flushPending()
+      const base = textRef.current
+      editorRef.current?.applyPatches(plan.patches, false)
+      commitText(applyPatches(base, plan.patches), true)
+      return true
+    },
+    [commitText, flushPending, runManual],
+  )
+
+  /**
+   * The source pane's "hide this from the model" command.
+   *
+   * An already-marked region is taken off rather than labelled again, which is
+   * what makes coming back to a mark undo it. The seed is collapsed to one line
+   * because a selection can cross lines and the label goes into a single-line
+   * field — and because a label is meant to name the span, not quote it. The raw
+   * selection is kept alongside it: a mark may only be written over the exact text
+   * the reader was looking at when they opened the dialog.
+   */
+  const onRedactSelection = useCallback(
+    (range: SourceRange) => {
+      flushPending()
+      const base = textRef.current
+      const clear = redactClearPlan(base, getMap(), range.from, range.to)
+      if (clear) {
+        applyRedaction(clear)
+        return
+      }
+      setRedactDialog({ ...range, seed: range.text.replace(/\s+/g, ' ').trim() })
+    },
+    [applyRedaction, flushPending, getMap],
+  )
+
+  /** the label is in: write the mark, unless the range moved out from under the dialog */
+  const confirmRedaction = useCallback(
+    (label: string) => {
+      const range = redactDialog
+      setRedactDialog(null)
+      if (!range) return
+      flushPending()
+      const base = textRef.current
+      if (base.slice(range.from, range.to) !== range.text) return
+      applyRedaction(redactMarkPlan(base, getMap(), range.from, range.to, label))
+      editorRef.current?.focus()
+    },
+    [applyRedaction, flushPending, getMap, redactDialog],
+  )
+
+  const cancelRedaction = useCallback(() => {
+    setRedactDialog(null)
+    editorRef.current?.focus()
+  }, [])
+
   // ── selection model: one current element shared by the preview, the source pane, the toolbar and the AI ──
 
   const selectSidRef = useRef<
@@ -563,8 +760,9 @@ export default function App() {
     const src = textRef.current
     // one pin per element; several queued edits on the same element share it and list their ordinals
     const bySid = new Map<number, string[]>()
+    const proj = map && buildProjection(src, map)
     items.forEach((item, i) => {
-      const target = map && resolveQueueItem(src, map, item).target
+      const target = proj && resolveQueueItem(proj, map, item).target
       if (target) bySid.set(target.sid, [...(bySid.get(target.sid) ?? []), String(i + 1)])
     })
     const marks = [...bySid].map(([sid, ordinals]) => ({ sid, label: ordinals.join('·') }))
@@ -593,9 +791,10 @@ export default function App() {
         }
         case 'gx:markClick': {
           const map = getMap()
+          const proj = buildProjection(textRef.current, map)
           // a shared pin opens the most recent edit on that element; the others stay reachable from the queue card
           const item = editQueueRef.current
-            .filter((q) => resolveQueueItem(textRef.current, map, q).target?.sid === msg.sid)
+            .filter((q) => resolveQueueItem(proj, map, q).target?.sid === msg.sid)
             .at(-1)
           if (!item) return
           selectSid(item.sid, { reveal: true })
@@ -649,9 +848,26 @@ export default function App() {
           return
         case 'gx:rect':
           if (msg.sid !== selectedSidRef.current) return
-          setSelRect(msg.rect)
-          setSelComputed(msg.computed)
-          setSelText({ run: msg.textRun, index: msg.textRunIndex, editable: msg.inlineEditable })
+          setSelRect((prev) =>
+            prev &&
+            prev.x === msg.rect.x &&
+            prev.y === msg.rect.y &&
+            prev.width === msg.rect.width &&
+            prev.height === msg.rect.height
+              ? prev
+              : msg.rect,
+          )
+          if (msg.computed !== undefined) setSelComputed(msg.computed)
+          if (msg.textRun !== undefined) {
+            const run = msg.textRun
+            const index = msg.textRunIndex ?? -1
+            const editable = !!msg.inlineEditable
+            setSelText((prev) =>
+              prev.run === run && prev.index === index && prev.editable === editable
+                ? prev
+                : { run, index, editable },
+            )
+          }
           return
         case 'gx:textSelect':
           setTextSel({
@@ -670,6 +886,10 @@ export default function App() {
           return
         case 'gx:scroll':
           frameScrollRef.current = msg.y
+          return
+        case 'gx:viewAt':
+          viewAtRef.current?.(msg)
+          viewAtRef.current = null
           return
         case 'gx:htmlEditCommit':
           runManual([{ op: 'set_inner_html', sid: msg.sid, html: msg.html }])
@@ -748,7 +968,18 @@ export default function App() {
   // the source cursor picks the covering element (no reveal: the user is already there)
   const onCursor = useCallback(
     (c: CursorInfo) => {
-      setCursor(c)
+      if (viewRef.current !== 'preview') {
+        setCursor((prev) =>
+          prev.line === c.line && prev.col === c.col && prev.pos === c.pos ? prev : c,
+        )
+      }
+      if (
+        viewRef.current === 'source' &&
+        (c.contentLength ?? textRef.current.length) >= LARGE_HTML_CHARS
+      ) {
+        if (selectedSidRef.current !== null) selectSid(null, { toPreview: false })
+        return
+      }
       // [pos, pos+1): a cursor sitting on a boundary belongs to the element that starts there
       const e = elementCovering(getMap(), c.pos, Math.min(c.pos + 1, textRef.current.length))
       const sid = e && !STRUCTURAL.has(e.tag) ? e.sid : null
@@ -796,6 +1027,14 @@ export default function App() {
     if (rel && selectedSidRef.current === sid)
       runManual([{ op: 'set_attr', sid, name: 'src', value: rel }])
   }
+  /** ribbon Insert > Insert skeleton: a standards-mode page in the UI language, for a still-blank document */
+  const insertSkeleton = useCallback(() => {
+    // the menu is disabled once the page has content, and re-checked here so
+    // the action cannot fire from a stale render (a keyboard path, a queued click)
+    if (!isDocEmpty(textRef.current)) return
+    replaceAll(documentSkeleton(lang), false)
+  }, [lang, replaceAll])
+
   /** ribbon Insert menu: a starter element after the selection (or at the end of the body), then straight into editing */
   const insertElement = async (kind: InsertKind, opts: InsertOptions = {}) => {
     let imageSrc: string | undefined
@@ -882,19 +1121,22 @@ export default function App() {
     }
     runManual([{ op: 'set_attr', sid, name: 'src', value: rel }])
   }
-  const imageDialogLabels: ImageDialogLabels = {
-    cancel: t('cancel'),
-    apply: t('imageApply'),
-    applying: t('imageProcessing'),
-    loading: t('imageLoading'),
-    loadFailed: t('imageLoadFail'),
-    processFailed: t('imageProcessFail'),
-    cutoutTitle: t('imageRemoveBg'),
-    tolerance: t('imageCutoutTolerance'),
-    cutoutHint: (pct) => t('imageCutoutHint', { pct }),
-    cropTitle: t('imageCrop'),
-    cropHint: t('imageCropHint'),
-  }
+  const imageDialogLabels = useMemo<ImageDialogLabels>(
+    () => ({
+      cancel: t('cancel'),
+      apply: t('imageApply'),
+      applying: t('imageProcessing'),
+      loading: t('imageLoading'),
+      loadFailed: t('imageLoadFail'),
+      processFailed: t('imageProcessFail'),
+      cutoutTitle: t('imageRemoveBg'),
+      tolerance: t('imageCutoutTolerance'),
+      cutoutHint: (pct) => t('imageCutoutHint', { pct }),
+      cropTitle: t('imageCrop'),
+      cropHint: t('imageCropHint'),
+    }),
+    [t],
+  )
 
   // ── element-scoped AI edits: queue them on the selected element or run one right away ──
   const askTarget = useMemo(() => {
@@ -902,7 +1144,8 @@ export default function App() {
     return {
       sid: selectedEntry.sid,
       tag: selectedEntry.tag,
-      excerpt: excerptOf(text, selectedEntry),
+      // user-facing popover: the raw source text, unlike the queue's model-facing excerpt
+      excerpt: sourceText(text, selectedEntry).trim() || `<${selectedEntry.tag}>`,
       start: selectedEntry.range[0],
     }
   }, [selectedEntry, text])
@@ -928,7 +1171,7 @@ export default function App() {
     setEditQueue((prev) => prev.filter((q) => !qids.includes(q.qid)))
   const queueFocus = (qid: string) => {
     const item = editQueue.find((q) => q.qid === qid)
-    const target = item && resolveQueueItem(text, getMap(), item).target
+    const target = item && resolveQueueItem(buildProjection(text, getMap()), getMap(), item).target
     if (target) selectSid(target.sid, { reveal: true })
   }
   const askSendNow = (instruction: string) => {
@@ -1026,10 +1269,10 @@ export default function App() {
 
   const startPresent = useCallback(
     (kind: PresentKind) => {
+      // html-preview:// is presented as it stands, and Source view skips the debounced push
+      flushPending()
+      pushPreview(textRef.current)
       if (kind === 'newTab') {
-        // the new tab reads html-preview:// as it stands: land pending pokes and the debounced push first
-        flushPending()
-        pushPreview(textRef.current)
         void window.htmlApi.presentInNewTab(path?.split(/[\\/]/).pop() ?? '')
         return
       }
@@ -1086,8 +1329,13 @@ export default function App() {
   }
 
   const doSave = useCallback(
-    async (mode: SaveMode, suggestedName?: string): Promise<boolean> => {
+    async (mode: SaveMode, suggestedName?: string, proposedName?: string): Promise<boolean> => {
       if (statusRef.current !== 'ready') return false
+      if (diskNoticeRef.current && !overwriteRef.current) {
+        // the user has not chosen between the two versions yet; autosave must not pick for them
+        setDiskNotice('conflict')
+        return false
+      }
       // uncommitted live style pokes belong to the document being saved
       flushPending()
       // a menu save or ⌘S during an autosave queues behind it instead of being dropped;
@@ -1098,14 +1346,32 @@ export default function App() {
       try {
         const textAtSave = textRef.current
         const serialized = serializeDocText({ text: textAtSave, envelope: envelopeRef.current })
+        // A page that has never been saved is offered a name derived from its
+        // own content: the model's, when the reader asked for one, and the
+        // page's own title otherwise. It prefills the save dialog rather than
+        // replacing it — the reader still chooses where the file goes. A plain
+        // Save of a page that already has a path needs no name at all, and a
+        // Save As of one opens on the file's own name: a name the reader asked
+        // for arrives as `proposedName`, before the save begins, and a prompt
+        // left over from an earlier request is nobody's default.
+        const untitled = !pathRef.current
+        const defaultName = proposedName
+          ? proposedName
+          : untitled
+            ? localFileName(textAtSave, provisionalNameRef.current)
+            : undefined
         const result = await window.htmlApi.save({
           text: serialized,
           imageSources: [],
           mode,
           suggestedName,
-          defaultName: provisionalNameRef.current ?? undefined,
+          defaultName,
+          overwrite: overwriteRef.current,
         })
         if (result.ok && 'path' in result) {
+          diskTextRef.current = serialized
+          overwriteRef.current = false
+          setDiskNotice(null)
           const adopted = adoptImageRewrites(textAtSave, textRef.current, result.imageRewrites)
           if (adopted.liveText !== textRef.current) {
             editorRef.current?.setDoc(adopted.liveText)
@@ -1123,6 +1389,7 @@ export default function App() {
           pushPreview(adopted.liveText)
           return true
         }
+        if (!result.ok && result.conflict) setDiskNotice('conflict')
         setSaveState(result.ok ? 'idle' : 'failed')
         return false
       } catch (err) {
@@ -1135,6 +1402,67 @@ export default function App() {
     },
     [commitText, flushPending, pushPreview],
   )
+
+  /** another program wrote the file: swap the text in and show it as the saved state */
+  const reloadFromDisk = useCallback(
+    (raw: string) => {
+      diskTextRef.current = raw
+      overwriteRef.current = false
+      setDiskNotice(null)
+      const doc = parseDocText(raw)
+      envelopeRef.current = doc.envelope
+      editorRef.current?.setDoc(doc.text)
+      commitText(doc.text, false)
+      savedTextRef.current = doc.text
+      setSavedText(doc.text)
+      setSaveState('idle')
+      pushPreview(doc.text)
+    },
+    [commitText, pushPreview],
+  )
+
+  const reloadNow = useCallback(async () => {
+    const current = pathRef.current
+    if (!current) return
+    try {
+      window.htmlApi.ackFileChangedOnDisk()
+      reloadFromDisk(await window.htmlApi.readFile(current))
+    } catch (err) {
+      console.error('[html] reload from disk failed:', err)
+    }
+  }, [reloadFromDisk])
+
+  const keepMine = useCallback(() => {
+    overwriteRef.current = true
+    setDiskNotice(null)
+    window.htmlApi.ackFileChangedOnDisk()
+  }, [])
+
+  const overwriteNow = useCallback(() => {
+    overwriteRef.current = true
+    setDiskNotice(null)
+    void doSave('save')
+  }, [doSave])
+
+  /**
+   * Ask the model to name this page, on request, then open Save As with its
+   * answer prefilled.
+   *
+   * The stem goes into the dialog rather than renaming the file on disk: a file
+   * that may be open elsewhere, referenced from a note, or synced is not
+   * something to move behind the reader's back. A declined or empty answer
+   * leaves the dialog on the page's current name, so this is a no-op rather
+   * than a failure.
+   */
+  const nameWithAi = useCallback(async () => {
+    if (statusRef.current !== 'ready') return
+    const stem = await modelSaveAsName(textRef.current, getMap())
+    if (!stem) return
+    await doSave('saveAs', undefined, stem)
+  }, [doSave, getMap])
+
+  // File menu ▸ Name with AI
+  useEffect(() => window.htmlApi.onNameWithAiRequest(() => void nameWithAi()), [nameWithAi])
 
   const zoomIn = useCallback(() => setZoom((z) => clampZoom(Math.round(z) + ZOOM_STEP)), [])
   const zoomOut = useCallback(() => setZoom((z) => clampZoom(Math.round(z) - ZOOM_STEP)), [])
@@ -1190,6 +1518,26 @@ export default function App() {
     } finally {
       exportingRef.current = false
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- t is not referentially stable
+  }, [])
+
+  const printingRef = useRef(false)
+  const runPrint = useCallback(async () => {
+    if (statusRef.current !== 'ready') return false
+    return runGuardedPrint(
+      printingRef,
+      async () => {
+        // serialize inside the gate so a throw still releases the flag
+        flushPending()
+        return window.htmlApi.printHtml({
+          html: serializeDocText({ text: textRef.current, envelope: envelopeRef.current }),
+        })
+      },
+      (error) => {
+        console.error('[html] print failed:', error)
+        setNotice(t('printFailed', { error }))
+      },
+    )
     // eslint-disable-next-line react-hooks/exhaustive-deps -- t is not referentially stable
   }, [])
 
@@ -1255,7 +1603,38 @@ export default function App() {
       })()
     })
     const offRenamed = window.htmlApi.onFileRenamed((next) => setPath(next))
+    const offDisk = window.htmlApi.onFileChangedOnDisk((changedPath) => {
+      // the watcher keeps refusing saves until the change is acknowledged; a
+      // change parked behind the bar stays unacknowledged until the user decides
+      let awaitingUser = false
+      void (async () => {
+        try {
+          if (changedPath !== pathRef.current || statusRef.current !== 'ready') return
+          const raw = await window.htmlApi.readFile(changedPath)
+          if (changedPath !== pathRef.current || raw === diskTextRef.current) return
+          // uncommitted style pokes are edits too, even though the text still equals the saved text
+          const dirtyNow =
+            textRef.current !== savedTextRef.current ||
+            Object.keys(pendingStylesRef.current).length > 0 ||
+            savingRef.current
+          if (dirtyNow) {
+            diskTextRef.current = raw
+            setDiskNotice('changed')
+            awaitingUser = true
+            return
+          }
+          reloadFromDisk(raw)
+        } catch (err) {
+          console.error('[html] reload after external change failed:', err)
+        } finally {
+          if (!awaitingUser) window.htmlApi.ackFileChangedOnDisk()
+        }
+      })()
+    })
     const offExport = window.htmlApi.onExportRequest((format) => void runExport(format))
+    // Shell menu Print / ⌘P. The menu owns the accelerator, so this subscription
+    // is the only route the keystroke takes; without it ⌘P did nothing at all.
+    const offPrint = window.htmlApi.onPrintRequest(() => void runPrint())
     const offTheme = window.htmlApi.onThemeChanged(() => {
       // let main.tsx flip data-theme first
       window.setTimeout(
@@ -1264,8 +1643,11 @@ export default function App() {
       )
     })
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey) return
       const key = event.key.toLowerCase()
+      // ⌘ on the Mac, Ctrl elsewhere; on the Mac, Word's ⌃H Replace is the one
+      // Control chord (⌘H is the system Hide role)
+      const macReplace = IS_MAC_PLATFORM && event.ctrlKey && !event.metaKey && key === 'h'
+      if (event.altKey || !(isCommandKey(event) || macReplace)) return
       if (key === 's') {
         event.preventDefault()
         void doSave(event.shiftKey ? 'saveAs' : 'save')
@@ -1276,7 +1658,8 @@ export default function App() {
         event.preventDefault()
         openFind(false)
       } else if (key === 'h' && !event.shiftKey) {
-        // Word's replace shortcut; macOS Cmd+H is the system hide role and never reaches here
+        // Word's replace shortcut: Ctrl+H on Windows/Linux, Control+H on macOS —
+        // its ⌘H belongs to the system Hide role, so the menu keeps that key
         event.preventDefault()
         openFind(true)
       } else if (key === '=' || key === '+') {
@@ -1306,11 +1689,23 @@ export default function App() {
       offReadText()
       offClose()
       offRenamed()
+      offDisk()
       offExport()
+      offPrint()
       offTheme()
       window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [doSave, runExport, cycleView, zoomIn, zoomOut, flushPending, openFind])
+  }, [
+    doSave,
+    runExport,
+    runPrint,
+    cycleView,
+    zoomIn,
+    zoomOut,
+    flushPending,
+    openFind,
+    reloadFromDisk,
+  ])
 
   // pinch / ctrl+wheel over the stage chrome around the frame; wheel inside the frame arrives as gx:zoom
   useEffect(() => {
@@ -1344,49 +1739,66 @@ export default function App() {
     }
   }, [autoSave, path, doSave, flushPending])
 
-  const aiDeps: HtmlAiDeps = {
-    access: {
-      getText: () => textRef.current,
-      getVersion: () => versionRef.current,
-      getMap,
-      getLastManualVersion: () => lastManualVersionRef.current,
-      getFilePath: () => pathRef.current,
-      getSelectedSid: () => selectedSidRef.current,
-      applyOps: (ops) => {
-        flushPending()
-        return applyOps(ops, false)
+  const docEmpty = useMemo(() => isDocEmpty(text), [text])
+
+  const aiDeps = useMemo<HtmlAiDeps>(
+    () => ({
+      access: {
+        getText: () => textRef.current,
+        getVersion: () => versionRef.current,
+        getMap,
+        getLastManualVersion: () => lastManualVersionRef.current,
+        getFilePath: () => pathRef.current,
+        getSelectedSid: () => selectedSidRef.current,
+        applyOps: (ops) => {
+          flushPending()
+          return applyOps(ops, false)
+        },
+        replaceAll: (html) => replaceAll(html, true),
       },
-      replaceAll: (html) => replaceAll(html, true),
-    },
-    getSnapshot: () => ({ text: textRef.current }),
-    restoreSnapshot: (snapshot) => replaceAll(snapshot.text, false),
-    onPrompt: (text) => {
-      if (pathRef.current || provisionalNameRef.current) return
-      const name = deriveNameFromPrompt(text)
-      if (!name) return
-      provisionalNameRef.current = name
-      window.htmlApi.setProvisionalTitle(name)
-    },
-    onRunDone: (mutated) => {
-      // AI wrote into a never-saved document: save it silently under the page's own title,
-      // falling back to the name of the request that started it
-      if (!mutated || pathRef.current) return
-      const text = textRef.current
-      const name =
-        derivePageTitleName(text) || provisionalNameRef.current || deriveAutoFileName(text)
-      if (name) void doSave('save', name)
-    },
-    clearHighlights: () => editorRef.current?.clearHighlights(),
-    onBriefConfirmed: (brief) => {
-      briefRef.current = brief
-    },
-    previewDraft: setDraftHtml,
-    navigateTo: (sid) => {
-      const e = getMap().bySid.get(sid)
-      if (!e) return
-      selectSid(sid, { reveal: true })
-    },
-  }
+      getSnapshot: () => ({ text: textRef.current }),
+      restoreSnapshot: (snapshot) => {
+        // open panel drafts and live style edits are part of what is being replaced: land them
+        // first, so the copy handed back is the page as it stood on screen
+        flushPending()
+        const replaced = { text: textRef.current }
+        replaceAll(snapshot.text, false)
+        return replaced
+      },
+      onDocChange: (handler) => {
+        docListenersRef.current.add(handler)
+        return () => {
+          docListenersRef.current.delete(handler)
+        }
+      },
+      onPrompt: (text) => {
+        if (pathRef.current || provisionalNameRef.current) return
+        const name = deriveNameFromPrompt(text)
+        if (!name) return
+        provisionalNameRef.current = name
+        window.htmlApi.setProvisionalTitle(name)
+      },
+      onRunDone: (mutated) => {
+        // AI wrote into a never-saved document: save it silently under the page's own title,
+        // falling back to the name of the request that started it
+        if (!mutated || pathRef.current) return
+        const text = textRef.current
+        const name = localFileName(text, provisionalNameRef.current)
+        if (name) void doSave('save', name)
+      },
+      clearHighlights: clearAiMarks,
+      onBriefConfirmed: (brief) => {
+        briefRef.current = brief
+      },
+      previewDraft: setDraftHtml,
+      navigateTo: (sid) => {
+        const e = getMap().bySid.get(sid)
+        if (!e) return
+        selectSid(sid, { reveal: true })
+      },
+    }),
+    [getMap, flushPending, applyOps, replaceAll, doSave, selectSid, clearAiMarks],
+  )
 
   const statusText = useMemo(() => {
     if (saveState === 'saving') return t('saving')
@@ -1395,6 +1807,22 @@ export default function App() {
     if (saveState === 'saved') return t('savedOk')
     return ''
   }, [saveState, dirty, t])
+
+  const findStrings = useMemo<FindPanelStrings>(
+    () => ({
+      findPlaceholder: t('findPlaceholder'),
+      replacePlaceholder: t('replacePlaceholder'),
+      matchCase: t('matchCase'),
+      wholeWord: t('wholeWord'),
+      noResults: t('noResults'),
+      prevMatch: t('prevMatch'),
+      nextMatch: t('nextMatch'),
+      closeEsc: t('closeEsc'),
+      replace: t('replace'),
+      replaceAll: t('replaceAll'),
+    }),
+    [t],
+  )
 
   if (status === 'error') return <div className="center-note">{t('loadFailed')}</div>
   if (status === 'loading') return <div className="center-note">{t('loading')}</div>
@@ -1405,30 +1833,16 @@ export default function App() {
   /** stage geometry for the floating toolbar: frame coordinates scale with the CSS zoom and shift by the centred device host */
   const floatLayout = () => {
     void stageTick
-    const stage = stageRef.current?.getBoundingClientRect()
-    const host = stageRef.current?.querySelector('.preview-host')?.getBoundingClientRect()
+    const { width, offsetX, offsetY } = stageBoxRef.current
     return {
       zoom,
-      offsetX: stage && host ? host.left - stage.left : 0,
-      offsetY: stage && host ? host.top - stage.top : 0,
+      offsetX,
+      offsetY,
       // the style panel floats over the right edge of the stage
-      stageWidth: Math.max(0, (stage?.width ?? 0) - (panelShown && hasElement ? 280 : 0)),
+      stageWidth: Math.max(0, width - (panelShown && hasElement ? 280 : 0)),
       barWidth: barSize.w,
       barHeight: barSize.h,
     }
-  }
-
-  const findStrings: FindPanelStrings = {
-    findPlaceholder: t('findPlaceholder'),
-    replacePlaceholder: t('replacePlaceholder'),
-    matchCase: t('matchCase'),
-    wholeWord: t('wholeWord'),
-    noResults: t('noResults'),
-    prevMatch: t('prevMatch'),
-    nextMatch: t('nextMatch'),
-    closeEsc: t('closeEsc'),
-    replace: t('replace'),
-    replaceAll: t('replaceAll'),
   }
 
   return (
@@ -1439,7 +1853,6 @@ export default function App() {
         disabled={status !== 'ready'}
         dirty={dirty}
         onSave={() => void doSave('save')}
-        onSaveAs={() => void doSave('saveAs')}
         onFind={() => openFind(false)}
         canUndo={historyState.undo}
         canRedo={historyState.redo}
@@ -1459,6 +1872,8 @@ export default function App() {
         onToggleAi={() => setAiOpen((v) => !v)}
         canInsert={canvasMode === 'edit'}
         onInsert={(kind, opts) => void insertElement(kind, opts)}
+        onInsertSkeleton={insertSkeleton}
+        canInsertSkeleton={canvasMode === 'edit' && docEmpty}
         onAiPreset={(text) => {
           flushPending()
           setAiOpen(true)
@@ -1469,17 +1884,9 @@ export default function App() {
       />
 
       <div className="app-main">
-        <div className={`ai-dock${aiOpen ? '' : ' collapsed'}`}>
-          {!aiOpen && (
-            <button
-              className="ai-rail"
-              data-tip={t('aiOpenAssistant')}
-              aria-label={t('aiOpenAssistant')}
-              onClick={() => setAiOpen(true)}
-            >
-              <GensparkMark size={18} />
-            </button>
-          )}
+        {/* collapsed, the panel leaves no rail (as in Docs): the ribbon's
+            Genspark AI button brings it back */}
+        <div className={`ai-dock${aiOpen ? '' : ' collapsed ai-dock-off'}`}>
           {/* stays mounted while collapsed: an in-flight run, its snapshots and the loop context survive */}
           <AiPanel
             deps={aiDeps}
@@ -1495,6 +1902,17 @@ export default function App() {
           />
         </div>
         <div className="app-content">
+          {diskNotice && (
+            <div className="disk-notice" role="status">
+              <span>{t(diskNotice === 'changed' ? 'diskChangedMsg' : 'diskConflictMsg')}</span>
+              <button type="button" onClick={() => void reloadNow()}>
+                {t('diskReload')}
+              </button>
+              <button type="button" onClick={diskNotice === 'changed' ? keepMine : overwriteNow}>
+                {t(diskNotice === 'changed' ? 'diskKeepMine' : 'diskOverwrite')}
+              </button>
+            </div>
+          )}
           {findTarget && (
             <FindPanel
               target={findTarget}
@@ -1506,7 +1924,7 @@ export default function App() {
           {view !== 'preview' && (
             <Breadcrumb
               text={text}
-              map={getMap()}
+              map={selectedSid !== null ? getMap() : null}
               sid={selectedSid}
               state={selectedState}
               onSelect={(sid) => selectSid(sid, { reveal: true })}
@@ -1613,6 +2031,8 @@ export default function App() {
                 onChange={onEditorChange}
                 onCursor={onCursor}
                 onBeforeReplace={flushPending}
+                visible={canvasMode !== 'present' && view !== 'preview'}
+                onRedact={onRedactSelection}
               />
             </div>
           </div>
@@ -1648,35 +2068,37 @@ export default function App() {
                 }))}
                 onPick={setDevice}
               />
-              <button
-                type="button"
-                className="zoom-btn"
-                aria-label={t('zoomOut')}
-                onClick={zoomOut}
-                disabled={zoom <= MIN_ZOOM}
-              >
-                −
-              </button>
-              <input
-                className="zoom-slider"
-                type="range"
-                min={MIN_ZOOM}
-                max={MAX_ZOOM}
-                step={ZOOM_STEP}
-                value={Math.round(zoom)}
-                aria-label={t('zoom')}
-                onChange={(event) => setZoom(Number(event.target.value))}
-              />
-              <button
-                type="button"
-                className="zoom-btn"
-                aria-label={t('zoomIn')}
-                onClick={zoomIn}
-                disabled={zoom >= MAX_ZOOM}
-              >
-                +
-              </button>
-              <span className="zoom-value">{Math.round(zoom)}%</span>
+              <span className="status-zoom">
+                <button
+                  type="button"
+                  className="zoom-btn"
+                  aria-label={t('zoomOut')}
+                  onClick={zoomOut}
+                  disabled={zoom <= MIN_ZOOM}
+                >
+                  <Fl name="zoomOut" size={12} />
+                </button>
+                <input
+                  className="zoom-slider"
+                  type="range"
+                  min={MIN_ZOOM}
+                  max={MAX_ZOOM}
+                  step={ZOOM_STEP}
+                  value={Math.round(zoom)}
+                  aria-label={t('zoom')}
+                  onChange={(event) => setZoom(Number(event.target.value))}
+                />
+                <button
+                  type="button"
+                  className="zoom-btn"
+                  aria-label={t('zoomIn')}
+                  onClick={zoomIn}
+                  disabled={zoom >= MAX_ZOOM}
+                >
+                  <Fl name="zoomIn" size={12} />
+                </button>
+                <span className="zoom-value">{Math.round(zoom)}%</span>
+              </span>
             </div>
           </footer>
         </div>
@@ -1699,6 +2121,13 @@ export default function App() {
           onSendNow={askSendNow}
           onRemove={() => askMode.kind === 'edit' && queueRemove(askMode.qid)}
           queueFull={editQueue.length >= EDIT_QUEUE_MAX}
+        />
+      )}
+      {redactDialog && (
+        <RedactDialog
+          seed={redactDialog.seed}
+          onSubmit={confirmRedaction}
+          onCancel={cancelRedaction}
         />
       )}
       {pictureDialog?.kind === 'cutout' && (

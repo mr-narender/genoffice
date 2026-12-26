@@ -7,7 +7,8 @@ import { draftFromSelection, formatCellsCommands, type FormatCellsDraft } from '
 import { useI18n, type StringKey } from './i18n/locale'
 import {
   clampDecimals,
-  CURRENCY_SYMBOLS,
+  categoryPatch,
+  currencySymbols,
   datePatterns,
   FRACTION_PATTERNS,
   NEGATIVE_STYLES,
@@ -15,9 +16,9 @@ import {
   numfmtOptionsOf,
   numfmtPattern,
   numfmtPreview,
+  previewSerial,
   sampleValue,
   TIME_PATTERNS,
-  todaySerial,
   type NumfmtCategory,
   type NumfmtOptions,
 } from './numfmt-dialog'
@@ -136,7 +137,7 @@ export function FormatCellsDialog({
   readonly onCommand: (command: string) => void
   readonly onClose: () => void
 }): React.JSX.Element {
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [tab, setTab] = useState<Tab>('Number')
   // The selection format at open time is the change baseline; the live echo
   // must not move it while the dialog is up.
@@ -155,7 +156,7 @@ export function FormatCellsDialog({
     set('pattern', numfmtPattern(next))
   }
   // Freeze the preview inputs at open time so the sample doesn't tick.
-  const previewBase = useRef({ anchor: anchorValue, serial: todaySerial() })
+  const previewBase = useRef({ anchor: anchorValue, serial: previewSerial() })
   const sample = sampleValue(
     numOptions.category,
     previewBase.current.anchor,
@@ -166,7 +167,7 @@ export function FormatCellsDialog({
   const { families: systemFontFamilies, load: loadSystemFonts } = useSystemFontFamilies()
   // the dialog opens from a click, so activation is still live here
   useEffect(() => loadSystemFonts(), [loadSystemFonts])
-  const fontGroups = fontFamilyGroups(systemFontFamilies, draft.family)
+  const fontGroups = fontFamilyGroups(lang, systemFontFamilies, draft.family)
   const sizeOptions =
     !draft.size || FONT_SIZES.includes(draft.size)
       ? FONT_SIZES
@@ -209,11 +210,7 @@ export function FormatCellsDialog({
                     role="option"
                     aria-selected={category === numOptions.category}
                     className={category === numOptions.category ? 'active' : ''}
-                    onClick={() =>
-                      updateNumfmt(
-                        category === 'custom' ? { category, custom: draft.pattern } : { category },
-                      )
-                    }
+                    onClick={() => updateNumfmt(categoryPatch(numOptions, category, draft.pattern))}
                   >
                     {t(NUMFMT_CATEGORY_LABELS[category])}
                   </button>
@@ -247,7 +244,7 @@ export function FormatCellsDialog({
                           value={numOptions.symbol}
                           options={[
                             { value: '', label: t('dlgFcSymbolNone') },
-                            ...CURRENCY_SYMBOLS.map((symbol) => ({
+                            ...currencySymbols().map((symbol) => ({
                               value: symbol,
                               label: symbol,
                             })),

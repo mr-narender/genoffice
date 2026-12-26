@@ -3,8 +3,22 @@ import { execSync } from 'node:child_process'
 import { copyFile, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import { launchShell, closeAndSaveVideo, waitForPageWithUrl, screenshotPath } from './helpers'
+
+/// A narrow window folds ribbon groups into one button (Excel's ribbon
+/// scaling); open the control's group first when it is folded away.
+async function reveal(sheets: Page, control: Locator): Promise<Locator> {
+  // The groups fold in the frame after a tab switch. Asked before that, a
+  // control that is about to be folded away still counts as visible.
+  await control.waitFor({ state: 'attached' })
+  await sheets.evaluate(
+    () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))),
+  )
+  if (await control.isVisible()) return control
+  await sheets.locator('.ribbon-group', { has: control }).locator('.ribbon-group-fold').click()
+  return control
+}
 
 const FIXTURE = resolve(__dirname, '../apps/sheets/fixtures/generated/compatibility-basic.xlsx')
 
@@ -33,6 +47,47 @@ function sheetXml(workbookPath: string): string {
 }
 
 test.describe('sheets: ribbon batch-1 features', () => {
+  test('a folded group opened in a narrow window stays closed after the window widens and narrows again', async () => {
+    const launched = await launchShell({
+      onboardingSeen: true,
+      videoDir: 'sheets-ribbon-fold-resize',
+      openFile: FIXTURE,
+    })
+    try {
+      const sheets = await waitForPageWithUrl(launched.app, '://sheets/')
+      await waitForWorkbook(sheets)
+      const setWidth = (width: number): Promise<void> =>
+        launched.app.evaluate(({ BrowserWindow }, w) => {
+          for (const win of BrowserWindow.getAllWindows()) win.setContentSize(w, 800)
+        }, width)
+      const folded = (): Promise<string[]> =>
+        sheets
+          .locator('.ribbon-group.ribbon-collapsed[data-group]:visible')
+          .evaluateAll((groups) => groups.map((group) => group.getAttribute('data-group') ?? ''))
+
+      await setWidth(1600)
+      await sheets.waitForTimeout(500)
+      const foldedWide = await folded()
+      await setWidth(760)
+      let id: string | undefined
+      await expect
+        .poll(async () => (id = (await folded()).find((key) => !foldedWide.includes(key))))
+        .toBeTruthy()
+      const group = sheets.locator(`.ribbon-group[data-group="${id}"]:visible`)
+
+      await group.locator('.ribbon-group-fold').click()
+      await expect(group).toHaveAttribute('data-group-open', /.*/)
+      await setWidth(1600)
+      await expect(group).not.toHaveClass(/ribbon-collapsed/)
+      await expect(group).not.toHaveAttribute('data-group-open', /.*/)
+      await setWidth(760)
+      await expect(group).toHaveClass(/ribbon-collapsed/)
+      await expect(group).not.toHaveAttribute('data-group-open', /.*/)
+    } finally {
+      await closeAndSaveVideo(launched, 'sheets-ribbon-fold-resize')
+    }
+  })
+
   test('headings toggle, zoom to selection, names, watch window, calc options', async () => {
     const scratch = await mkdtemp(join(tmpdir(), 'genoffice-ribbon-e2e-'))
     const workbook = join(scratch, 'ribbon-batch.xlsx')
@@ -46,7 +101,7 @@ test.describe('sheets: ribbon batch-1 features', () => {
     try {
       const sheets = await waitForPageWithUrl(launched.app, '://sheets/')
       await waitForWorkbook(sheets)
-      const status = sheets.locator('.workbook-status')
+      const status = sheets.locator('.status-msg')
 
       // ── Formulas > Create from Selection: drag A1:B3, create names from top row ──
       const origin = await gridOrigin(sheets)
@@ -54,13 +109,20 @@ test.describe('sheets: ribbon batch-1 features', () => {
       await sheets.mouse.down()
       await sheets.mouse.move(origin.x + 87 + 43, origin.y + 20 * 2 + 10, { steps: 8 })
       await sheets.mouse.up()
-      await sheets.getByRole('button', { name: 'Formulas' }).click()
-      await sheets.locator('span.styles-row', { hasText: 'Create from Selection' }).click()
+      await sheets.getByRole('button', { name: 'Formulas', exact: true }).click()
+      await (
+        await reveal(
+          sheets,
+          sheets.locator('span.styles-row', { hasText: 'Create from Selection' }),
+        )
+      ).click()
       await sheets.getByRole('option', { name: 'From top row' }).click()
       await expect(status).toContainText('Created 2 names', { timeout: 5_000 })
 
       // ── Use in Formula lists the new names ──
-      await sheets.locator('span.styles-row', { hasText: 'Use in Formula' }).click()
+      await (
+        await reveal(sheets, sheets.locator('span.styles-row', { hasText: 'Use in Formula' }))
+      ).click()
       await expect(sheets.getByRole('listbox')).toBeVisible()
       await sheets.keyboard.press('Escape')
 
@@ -114,7 +176,7 @@ test.describe('sheets: ribbon batch-1 features', () => {
       const headingsBox = sheets
         .locator('button.check-item', { hasText: 'Headings' })
         .locator('.check-box')
-      await expect(headingsBox).toHaveText('')
+      await expect(headingsBox).not.toHaveClass(/\bon\b/)
       await sheets.screenshot({ path: screenshotPath('sheets-headings-reopen') })
     } finally {
       await closeAndSaveVideo(second, 'sheets-ribbon-reopen')
@@ -136,7 +198,7 @@ test.describe('sheets: ribbon batch-2 features', () => {
     try {
       const sheets = await waitForPageWithUrl(launched.app, '://sheets/')
       await waitForWorkbook(sheets)
-      const status = sheets.locator('.workbook-status')
+      const status = sheets.locator('.status-msg')
       const origin = await gridOrigin(sheets)
       const cell = (column: number, row: number): { x: number; y: number } => ({
         x: origin.x + 74 * column + 37,
@@ -152,7 +214,7 @@ test.describe('sheets: ribbon batch-2 features', () => {
       await sheets.waitForTimeout(500)
 
       // ── Formulas > Error Checking finds and selects D1 ──
-      await sheets.getByRole('button', { name: 'Formulas' }).click()
+      await sheets.getByRole('button', { name: 'Formulas', exact: true }).click()
       await sheets.getByRole('button', { name: 'Error Checking' }).click()
       await expect(status).toContainText('1 errors — at D1: #DIV/0!')
       await expect(sheets.locator('[data-u-comp="defined-name"] input')).toHaveValue('D1')
@@ -171,7 +233,7 @@ test.describe('sheets: ribbon batch-2 features', () => {
       await dialog.getByRole('button', { name: 'Close' }).click()
 
       // ── Data > Refresh All on a pivot-less workbook reports cleanly ──
-      await sheets.locator('button.styles-row', { hasText: 'Refresh All' }).click()
+      await sheets.locator('.ribbon-tool.large', { hasText: 'Refresh All' }).click()
       await expect(status).toContainText('No pivot tables')
     } finally {
       await closeAndSaveVideo(launched, 'sheets-ribbon-batch2')
@@ -216,7 +278,7 @@ test.describe('sheets: ribbon batch-3 features', () => {
     try {
       const sheets = await waitForPageWithUrl(launched.app, '://sheets/')
       await waitForWorkbook(sheets)
-      const status = sheets.locator('.workbook-status')
+      const status = sheets.locator('.status-msg')
       const origin = await gridOrigin(sheets)
 
       // ── Page Layout > Breaks: insert a break at B3 ──
@@ -232,6 +294,22 @@ test.describe('sheets: ribbon batch-3 features', () => {
       await expect(status).toContainText('Page Break Preview on.')
       await expect(sheets.locator('.page-break-watermark').first()).toBeVisible()
       await sheets.screenshot({ path: screenshotPath('sheets-page-break-preview') })
+
+      // ── the fixture's content ends at B1, so dragging the manual column
+      // break one column right drops it on the sheet edge, which removes it ──
+      const colHandle = sheets.locator('.page-break-col.manual .page-break-handle')
+      await expect(colHandle).toHaveCount(1)
+      const handleBox = await colHandle.boundingBox()
+      if (!handleBox) throw new Error('page break handle has no box')
+      const grabY = handleBox.y + handleBox.height / 2
+      await sheets.mouse.move(handleBox.x + 3, grabY)
+      await sheets.mouse.down()
+      await sheets.mouse.move(handleBox.x + 3 + 87, grabY, { steps: 8 })
+      await expect(sheets.locator('.page-break-drag-guide')).toHaveCount(1)
+      await sheets.mouse.up()
+      await expect(status).toContainText('page break removed')
+      await expect(sheets.locator('.page-break-drag-guide')).toHaveCount(0)
+      await expect(colHandle).toHaveCount(0)
 
       // ── View > Formula Bar toggle hides Univer's fx row and comes back ──
       const fxBar = sheets.locator('[data-u-comp="formula-bar"]')
@@ -271,7 +349,7 @@ test.describe('sheets: ribbon batch-3 features', () => {
         const sheet = sheetXml(workbook)
         expect(sheet).toContain('<rowBreaks count="1" manualBreakCount="1">')
         expect(sheet).toContain('<brk id="2" max="16383" man="1"/>')
-        expect(sheet).toContain('<brk id="1" max="1048575" man="1"/>')
+        expect(sheet).not.toContain('max="1048575" man="1"')
         expect(sheet).toContain('<protectedRange sqref="A1:B2" name="Range1"/>')
         expect(archiveEntry(workbook, 'xl/workbook.xml')).toContain('lockStructure="1"')
         const theme = archiveEntry(workbook, 'xl/theme/theme1.xml')

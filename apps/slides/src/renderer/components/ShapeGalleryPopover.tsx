@@ -28,12 +28,26 @@ interface Props {
 }
 
 /** Shared gallery body used by both the canvas context menu and Shape Tools ribbon. */
-export function ShapeGalleryContent({ onPick }: Pick<Props, 'onPick'>) {
+export function ShapeGalleryContent({
+  onPick,
+  includeLines = false,
+  ribbon = false,
+}: Pick<Props, 'onPick'> & {
+  includeLines?: boolean
+  /** on the ribbon: Word's filled 30px silhouettes on 42px plates */
+  ribbon?: boolean
+}) {
+  // Both gallery shapes keep a live `group` getter (the title follows the UI
+  // language); normalize to a title + shapes pair at render time so every read
+  // re-evaluates it.
+  const gallery = includeLines
+    ? SHAPE_GALLERY
+    : CHANGE_SHAPE_GALLERY.map(({ group, shapes }) => ({ group: group.group, shapes }))
   return (
-    <div className="rb-shape-gallery">
-      {CHANGE_SHAPE_GALLERY.map(({ group, shapes }, index) => (
+    <div className={`rb-shape-gallery${ribbon ? ' rb-shape-gallery-filled' : ''}`}>
+      {gallery.map(({ group, shapes }, index) => (
         <div key={index}>
-          <div className="rb-drop-title">{group.group}</div>
+          <div className="rb-drop-title">{group}</div>
           <div className="rb-shape-grid">
             {shapes.map((s) => (
               <button
@@ -44,7 +58,11 @@ export function ShapeGalleryContent({ onPick }: Pick<Props, 'onPick'>) {
                 aria-label={s.label}
                 onClick={() => onPick(s.prst)}
               >
-                <ShapePreview prst={s.prst} size={18} />
+                {ribbon ? (
+                  <ShapePreview prst={s.prst} size={30} filled />
+                ) : (
+                  <ShapePreview prst={s.prst} size={18} />
+                )}
               </button>
             ))}
           </div>

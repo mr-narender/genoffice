@@ -6,7 +6,11 @@ import { inlineToRuns, runsToInline } from '../src/renderer/editor/convert'
 import { docStyleCss } from '../src/renderer/doc-style-css'
 import { runSpanSpecs } from '../src/renderer/editor/protected-render'
 import { makeGapHfEl } from '../src/renderer/editor/hf-dom'
-import { inlineRuleDecls, inlineRuleStyle } from '../src/renderer/editor/inline-rule'
+import {
+  inlineRuleDecls,
+  inlineRuleStyle,
+  parseInlineRuleEl,
+} from '../src/renderer/editor/inline-rule'
 import { parseDocx, saveDocx, type HeaderFooter } from '@genoffice/docx-engine'
 import JSZip from 'jszip'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
@@ -21,6 +25,9 @@ import type { ParsedDocFull, StyleInfo } from '@genoffice/docx-engine'
 const HR_XML =
   '<w:pict><v:rect style="width:0;height:1.5pt" o:hr="t" fillcolor="#a0a0a0"/></w:pict>'
 const RULE = { colorHex: 'A0A0A0', thicknessPx: 2 }
+const PASTED_HR_XML =
+  '<w:pict><v:rect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"' +
+  ' style="width:0;height:1.5pt" o:hr="t" fillcolor="#a0a0a0"/></w:pict>'
 
 describe('VML horizontal rule sharing a text paragraph', () => {
   it('renders the rule run as a full-width inline rule, not an image', () => {
@@ -73,9 +80,125 @@ describe('VML horizontal rule sharing a text paragraph', () => {
     editor.destroy()
   })
 
+  it('sizes an atLeast rule-only paragraph from the stroke, not the run font (probe 2026-11-26)', () => {
+    const para = (attrs: Record<string, unknown>, content: object[]) => ({
+      type: 'docParagraph',
+      attrs: { docxIndex: 0, ...attrs },
+      content,
+    })
+    const rule = {
+      type: 'docInlineImage',
+      attrs: { dataUrl: '', xml: HR_XML, rule: { ...RULE, sizeHalfPoints: 24 } },
+      marks: [{ type: 'bold' }, { type: 'docTextStyle', attrs: { sizeHalfPoints: 24 } }],
+    }
+    const editor = new Editor({
+      element: document.createElement('div'),
+      extensions: editorExtensions,
+      content: {
+        type: 'doc',
+        content: [
+          para({ lineRule: 'atLeast', lineRawTwips: 27 }, [rule]),
+          para({ lineRule: 'exact', lineRawTwips: 240 }, [rule]),
+          para({ lineSpacing: 1 }, [rule]),
+          para({ lineRule: 'atLeast', lineRawTwips: 27 }, [rule, { type: 'text', text: 'Title' }]),
+        ],
+      },
+    })
+    const [atLeast, exact, auto, withText] = Array.from(
+      editor.view.dom.querySelectorAll('p'),
+    ) as HTMLElement[]
+    expect(atLeast.classList.contains('doc-p-rule-atleast')).toBe(true)
+    expect(atLeast.style.getPropertyValue('--doc-rule-floor')).toBe('1.35pt')
+    for (const p of [exact, auto, withText])
+      expect(p.classList.contains('doc-p-rule-atleast')).toBe(false)
+    const css = readFileSync(join(__dirname, '../src/renderer/styles.css'), 'utf8')
+    expect(css).toContain(
+      'line-height: max(var(--doc-rule-floor, 0pt), calc(var(--doc-rule-h, 1px) + 5pt));',
+    )
+    editor.destroy()
+  })
+
+  it('hides the trailing break behind a rule run wrapped in bold / size marks (Word: one line, probe 2026-11-02)', () => {
+    const editor = new Editor({
+      element: document.createElement('div'),
+      extensions: editorExtensions,
+      content: {
+        type: 'doc',
+        content: [
+          {
+            type: 'docParagraph',
+            attrs: { docxIndex: 0 },
+            content: [
+              {
+                type: 'docInlineImage',
+                attrs: { dataUrl: '', xml: HR_XML, rule: { ...RULE, sizeHalfPoints: 28 } },
+                marks: [{ type: 'bold' }, { type: 'docTextStyle', attrs: { sizeHalfPoints: 28 } }],
+              },
+            ],
+          },
+        ],
+      },
+    })
+    const p = editor.view.dom.querySelector('p') as HTMLElement
+    expect(p.querySelector('strong > span > .doc-inline-rule')).not.toBeNull()
+    const hidden =
+      '.doc-page :is(span, strong, em, u, s):has(.doc-inline-rule:last-of-type) + .ProseMirror-trailingBreak'
+    expect(p.querySelector(hidden.replace('.doc-page ', ''))).not.toBeNull()
+    const css = readFileSync(join(__dirname, '../src/renderer/styles.css'), 'utf8')
+    expect(css.replace(/\s+/g, ' ')).toContain(hidden)
+    editor.destroy()
+  })
+
+  it('the rule line takes the run face: --doc-line-factor-latin of its ascii font (Georgia 14 -> 18.24pt in Word, not the Calibri body factor)', () => {
+    const hr = { text: '', image: { dataUrl: '', xml: HR_XML, rule: RULE } }
+    const [node] = runsToInline([{ ...hr, fontAscii: 'Georgia', sizeHalfPoints: 28, bold: true }])
+    expect(node.attrs?.rule).toMatchObject({ fontAscii: 'Georgia', sizeHalfPoints: 28 })
+    const decls = inlineRuleDecls(node.attrs?.rule as never)
+    expect(decls).toContain('--doc-line-factor-latin:1.1362')
+    expect(decls).toContain('font-size:14pt')
+    expect(inlineRuleStyle(node.attrs?.rule as never)['--doc-line-factor-latin']).toBe('1.1362')
+    expect(inlineRuleDecls(RULE)).not.toContainEqual(
+      expect.stringContaining('--doc-line-factor-latin'),
+    )
+  })
+
+  it('a lead rule no smaller than its text keeps a full line of the paragraph font', () => {
+    const hr = { text: '', image: { dataUrl: '', xml: HR_XML, rule: RULE } }
+    // both inherit the heading size: full line (18pt heading, 21.3pt band measured)
+    const inherited = runsToInline([hr, { text: 'Worksheet 1', bold: true }])
+    expect(inherited[0].attrs?.leadRule).toBeUndefined()
+    expect(inherited[0].attrs?.leadRuleFull).toBe(true)
+    // rule run as large as the text: full line too
+    const same = runsToInline([
+      { ...hr, sizeHalfPoints: 28 },
+      { text: 'T', sizeHalfPoints: 28 },
+    ])
+    expect(same[0].attrs?.leadRuleFull).toBe(true)
+    // text set larger than the rule run: compact band (probe 2026-09-05)
+    const smaller = runsToInline([
+      { ...hr, sizeHalfPoints: 22 },
+      { text: 'T', sizeHalfPoints: 28 },
+    ])
+    expect(smaller[0].attrs?.leadRule).toBe(true)
+    expect(smaller[0].attrs?.leadRuleFull).toBeUndefined()
+
+    const editor = new Editor({
+      element: document.createElement('div'),
+      extensions: editorExtensions,
+      content: {
+        type: 'doc',
+        content: [{ type: 'docParagraph', attrs: { docxIndex: 0 }, content: inherited }],
+      },
+    })
+    const rule = editor.view.dom.querySelector<HTMLElement>('.doc-inline-rule')!
+    expect(rule.hasAttribute('data-lead-rule-full')).toBe(true)
+    expect(rule.hasAttribute('data-lead-rule')).toBe(false)
+    editor.destroy()
+  })
+
   it('flags only a rule that opens a paragraph continuing with text as the lead rule', () => {
     const hr = { text: '', image: { dataUrl: '', xml: HR_XML, rule: RULE } }
-    const lead = runsToInline([hr, { text: 'Title', bold: true }, hr])
+    const lead = runsToInline([hr, { text: 'Title', bold: true, sizeHalfPoints: 28 }, hr])
     expect(lead[0].attrs?.leadRule).toBe(true)
     expect(lead[2].attrs?.leadRule).toBeUndefined()
     expect(runsToInline([hr])[0].attrs?.leadRule).toBeUndefined()
@@ -236,8 +359,35 @@ describe('VML horizontal rule sharing a text paragraph', () => {
     const nodes: PmNode[] = []
     para.forEach((n) => nodes.push(n))
     const node = nodes.find((n) => n.type.name === 'docInlineImage')
-    expect(node?.attrs).toMatchObject({ dataUrl: '', xml: HR_XML, rule: RULE })
+    expect(node?.attrs).toMatchObject({ dataUrl: '', xml: PASTED_HR_XML, rule: RULE })
     pasted.destroy()
+  })
+
+  it('takes from a pasted rule only what draws a rule', () => {
+    const el = (xml: string, rule = '{}') => {
+      const span = document.createElement('span')
+      span.setAttribute('data-inline-rule', rule)
+      span.setAttribute('data-xml', xml)
+      return span
+    }
+    const dressed =
+      '<w:pict w14:anchorId="1"><v:rect id="_x0000_i1025" style="width:0;height:1.5pt" href="https://example.com/"' +
+      ' o:hralign="center" o:hrstd="t" o:hr="t" fillcolor="#a0a0a0" stroked="f" r:id="rId9"/></w:pict>' +
+      '</w:r></w:p><w:p><w:r><w:t>more</w:t>'
+    const hostile = JSON.stringify({
+      colorHex: 'red;x',
+      thicknessPx: '2',
+      align: 'left',
+      widthPx: 96,
+    })
+    expect(parseInlineRuleEl(el(dressed, hostile))).toMatchObject({
+      xml:
+        '<w:pict><v:rect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"' +
+        ' id="_x0000_i1025" style="width:0;height:1.5pt" o:hralign="center" o:hrstd="t" o:hr="t" fillcolor="#a0a0a0" stroked="f"/></w:pict>',
+      rule: { widthPx: 96 },
+    })
+    expect(parseInlineRuleEl(el('<w:pict><v:rect fillcolor="#a0a0a0"/></w:pict>'))).toBe(false)
+    expect(parseInlineRuleEl(el('<w:p><w:r><w:t>text</w:t></w:r></w:p>'))).toBe(false)
   })
 
   it('renders the rule in textbox/table-cell run specs instead of a broken image', () => {
@@ -337,9 +487,21 @@ describe('VML horizontal rule sharing a text paragraph', () => {
       ),
     ).toEqual(['original', 'original'])
 
-    // a real edit rebuilds the paragraph: text run rPr verbatim, rule runs whole
+    // a text edit is written into the paragraph's own XML
+    const text = executeOps(editor, [
+      { op: 'findReplace', find: 'couleur', replace: 'couleurs', matchCase: true },
+    ] as never)
+    expect(text.ok).toBe(true)
+    const inPlace = pmDocToSavePlan(editor.state.doc.toJSON() as never, parsed.blocks).saveBlocks
+    expect(inPlace[0]).toMatchObject({
+      kind: 'xml',
+      xml: parsed.blocks[0].originalXml!.replace('couleur', 'couleurs'),
+    })
+
+    // an edit that is more than text rebuilds the paragraph: text run rPr verbatim, rule runs whole
     const edit = executeOps(editor, [
       { op: 'findReplace', find: 'Séquence', replace: 'Chapitre', matchCase: true },
+      { op: 'findReplace', find: 'couleurs', replace: 'couleur\t', matchCase: true },
     ] as never)
     expect(edit.ok).toBe(true)
     const plan = pmDocToSavePlan(editor.state.doc.toJSON() as never, parsed.blocks)

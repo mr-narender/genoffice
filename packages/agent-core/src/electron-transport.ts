@@ -1,5 +1,6 @@
 import type {
   AgentStreamRequest,
+  AgentTokenUsage,
   AgentToolCall,
   AgentToolDef,
   AgentTransport,
@@ -15,14 +16,16 @@ export interface IpcStreamChunk {
   requestId: string
   /** 'ping' = wire-level keepalive; re-arms the silence watchdog and carries no payload;
    * 'reasoning' = model thinking delta (text carries it) */
-  type: 'delta' | 'reasoning' | 'tool-call' | 'done' | 'error' | 'ping'
+  type: 'delta' | 'reasoning' | 'tool-call' | 'usage' | 'done' | 'error' | 'ping'
   text?: string
   toolCall?: AgentToolCall
   error?: string
-  /** machine-readable error cause; maps to the localized timeout/credits/network/overloaded message */
-  errorCode?: 'timeout' | 'credits' | 'network' | 'overloaded'
+  /** machine-readable error cause; maps to the localized timeout/credits/network/overloaded/region message */
+  errorCode?: 'timeout' | 'credits' | 'network' | 'overloaded' | 'region'
   /** normalized stop reason on 'done' ('max_tokens' = cut off by the token limit) */
   stopReason?: string
+  /** tokens the provider billed for this turn, carried on 'usage' (always sent before 'done') */
+  usage?: AgentTokenUsage
 }
 
 /** The request forwarded to the main process to start one streaming turn. */
@@ -41,7 +44,8 @@ export interface IpcStreamStart<S> {
  * Renderer-side silence watchdog: the main process re-arms it with keepalive
  * pings on wire activity, so firing means the turn is dead (main-process stall,
  * lost chunks) and the run must fail instead of leaving the UI busy forever.
- * Longer than the main-process idle timeout (180s) so that one (localized) wins.
+ * Longer than the main-process idle timeout (180s) so that one (localized) wins;
+ * while the main process waits on a longer configured budget it pings on a timer.
  */
 export const IPC_STREAM_SILENCE_TIMEOUT_MS = 240_000
 
@@ -63,6 +67,8 @@ export interface IpcTransportOptions<S> {
   networkErrorText?(): string
   /** localized message for capacity/rate-limit failures (errorCode 'overloaded') */
   overloadedErrorText?(): string
+  /** localized message when the vendor refuses the request origin (errorCode 'region') */
+  regionErrorText?(): string
 }
 
 /**
@@ -108,11 +114,14 @@ export function createIpcTransport<S>(options: IpcTransportOptions<S>): AgentTra
         } else if (chunk.type === 'tool-call') {
           armSilence()
           if (chunk.toolCall) cb.onToolCall(chunk.toolCall)
+        } else if (chunk.type === 'usage') {
+          armSilence()
+          if (chunk.usage) cb.onUsage?.(chunk.usage)
         } else if (chunk.type === 'done') {
           settle()
           if (chunk.stopReason) cb.onStopReason?.(chunk.stopReason)
           cb.onDone()
-        } else {
+        } else if (chunk.type === 'error') {
           settle()
           cb.onError(
             chunk.errorCode === 'timeout'
@@ -123,8 +132,13 @@ export function createIpcTransport<S>(options: IpcTransportOptions<S>): AgentTra
                   ? (options.networkErrorText?.() ?? chunk.error ?? options.unknownErrorText())
                   : chunk.errorCode === 'overloaded'
                     ? (options.overloadedErrorText?.() ?? chunk.error ?? options.unknownErrorText())
-                    : (chunk.error ?? options.unknownErrorText()),
+                    : chunk.errorCode === 'region'
+                      ? (options.regionErrorText?.() ?? chunk.error ?? options.unknownErrorText())
+                      : (chunk.error ?? options.unknownErrorText()),
           )
+        } else {
+          // A chunk kind this build predates must not kill the run; traffic proves it is alive.
+          armSilence()
         }
       })
       armSilence()

@@ -1,4 +1,5 @@
 import { focusWorksheet } from './sheet-focus'
+import { SHEET_ZOOM_BASE, clampZoomPercent, percentFromRatio, ratioFromPercent } from './zoom-range'
 import {
   activateFormulaClosure,
   applyDefinedNames,
@@ -9,15 +10,16 @@ import {
   columnLetter,
   disposeVisuals,
   ensureLazyRangeLoaded,
+  formulaClosureStatus,
   journalRangeSnapshot,
   lazyWorkbookCellReader,
   loadSnapshotIntoUniver,
   loadVisibleRange,
+  getScrollAnchor,
   loadWorkbookSkeleton,
   matrixBounds,
   modelCellValue,
   navigateToAnchor,
-  preloadEntireWorkbook,
   workbookStructureLocked,
   queueFormulaRecalc,
   queueSparklineInstall,
@@ -31,7 +33,30 @@ import {
   installFindRevealFix,
   installInjectorResolutionGuard,
   installWrapMeasureLifecycle,
+  noteSidecarCrash,
 } from './univer-sync'
+import { installEditorScrollFollow } from './editor-scroll-follow'
+import { installCellModeWatch, type CellMode } from './cell-mode'
+import { installHeaderEcho } from './header-echo'
+import { installGridGrowth } from './grid-growth'
+import {
+  HELD_FREEZE_MUTATION,
+  installSplit,
+  isViewSplit,
+  type SplitController,
+} from './sheet-split'
+import {
+  panesOfFreeze,
+  pinnedColumnBand,
+  pinnedPanes,
+  pinnedRowBand,
+  setSplitPanes,
+} from './pinned-panes'
+import { installVirtualScrollbar } from './virtual-scrollbar'
+import { installFloatDomScrollbarClip } from './float-dom-scrollbar-clip'
+// Excel's scrollbar rail; patched at import, before the first sheet renders
+import './scrollbar-track'
+import { installCanvasResize } from './canvas-resize'
 import {
   pollUntilReady,
   runHeadlessRendererExport,
@@ -50,6 +75,10 @@ import {
   type UniverRuntime,
   type UniverWorksheet,
 } from './univer-state'
+import {
+  hashSheetPassword,
+  type SheetPasswordHash,
+} from '@genoffice/xlsx-gateway/gateway/xlsx-protection-hash'
 import { applyChangePlan, planFromOps, type OpExecutorContext } from './op-executor'
 import { installSheetsMcpBridge, type McpSheetHandlers } from './mcp-bridge'
 import { renameChartRefsForSheet } from './workbook-ops'
@@ -59,23 +88,41 @@ import {
   structuralDeleteFormulaErrorSync,
   type PlanContext,
 } from './plan-operations'
+import {
+  registerCellFontAliases,
+  untilCellFontsLoaded,
+  workbookFontFamilies,
+} from './cell-font-fallback'
 import { isNumericIdentifierText } from './cell-warning'
-import { consumePendingUndoCarry, undoStackDepth } from './undo-carry'
-import { shouldRunSaveTick } from './save-scheduler'
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { useAutoSavePref, type AiScopeQuoteData } from '@genoffice/ui'
+import { consumePendingUndoCarry, hasPendingUndoCarry, undoRedoStacks } from './undo-carry'
+import { dropLostPoints, dropStackPoints, rollbackStanding, undoItemsFrom } from './ai-rollback'
+import { createSaveGate, shouldRunSaveTick } from './save-scheduler'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  useAutoSavePref,
+  addTokenUsage,
+  ImageViewer,
+  markRolledBack,
+  settleRolledBack,
+  unmarkRolledBack,
+  type AiTokenUsageView,
+  type AiScopeQuoteData,
+} from '@genoffice/ui'
 
 import {
   CellValueType,
   getNumfmtParseValueFilter,
   BooleanNumber,
+  ICommandService,
   InterceptorEffectEnum,
   isRealNum,
   IUndoRedoService,
   IUniverInstanceService,
   LocaleType,
   mergeLocales,
+  RANGE_TYPE,
   ThemeService,
+  UndoCommand,
   UniverInstanceType,
   type ICellData,
   type IRange,
@@ -91,6 +138,7 @@ import '@univerjs/preset-sheets-conditional-formatting/lib/index.css'
 import {
   INTERCEPTOR_POINT,
   SheetInterceptorService,
+  SheetPermissionCheckController,
   UniverSheetsCorePreset,
 } from '@univerjs/preset-sheets-core'
 import UniverPresetSheetsCoreEnUS from '@univerjs/preset-sheets-core/locales/en-US'
@@ -116,14 +164,24 @@ import UniverPresetSheetsTableEnUS from '@univerjs/preset-sheets-table/locales/e
 import '@univerjs/preset-sheets-table/lib/index.css'
 import { greenTheme } from '@univerjs/themes'
 import { createUniver } from './create-univer'
+import { planFileTableRegistrations } from './file-tables'
+import {
+  createTableDefaultRange,
+  selectedTableEcho,
+  selectedTableEquals,
+  type SelectedTableRibbon,
+  type TableDesignContext,
+} from './table-design-actions'
 
 import {
   AgentLoop,
   COMPLETED_VIA_TOOLS_TEXT,
   composeSkills,
+  withAttachedSkills,
   type AgentImage,
 } from '@genoffice/agent-core'
 import { imageGenerationAvailable, type AiSettings } from '@genoffice/ai-provider/browser'
+import { sendRoute } from '../ai/agent-configured'
 import { type WorkbookOperation } from '@genoffice/xlsx-gateway/domain/workbook-dsl'
 import {
   columnLabel,
@@ -141,16 +199,39 @@ import {
 } from '@genoffice/xlsx-gateway/domain/chart-visual'
 import { InMemoryWorkbookAdapter } from '@genoffice/xlsx-gateway/domain/in-memory-workbook'
 import { cfRuleUnsaveableReason, iconSetSaveable } from '@genoffice/xlsx-gateway/gateway/xlsx-cf'
+import type { SheetRedactionState } from '@genoffice/xlsx-gateway/gateway/xlsx-redaction'
+import { statesOnScreen } from './redact-marks-shift'
 import { installLazyFindBridge } from './lazy-find'
+import { fullLoadInFlight, startFullLoad, startProgressiveFullLoad } from './full-load'
+import {
+  autoFullLoadsAtOpen,
+  opensInFormulaMode,
+  progressiveFullLoadMode,
+  workbookCellCounts,
+} from './load-budget'
 import { installReplaceAutoSearch } from './replace-autosearch'
 import { FindReplacePanel } from './FindReplacePanel'
+import { SpellingDialog } from './SpellingDialog'
+import { spellcheckEnabled, storeSpellcheckEnabled } from './spellcheck-pref'
 import {
   installCrossHighlight,
   loadCrossHighlightPreference,
   storeCrossHighlightPreference,
   type CrossHighlightHandle,
 } from './cross-highlight'
-import type { ApplyOutcome, ChangePlan } from '@genoffice/xlsx-gateway/domain/workbook.types'
+import { installOutlineGutter, type OutlineGutterHandle } from './outline-gutter'
+import {
+  loadRowOutlines,
+  outlineSummarySettings,
+  showOutlineLevel,
+  toggleOutlineGroup,
+} from './outline-actions'
+import { moveOutlineEntries, shiftOutlineEntries } from './outline-model'
+import type {
+  ApplyOutcome,
+  ChangePlan,
+  CommitReceipt,
+} from '@genoffice/xlsx-gateway/domain/workbook.types'
 import { createElectronTransport } from './ai/transport'
 import {
   MAX_READ_RANGE_CELLS,
@@ -172,6 +253,12 @@ import { isSelectionDrag, type Point, type SelectionAskAnchor } from './ai/selec
 import { createAiDocument } from './ai/create-document'
 import { createWorkbookSkill } from './ai/workbook-skill'
 import { findWorkbookCells, selectWorkbookRange } from './ai/workbook-search'
+import { ImportProgressCard } from './ImportProgressCard'
+import { useImportProgress } from './import-progress'
+import {
+  a1RangeToTarget,
+  planTableRefresh,
+} from '@genoffice/xlsx-gateway/gateway/xlsx-connection-refresh'
 import { traceWorkbookDependents, traceWorkbookPrecedents } from './ai/formula-audit'
 import { createFilesSkill } from './ai/files-skill'
 import { createMergeSkill } from './ai/merge-skill'
@@ -182,14 +269,18 @@ import { ATTACHMENT_IMAGE_EXTS } from '../shared/desktop-api'
 import type {
   AttachmentAddResult,
   AttachmentMeta,
+  WorkbookConnection as QueryConnection,
+  ExternalLinkOps,
+  ExternalLinkRow,
   MenuAction,
   RecoveryPromptPayload,
   WorkbookFile,
   WorkbookVisualObject,
 } from '../shared/desktop-api'
-import type { StructuralJournalOp } from './edit-journal'
+import type { RowColumnJournalOp, StructuralJournalOp } from './edit-journal'
 import {
   AUTO_FILL_COMMAND,
+  AUTO_FULL_LOAD_DELAY_MS,
   AXIS_ATTR_MUTATIONS,
   BLOCKED_COMMAND_PATTERN,
   CF_MUTATIONS,
@@ -202,7 +293,6 @@ import {
   EMPTY_CHART_EDITS,
   FILTER_COMMAND_PATTERN,
   FILTER_MUTATIONS,
-  FORMULA_MODE_MAX_CELLS,
   initialSnapshot,
   MERGE_MUTATIONS,
   MOVE_RANGE_COMMAND,
@@ -219,11 +309,11 @@ import {
   safeJsonInput,
   SET_FROZEN_MUTATION,
   SET_NUMFMT_MUTATION,
+  SET_RIGHT_TO_LEFT_MUTATION,
   TOGGLE_GRIDLINES_MUTATION,
   SET_ZOOM_OPERATION,
   SET_ZOOM_COMMAND,
   OPEN_FILTER_PANEL_OPERATION,
-  FULL_LOAD_MAX_CELLS,
   SET_RANGE_VALUES_MUTATION,
   SET_RANGE_VALUES_COMMAND,
   SHEET_LIFECYCLE_MUTATIONS,
@@ -232,12 +322,35 @@ import {
   STRUCTURE_LOCK_COMMANDS,
 } from './app-constants'
 import {
+  fullLoadGate,
+  largestRangeCells,
+  rangeHasStreamedFormulas,
+  reorderCommandRanges,
+  reorderGate,
+  type ReorderGateVerdict,
+} from './reorder-gate'
+import {
   getActiveSheetInfo as getActiveSheetInfoImpl,
   readCells as readCellsImpl,
   readFormats as readFormatsImpl,
   readSheetFeatures as readSheetFeaturesImpl,
   type WorkbookReadContext,
 } from './ai/workbook-readers'
+import { NO_REDACTIONS, sanitizeLabel, type RedactionIndex } from './ai/redact'
+import { modelSaveAsName } from './file-naming'
+import { redactionSessionFor } from './ai/redact-load'
+import { RedactDialog } from './components/RedactDialog'
+import { installRedactMenu, type SelectionRequest } from './redact-menu'
+import { buildMark, restoreCellFill } from './redact-tint'
+import {
+  addMark,
+  clearMark,
+  hasPendingRedactionChange,
+  indexFor,
+  redactIntentFor,
+  type MarkKey,
+  type RedactDialogState,
+} from './redact-actions'
 import {
   getSourceRange as getSourceRangeImpl,
   handleCreatePivot as handleCreatePivotImpl,
@@ -252,7 +365,10 @@ import {
   handleTimelineRange as handleTimelineRangeImpl,
   isSelectionInPivot as isSelectionInPivotImpl,
   pivotEditInitial as pivotEditInitialImpl,
+  pivotFieldMembers as pivotFieldMembersImpl,
   pivotFieldOptions as pivotFieldOptionsImpl,
+  pivotSelectionKey as pivotSelectionKeyImpl,
+  restoreSlicerPanels,
   type PivotActionContext,
   type PivotEditContext,
   type SlicerPickerState,
@@ -274,7 +390,6 @@ import {
   consolidateDefaultReference as consolidateDefaultReferenceImpl,
   goToReference as goToReferenceImpl,
   handleApplyAdvancedFilter as handleApplyAdvancedFilterImpl,
-  handleApplyFormula as handleApplyFormulaImpl,
   handleCreateConsolidate as handleCreateConsolidateImpl,
   handleCreateSubtotal as handleCreateSubtotalImpl,
   handleInsertSymbol as handleInsertSymbolImpl,
@@ -283,10 +398,22 @@ import {
 } from './data-tools-actions'
 import { installTsvClipboardFix } from './clipboard-tsv'
 import { installFilteredCopyHook } from './filtered-copy'
+import { installSortFormulaRefs } from './sort-formula-refs'
+import { installPinyinSortCompare } from './sort-pinyin-compare'
+import { installDeletedLineInfo } from './deleted-line-info'
 import { installFilterRangeOutlineSuppression } from './filter-range-outline'
+import { createSheetTabActions } from './sheet-tab-actions'
+import { installVeryHiddenSheetGuard } from './very-hidden-sheets'
 import { installFormulaBarAutosize } from './formula-bar-autosize'
+import { installFormulaBarSurface } from './formula-bar-surface'
+import {
+  createFunctionArgumentsHost,
+  installFxButtonHook,
+  installWorkbookPickRelay,
+} from './function-arguments-runtime'
 import {
   applyShowFormulasView,
+  formulaViewSheets,
   installFormulaTextInterceptor,
   installFormulaViewInterceptor,
 } from './formula-view'
@@ -294,6 +421,7 @@ import { installCachedValueFallbackInterceptor } from './formula-cached-fallback
 import { readLiveFunctionInfos } from './function-catalog'
 import { installSupportedFunctionProbe } from './function-registry-probe'
 import { installCellFilenameFunction } from './cell-function'
+import { installRightToLeftCommand, refreshSheetRender, sheetIsRightToLeft } from './sheet-rtl-view'
 import { installFormulaLexerFix } from './formula-lexer-fix'
 import { installErrorValueAlignment } from './error-value-align'
 import { installFormulaNewlineDisplay } from './formula-newline-display'
@@ -301,36 +429,82 @@ import { installCfDisplayKeyCompare } from './cf-duplicate-key'
 import { installCfFormulaFold } from './cf-formula-fold'
 import { installSheetRenameFix } from './sheet-rename-fix'
 import { installArrowCollapse } from './arrow-collapse-fix'
+import {
+  effectiveSheetProtection,
+  fileSheetProtection,
+  installSheetProtectionGuard,
+  setProgressivePreviewEditable,
+} from './sheet-protection'
+import type { SheetProtectionAllow } from '@genoffice/xlsx-gateway/gateway/xlsx-protection'
 import { installCtrlDragFill } from './ctrl-drag-fill'
 import { installContextSubmenuReopenFix } from './context-submenu-reopen-fix'
+import { installContextSubmenuSwitch } from './context-submenu-switch'
 import { installMenuInputEnter } from './menu-input-enter'
+import {
+  cellPicturesChanged,
+  installCellContextMenu,
+  setCellPictureProbe,
+} from './cell-context-menu'
 import { installClipboardAnchorTile } from './clipboard-anchor-tile'
 import { installSelectionWrapGuard } from './selection-wrap-fix'
 import { sharedFormulaResolverFor } from './shared-formula-journal'
 import { installCellClipAnchorFix } from './cell-clip-anchor-fix'
 import { installBorderOverflowExclusionFix } from './border-overflow-exclusion'
 import { installCfEmptySheetFastPath } from './cf-empty-fast-path'
+import { installOtherFormulaAnchor } from './other-formula-anchor'
 import { installMergeBorderFix } from './merge-border-fix'
 import { installThickBorderFix } from './thick-border-fix'
 import { installCenterContinuousRender } from './center-continuous'
+import { installExcelFilterButton } from './filter-button-excel-style'
+import {
+  extendLargeFilterRange,
+  filterModelFor,
+  setLargeFilterCriteria,
+  isLargeFilterSheet,
+  largeFilterAction,
+} from './large-filter'
+import { resetLargeFilter } from './large-filter-state'
+import { prepareLargeFilterPanel, streamedFilterTarget } from './LargeFilterPanel'
 import { installForceStringMarkGate, installLongTextRender } from './long-text-render'
 import { installAutofitWrapBudget } from './autofit-wrap-budget'
 import { installAutofitLinePitch } from './autofit-line-pitch'
-import { installHeaderUnhideDebounce } from './load-perf-patches'
+import {
+  installHeaderUnhideDebounce,
+  installRangeThemeVisibilityGate,
+  installSparseRowGeometry,
+} from './load-perf-patches'
+import { installSparseSheetRender } from './sparse-sheet-render'
+import { installCopyAnimationIdle } from './copy-animation-idle'
 import { installNumberAsTextAlertSeverity } from './number-as-text-alert'
 import { installFormulaStreamHold } from './formula-stream-hold'
 import { installRichTextBidiFix } from './rich-text-bidi-fix'
 import { installRtlTextDirectionFix } from './rtl-text-fix'
 import { installRtlGridMirror } from './rtl-grid-mirror'
+import { installGridlinePrecision } from './gridline-precision'
+import { installExcelSelectionBorder } from './selection-border'
+import { installDeferredVerticalThumb } from './vertical-thumb-scroll'
+import { installVertAlignRender } from './vert-align-render'
 import { installMultiRowAutofit } from './autofit-multi-row'
 import { registerExcelJumpNav } from './excel-jump-nav'
-import { registerExcelShortcuts } from './excel-shortcuts'
+import { registerEditorWordJump } from './editor-word-jump'
+import {
+  registerExcelShortcuts,
+  SELECT_SHEET_END_ID,
+  SELECT_SHEET_HOME_ID,
+} from './excel-shortcuts'
 import { InsertDeleteCellsDialog } from './InsertDeleteCellsDialog'
 import { runCellsChoice } from './insert-delete-cells'
 import type { CellsMode } from './insert-delete-cells'
 import { installFormatPainter } from './format-painter'
 import { installCopyMaterialize } from './copy-materialize'
+import {
+  applyPasteSpecial,
+  readPasteSpecialSource,
+  type PasteSpecialOptions,
+  type PasteSpecialSource,
+} from './paste-special'
 import { installStatusBarFileStats } from './statusbar-file-stats'
+import { installStreamedColumnWidth } from './streamed-column-width'
 import {
   installStatusBarStatsFilter,
   readStatusBarFuncs,
@@ -339,15 +513,49 @@ import {
   type StatusBarFunc,
   type StatusBarStatsFilter,
 } from './status-bar-stats'
-import { applyUniverLocale, insertRowsBelowLocale, numberAsTextAlertLocale } from './univer-locales'
+import {
+  applyUniverLocale,
+  hideFromAiLocale,
+  insertRowsBelowLocale,
+  numberAsTextAlertLocale,
+} from './univer-locales'
 import { installRuleDetail } from './univer-rule-detail'
 import { installActiveCellDataValidationChrome } from './data-validation-dropdown'
 import { installInvalidDataMarkerSuppression } from './data-validation-marker'
+import { installThreadedCommentAffordances, type ThreadHover } from './threaded-comment-marker'
+import {
+  installNumberAsTextIndicators,
+  NumberAsTextCard,
+  type NumberAsTextHover,
+} from './number-as-text-indicators'
+import { threadPane, threadStore } from './threaded-comments'
+import { ThreadHoverCard, ThreadedCommentsPane } from './ThreadedCommentsPane'
+import { NotePictureHoverCard, NotePicturesPane } from './NotePicturesPane'
+import { installNotePopupCard, type NotePopupCard } from './note-hover-card'
+import { collectNotePictures, type NotePicture, type PendingNotePicture } from './note-pictures'
+import { handleRemoveNotePicture } from './note-picture-actions'
+import { installFormulaKeepOnFormat } from './formula-keep-on-format'
 import { installFormulaNullResultFix } from './formula-null-result'
+import { installDayFirstDateEntry } from './date-entry-runtime'
+import { onNumberSeparatorsChange } from './number-separators'
+import { installNumberSeparators } from './number-separators-runtime'
+import { installLeadingSignFormula } from './leading-sign-formula-runtime'
+import { installGraphemeDelete } from './delete-grapheme'
+import { repaintCellText } from './display-repaint'
 import { installNumberFormatFix } from './numfmt-fix'
+import { installDateFunctions } from './date-functions'
+import { installDefinedNameCacheFix } from './defined-name-cache'
+import { installEmptyArgumentFix } from './empty-arguments'
 import { installIfsEmptySetFix } from './ifs-empty-set'
+import { installExcel365Aggregators } from './excel-365-aggregators'
+import { installExcel365Functions } from './excel-365-functions'
+import { installEmptyMaxArgumentFix } from './empty-max-argument'
+import { installFormulaLocaleCoercion } from './formula-locale-coercion'
 import { installCriteriaCompareCacheFix } from './criteria-compare-cache'
+import { installRangeAggregateCache } from './range-aggregate-cache'
 import { installRateFallback } from './rate-function'
+import { installYearfracFix } from './yearfrac-function'
+import { installLookupArrayVectorFix } from './lookup-vector'
 import {
   handleRibbonCommand as handleRibbonCommandImpl,
   type RibbonCommandContext,
@@ -356,26 +564,56 @@ import {
   handleApplyHeaderFooter as handleApplyHeaderFooterImpl,
   handleExportPdf as handleExportPdfImpl,
   handlePageLayoutCommand as handlePageLayoutCommandImpl,
-  handlePrint as handlePrintImpl,
+  openPrintPreviewHost,
+  type PrintPreviewHost,
   type PageLayoutContext,
 } from './page-layout-actions'
-import { handleExportCsv as handleExportCsvImpl, type CsvExportContext } from './csv-export'
+import { IRenderManagerService as PageLayoutRenderManager } from '@univerjs/engine-render'
+import { assemblePrintHtml, PrintError } from './print-html'
+import { resolveMargins } from './print-settings'
+import type { PageLayoutResult } from './PageLayoutView'
+import { usePageLayout } from './use-page-layout'
+import {
+  csvNeutralizeFormulasEnabled,
+  handleExportCsv as handleExportCsvImpl,
+  type CsvExportContext,
+} from './csv-export'
 import { effectivePageBreaks, installPageBreakPreview } from './page-break-preview'
 import { mapProtectedRanges } from './protected-ranges'
-import { handleSave as handleSaveImpl, type SaveContext, type SaveOutcome } from './save-actions'
+import {
+  handleSave as handleSaveImpl,
+  stripIpcErrorWrapper,
+  type SaveContext,
+  type SaveOutcome,
+} from './save-actions'
 import {
   applyChartEdit as applyChartEditImpl,
   applyShapeEdit as applyShapeEditImpl,
   flushPendingChartDataSync,
   queueChartDataSync as queueChartDataSyncImpl,
+  queueChartRefResync,
   readChartVector as readChartVectorImpl,
   type VisualSyncContext,
 } from './visual-edit-sync'
+import { formulaResultSyncBounds } from './chart-sync-pending'
+import {
+  frameChangeEdit,
+  handleVisualCommand,
+  liveVisual,
+  visualFrameInfo,
+  type VisualArrangeContext,
+  type VisualDialogKind,
+} from './visual-arrange-actions'
+import { VisualDialog, type SizeDialogResult } from './VisualDialogs'
 
 import {
+  cellImageAddAt,
+  cellsWithin,
   createEditJournal,
+  fileCellImageAt,
   isSheetRemoved,
   hyperlinkEditAt,
+  journalHasEdits,
   journalSize,
   recordCfChange,
   recordPageSetup,
@@ -384,30 +622,41 @@ import {
   recordNoteChange,
   recordProtectedRangesChange,
   recordFilterChange,
+  recordRemoveNumfmt,
   recordSetNumfmt,
   recordSetRangeValues,
   recordSheetHidden,
+  recordSheetTabColor,
   recordSheetDuplicate,
   recordSheetInsert,
   recordSheetOrderChange,
   recordSheetRemove,
   recordSheetRename,
   recordStructuralOp,
+  restoreRemoved,
+  shiftOrRestore,
   shiftVisualForStructuralOp,
+  whenUndone,
 } from './edit-journal'
 import { shiftPinnedCells } from './formula-closure'
 import { getLang, t, aiLangDirective } from './i18n/locale'
 import { planStillMatches } from './lazy-plan'
 import { lastSurvivingScreenLine, netAxisDelta, screenToFile } from './view-transform'
 import { selectionFormatEquals, toSelectionFormat, type SelectionFormat } from './selection-format'
-import { ExcelShell } from './ExcelShell'
+import { ExcelShell, type SelectedShapeRibbon } from './ExcelShell'
 import { RecoveryDialog } from './RecoveryDialog'
+import { EncryptedWorkbookPasswordDialog } from './EncryptedWorkbookPasswordDialog'
+import { ChangeWorkbookPasswordDialog } from './ChangeWorkbookPasswordDialog'
 import { ToastHost } from './toast'
+import { showToast } from './toast-bus'
 import { AdvancedFilterDialog, type AdvancedFilterColumn } from './AdvancedFilterDialog'
 import { EquationDialog } from './EquationDialog'
 import { IconsDialog } from './IconsDialog'
 import { RecommendedChartsDialog } from './RecommendedChartsDialog'
 import { installPictureTransfer } from './picture-paste'
+import { installCellImageClear } from './cell-image-clear'
+import { cellHoldsPicture } from './cell-image-float'
+import { installCellImageEditGuard, installCellImagePreview } from './cell-image-preview'
 import { installWheelZoomSteps } from './wheel-zoom'
 import { ScreenshotDialog } from './ScreenshotDialog'
 import { SymbolDialog } from './SymbolDialog'
@@ -417,7 +666,9 @@ import {
   resetCalculationMode,
   setManualCalculation,
 } from './calc-options'
+import { applyFillSeries, fillSeriesContext } from './fill-series-apply'
 import { solveGoalSeek } from './goal-seek'
+import { applyDataTable } from './data-table'
 import {
   awaitFormulaValues,
   clearVerifiedFormulaValues,
@@ -426,8 +677,13 @@ import {
 } from './formula-values'
 import { SlicerFieldPicker, SlicerPanels, type SlicerUiState } from './SlicerPanel'
 import { WatchWindowPanel, watchKey, type WatchCell, type WatchRowValue } from './WatchWindowPanel'
+import { ExternalLinksPanel } from './ExternalLinksPanel'
+import { breakExternalLinkFlow, updateExternalLinksFlow } from './external-links-flow'
+import { externalFileTarget } from './external-link-target'
+import { applyExternalLinkValues, journalExternalLinkLiterals } from './univer-sync'
 import { TimelineFieldPicker, TimelinePanels, type TimelineUiState } from './TimelinePanel'
 import type { DefinedNameAction, DefinedNameRow } from './NameManagerDialog'
+import { workbookMediaDataUrl } from './workbook-media'
 import {
   clearVisualSelection,
   convertibleType,
@@ -435,12 +691,16 @@ import {
   installWorkbookVisuals,
   isVisualDragActive,
   setChartDialogListener,
+  rereadChartCells,
+  setVisualCommandListener,
   setVisualSelectionListener,
   subscribeChartElementSelection,
   type ChartDialogKind,
   type ChartEditData,
   type ChartVectorRead,
   type ShapeEditChanges,
+  isEditableFileVisual,
+  isEditableShape,
 } from './WorkbookVisuals'
 import { ChartFormatPane, SelectDataDialog } from './ChartPanels'
 import { handleSheetsControl, type ControlRequest } from './control'
@@ -474,6 +734,15 @@ function dateTextKind(value: string): 'date-like' | 'text' {
   return kind
 }
 
+/// Commands after which the active sheet's auto-filter may have appeared,
+/// gone or changed sheet (the Filter button's pressed echo re-reads it).
+const FILTER_ECHO_COMMANDS: ReadonlySet<string> = new Set([
+  'sheet.mutation.set-filter-range',
+  'sheet.mutation.remove-filter',
+  'sheet.command.set-worksheet-activate',
+  'sheet.operation.set-worksheet-active',
+])
+
 export function App({
   queuedWorkbookAtBoot = false,
 }: {
@@ -482,10 +751,55 @@ export function App({
   const adapterRef = useRef(new InMemoryWorkbookAdapter(initialSnapshot))
   const univerRef = useRef<UniverRuntime | null>(null)
   const lazyWorkbookRef = useRef<LazyWorkbookState | null>(null)
+  /**
+   * The cells the reader withheld from the model, read once per open (see the
+   * `readWorkbookRedactions` call in openLazyWorkbook). A ref rather than
+   * state: the readers ask about it per cell and nothing renders from it, and
+   * the marks the user adds later replace it through the same ref.
+   */
+  const redactionIndexRef = useRef<RedactionIndex | null>(null)
+  /**
+   * The same marks, in the shape the save takes (keyed by sheet name, as the
+   * package part is). Held here so a save can carry them even when nothing
+   * else in the journal is dirty — a workbook whose only pending change is a
+   * newly withheld cell is still a workbook that must be saved.
+   */
+  const redactionStatesRef = useRef<readonly SheetRedactionState[]>([])
+  /**
+   * What the part held when this workbook was opened. A mark added or cleared
+   * since then is a pending change the edit journal never sees, and the save
+   * ticks below decide whether there is anything to write from that journal
+   * alone — so without this a workbook whose only edit is a withheld cell
+   * would never autosave, and closing the tab would drop the mark silently.
+   */
+  const loadedRedactionStatesRef = useRef<readonly SheetRedactionState[] | null>(null)
+  /**
+   * The pending "what does this stand for?" question, or null when no dialog
+   * is open. State, not a ref: the dialog renders from it.
+   */
+  const [redactDialog, setRedactDialog] = useState<RedactDialogState | null>(null)
+  /**
+   * True when the reader's marks differ from what the file was opened with.
+   *
+   * Compares the two shapes as text: the marks are a handful of rectangles, and
+   * a stable serialization is both simpler and stricter than a field-by-field
+   * walk — a mark that moved by one row is a change, and both sides serialize
+   * in the same order, so the comparison is exact.
+   */
+  function redactionsPendingSave(): boolean {
+    const loaded = loadedRedactionStatesRef.current
+    return loaded !== null && hasPendingRedactionChange(redactionStatesRef.current, loaded)
+  }
   /// Univer undo/redo stack occupancy (subscribed at mount): drives the QAT button gray states
   const [univerHist, setUniverHist] = useState({ canUndo: false, canRedo: false })
   /// Set once Univer boots; mounts the app's Excel-style Find & Replace panel.
   const [findReplaceService, setFindReplaceService] = useState<IFindReplaceService | null>(null)
+  const [threadHover, setThreadHover] = useState<ThreadHover | null>(null)
+  /// Hovered number-stored-as-text cell: drives the Convert / Ignore card.
+  const [numTextHover, setNumTextHover] = useState<NumberAsTextHover | null>(null)
+  /// The note popup that is up and carries a picture (see note-hover-card.ts).
+  const [notePopupCard, setNotePopupCard] = useState<NotePopupCard | null>(null)
+  const getRuntime = useCallback(() => univerRef.current, [])
   /// True while Univer's in-cell editor is open (AutoSave must not save-reload then).
   const editingCellRef = useRef(false)
   const visualDisposablesRef = useRef<{ dispose(): void }[]>([])
@@ -498,6 +812,7 @@ export function App({
   const [pageBreakPreviewSheets, setPageBreakPreviewSheets] = useState<ReadonlySet<string>>(
     new Set(),
   )
+  const [printHost, setPrintHost] = useState<PrintPreviewHost | null>(null)
   const pageBreakLayersRef = useRef<Map<string, { dispose(): void }[]>>(new Map())
   const pageBreakIdRef = useRef(0)
   /// App-level setting, Excel-style: not stored in the file, kept across
@@ -506,21 +821,47 @@ export function App({
   /// Cross-highlight ("reading mode") of the active row/column, persisted in
   /// localStorage like the auto-save flag; off until the user opts in.
   const [crossHighlightVisible, setCrossHighlightVisible] = useState(loadCrossHighlightPreference)
+  /// Spelling preference (Review ▸ Proofing / F7), docs' spellcheck-pref shape:
+  /// localStorage-backed, default on. Session Ignore-All words ride along and
+  /// live for the app session — docs scopes them to the open document, sheets
+  /// keeps one renderer session, the white-list is harmless across files.
+  const [spellcheckOn, setSpellcheckOn] = useState(spellcheckEnabled)
+  const [spellDialogOpen, setSpellDialogOpen] = useState(false)
+  const spellSessionIgnoredRef = useRef<Set<string>>(new Set())
   const crossHighlightRef = useRef<CrossHighlightHandle | null>(null)
+  const outlineGutterRef = useRef<OutlineGutterHandle | null>(null)
   const visualInstallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const sparklineDisposablesRef = useRef<{ dispose(): void }[]>([])
   const sparklineTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const visualViewportKeyRef = useRef('')
+  const sparklineViewportKeyRef = useRef('')
   const demoVisualDisposablesRef = useRef<{ dispose(): void }[]>([])
   const demoVisualInstallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [prompt, setPrompt] = useState('')
   const [preview, setPreview] = useState<ChangePlan | null>(null)
   const [_revision, setRevision] = useState(0)
   const [workbookFile, setWorkbookFile] = useState<WorkbookFile | null>(null)
+  /// The workbook's refreshable data connections (web queries for now).
+  const [queryConnections, setQueryConnections] = useState<QueryConnection[]>([])
   const [pendingEdits, setPendingEdits] = useState(0)
+  /// The note-picture lookup reads the file through a ref: the hover-card
+  /// install lives once per runtime while the file changes across loads.
+  const workbookFileRef = useRef<WorkbookFile | null>(null)
+  useEffect(() => {
+    workbookFileRef.current = workbookFile
+  }, [workbookFile])
+  // The card follows the note it belongs to: a file reload that drops the
+  // picture (or drops the note) takes the card with it.
+  useEffect(() => {
+    setNotePopupCard((card) => {
+      if (!card) return null
+      const fresh = notePictureAt(card.sheetId, card.row, card.column)
+      return fresh ? { ...card, picture: fresh } : null
+    })
+  }, [workbookFile, pendingEdits])
   /// Whether any cell in the workbook has content — the ribbon's one-click AI
   /// action buttons are greyed out on a fully empty sheet.
   const [sheetHasContent, setSheetHasContent] = useState(false)
+  const [activeSheetId, setActiveSheetId] = useState<string | null>(null)
   const recomputeSheetContent = useCallback(() => {
     setSheetHasContent(() => {
       // A file opened from disk always counts as having content.
@@ -554,13 +895,7 @@ export function App({
   // Ref mirror for callbacks captured when an AI run starts
   const autoSaveRef = useRef(autoSave)
   autoSaveRef.current = autoSave
-  // One save at a time, shared by BOTH timers below: AutoSave ('save') and the
-  // crash-recovery copy ('recovery') used to carry independent in-flight flags,
-  // so with AutoSave on a dirty workbook could start both saves concurrently;
-  // the first finisher tears the workbook session down while the second is
-  // still reading, and the survivor reports "Unknown workbook session."
-  // (save failed) although the file was written.
-  const saveInFlightRef = useRef(false)
+  const saveGateRef = useRef(createSaveGate())
   // AutoSave tick (docs/slides parity): every 30 s and on window blur, flush
   // pending edits of the open workbook. The journal is read at tick time so
   // the interval stays stable; demo mode has no backing file and is skipped.
@@ -576,9 +911,10 @@ export function App({
       if (
         !state ||
         !shouldRunSaveTick({
-          saveInFlight: saveInFlightRef.current,
+          saveInFlight: saveGateRef.current.busy,
           hasWorkbook: true,
           journalEmpty: journalSize(state.editJournal) === 0,
+          redactionsPendingSave: redactionsPendingSave(),
           editingCell: editingCellRef.current,
           needsSaveAsNotUnsavedNew: Boolean(state.file.needsSaveAs) && !state.file.unsavedNew,
           isCsv: state.file.csvPath !== undefined,
@@ -588,10 +924,7 @@ export function App({
         })
       )
         return
-      saveInFlightRef.current = true
-      void handleSaveRef.current('save', true).finally(() => {
-        saveInFlightRef.current = false
-      })
+      void handleSaveRef.current('save', true, undefined, undefined, 'keep')
     }
     const id = window.setInterval(tick, 30_000)
     window.addEventListener('blur', tick)
@@ -610,15 +943,14 @@ export function App({
       const state = lazyWorkbookRef.current
       // The in-cell editor's pending text is not in the journal yet, a
       // converted import has no original file to recover into, and a restored
-      // recovery session is backed by the recovery copy itself. Shares the
-      // in-flight gate with the AutoSave tick above so the two saves can
-      // never race (see save-scheduler.ts).
+      // recovery session is backed by the recovery copy itself.
       if (
         !state ||
         !shouldRunSaveTick({
-          saveInFlight: saveInFlightRef.current,
+          saveInFlight: saveGateRef.current.busy,
           hasWorkbook: true,
           journalEmpty: journalSize(state.editJournal) === 0,
+          redactionsPendingSave: redactionsPendingSave(),
           editingCell: editingCellRef.current,
           needsSaveAsNotUnsavedNew: Boolean(state.file.needsSaveAs) && !state.file.unsavedNew,
           isCsv: state.file.csvPath !== undefined,
@@ -628,10 +960,7 @@ export function App({
         })
       )
         return
-      saveInFlightRef.current = true
-      void handleSaveRef.current('recovery').finally(() => {
-        saveInFlightRef.current = false
-      })
+      void handleSaveRef.current('recovery')
     }
     const id = window.setInterval(tick, 30_000)
     return () => window.clearInterval(id)
@@ -646,14 +975,39 @@ export function App({
   /// cancelled, so instead of a silent no-op the user gets an explicit offer
   /// to fully load the workbook first.
   const [fullLoadPrompt, setFullLoadPrompt] = useState<'ask' | 'tooLarge' | null>(null)
-  const fullLoadRunning = useRef(false)
+  const [encryptedPasswordPrompt, setEncryptedPasswordPrompt] = useState<{
+    readonly error: string | null
+    readonly resolve: (password: string | null) => void
+  } | null>(null)
+  const requestEncryptedWorkbookPassword = (error: string | null): Promise<string | null> =>
+    new Promise((resolve) => setEncryptedPasswordPrompt({ error, resolve }))
+  const answerEncryptedWorkbookPassword = (password: string | null): void => {
+    const prompt = encryptedPasswordPrompt
+    setEncryptedPasswordPrompt(null)
+    prompt?.resolve(password)
+  }
+  const [changeWorkbookPasswordOpen, setChangeWorkbookPasswordOpen] = useState(false)
   const [message, setMessage] = useState(t('appReadyInitial'))
+  const [cellMode, setCellMode] = useState<CellMode>('ready')
+  const sheetTabActions = useMemo(
+    () => createSheetTabActions({ univerRef, lazyWorkbookRef, notify: setMessage }),
+    [],
+  )
+  /// how far a delimited import (a .csv/.tsv opened as a workbook) is; null
+  /// when no import is running
+  const importProgress = useImportProgress()
   const [openingWorkbook, setOpeningWorkbook] = useState(
     () =>
       queuedWorkbookAtBoot ||
       new URLSearchParams(window.location.search).get('openingWorkbook') === '1',
   )
   const [emptyCsvNotice, setEmptyCsvNotice] = useState(false)
+  const [progressivePreview, setProgressivePreview] = useState<
+    'appReadOnlyIndexing' | 'appReadOnlyMetadataFailed' | null
+  >(null)
+  const previewLock = useRef<string | null>(null)
+  const lastPreviewToast = useRef(0)
+  const installingFileSkeleton = useRef(false)
   /// Zoom of the active sheet in percent, echoed by the status-bar slider.
   const [zoomPercent, setZoomPercent] = useState(100)
   const [statusBarFuncs, setStatusBarFuncs] = useState<readonly StatusBarFunc[]>(() =>
@@ -711,6 +1065,15 @@ export function App({
   /// The focused floating visual (chart/shape/image); charts surface a
   /// contextual Chart Design ribbon tab while selected.
   const [selectedVisual, setSelectedVisual] = useState<WorkbookVisualObject | null>(null)
+  const [visualDialog, setVisualDialog] = useState<{
+    kind: VisualDialogKind
+    visualId: string
+  } | null>(null)
+  /// Data URL of the cell picture opened in the full-size viewer, if any.
+  const [viewImage, setViewImage] = useState<string | null>(null)
+  const visualCommandRef = useRef<(command: string, visualId: string) => void>(() => undefined)
+  const [selectedTable, setSelectedTable] = useState<SelectedTableRibbon | null>(null)
+  const [tableCreatedSeq, setTableCreatedSeq] = useState(0)
   /// Chart panels (Select Data dialog / format task pane), opened from the
   /// ribbon or the chart context menu, keyed like chart edits.
   const [chartDialog, setChartDialog] = useState<{ kind: ChartDialogKind; editKey: string } | null>(
@@ -724,18 +1087,97 @@ export function App({
   /// journal size (pendingEdits) alone misses same-target re-edits and the
   /// ribbon echo would go stale.
   const [, setVisualEditTick] = useState(0)
-  /// In-session slicers (OOXML slicer part persistence: see the TODO in
-  /// SlicerPanel).
+  /// In-session slicers (persisted on save through the gateway's slicer
+  /// parts; restored from the file after each open — see restoreSlicerPanels).
   const [slicers, setSlicers] = useState<readonly SlicerUiState[]>([])
   const [watchOpen, setWatchOpen] = useState(false)
+  /// Data ▸ Filter echo: the active sheet carries an auto-filter (Excel shows
+  /// the Filter button pressed while it does).
+  const [filterOn, setFilterOn] = useState(false)
+  const [splitActive, setSplitActive] = useState(false)
+  // View ▸ Page Layout: the active sheet as printed pages over the grid
+  const [pageLayoutView, setPageLayoutView] = useState(false)
+  const [showRuler, setShowRuler] = useState(true)
+  // Page Layout follows the sheet: a change to cells, rows or page setup lays
+  // the pages out again, and the selection is outlined where it prints
+  const {
+    result: pageLayoutResult,
+    setResult: setPageLayoutResult,
+    activeCell: pageLayoutActiveCell,
+    setActiveCell: setPageLayoutActiveCell,
+  } = usePageLayout({
+    active: pageLayoutView,
+    getRuntime: () => univerRef.current,
+    sheetId: activeSheetId,
+    journalSize: pendingEdits,
+    build: buildPageLayout,
+  })
+  const splitRef = useRef<SplitController | null>(null)
+  const [linksOpen, setLinksOpen] = useState(false)
+  const [linkStatuses, setLinkStatuses] = useState<ExternalLinkRow[]>([])
+  const [linksBusy, setLinksBusy] = useState(false)
+  const [linksNotice, setLinksNotice] = useState<'unsaved' | null>(null)
+  // Load the workbook's links when the panel opens: the listing carries
+  // identity fields only and never probes the sources on disk, so it is cheap
+  // and reachability stays unknown (the panel's "—") until Update answers it.
+  useEffect(() => {
+    if (!linksOpen) return
+    const file = lazyWorkbookRef.current?.file
+    if (file === undefined || file.needsSaveAs) {
+      // a never-saved workbook has no file for the sidecar to list
+      setLinkStatuses([])
+      setLinksNotice('unsaved')
+      return
+    }
+    setLinksNotice(null)
+    let cancelled = false
+    void (async () => {
+      try {
+        const result = await window.desktopApi.listExternalLinks({ sessionId: file.sessionId })
+        if (!cancelled) setLinkStatuses(result.links)
+      } catch {
+        // an unreadable workbook keeps the panel empty instead of throwing
+        if (!cancelled) setLinkStatuses([])
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [linksOpen])
+  /// Re-reads the panel's rows from the session that is open *now*: a save
+  /// reopens the workbook, so the session id captured before it is gone.
+  function refreshLinkStatuses(): void {
+    const sessionId = lazyWorkbookRef.current?.file.sessionId
+    if (sessionId === undefined) {
+      setLinkStatuses([])
+      return
+    }
+    void window.desktopApi
+      .listExternalLinks({ sessionId })
+      .then((fresh) => {
+        setLinksNotice(null)
+        setLinkStatuses(fresh.links)
+      })
+      .catch(() => setLinkStatuses([]))
+  }
+  /// External-link breaks/retargets the links panel queued for the next save;
+  /// cleared once the save settles (see saveContext).
+  const pendingExternalLinkOpsRef = useRef<ExternalLinkOps | null>(null)
   const [watchCells, setWatchCells] = useState<readonly WatchCell[]>([])
   const [calcManual, setCalcManual] = useState(false)
   /// Non-null while the "Insert Slicer" field picker is open.
   const [slicerPicker, setSlicerPicker] = useState<SlicerPickerState | null>(null)
-  /// In-session timelines (same session-only model as slicers).
+  /// In-session timelines (session-only: timeline parts are not persisted yet).
   const [timelines, setTimelines] = useState<readonly TimelineUiState[]>([])
   /// Non-null while the "Insert Timeline" field picker is open.
   const [timelinePicker, setTimelinePicker] = useState<TimelinePickerState | null>(null)
+  /// True while slicer panels changed since the last restore (open) and the
+  /// next save should persist the slicers as OOXML parts. Timelines are
+  /// session-only, so they never contribute here.
+  const slicersDirtyRef = useRef(false)
+  /// File-restored controls deleted this session: their parts and references
+  /// are removed on save (nothing else may ever be listed here).
+  const removedSlicerPartsRef = useRef<{ partPath: string; cachePath: string }[]>([])
   const menuActionRef = useRef<(action: MenuAction) => void>(() => {})
   /// Where the user was when a save started: the post-save session swap
   /// reinstalls the workbook, and the install consumes this instead of
@@ -761,6 +1203,8 @@ export function App({
       mode: 'save' | 'save-as' | 'recovery',
       quiet?: boolean,
       explicitTarget?: { path: string; overwrite: boolean },
+      defaultName?: string,
+      session?: 'keep' | 'reopen',
     ) => Promise<SaveOutcome>
   >(() => Promise.resolve({ ok: false }))
   /// Latest MCP bridge handlers (assigned each render; see the install below).
@@ -772,6 +1216,12 @@ export function App({
     return commitActiveCellEditor(editor).catch(() => false)
   }, [])
   const refreshSelectionFormatRef = useRef<() => void>(() => {})
+  const refreshFilterEchoRef = useRef<() => void>(() => {})
+  /// Every zoom entry point (Ctrl+wheel, the status-bar slider, the +/- buttons)
+  /// goes through the one function the grid installs, so all of them keep
+  /// working while a cell is being edited. It takes the percent the user sees
+  /// (zoom-range.ts).
+  const applyZoomRef = useRef<(percent: number) => Promise<unknown>>(() => Promise.resolve())
   const chartEditRef = useRef<(chartPath: string, edit: ChartEditData) => void>(() => {})
   const chartVectorRef = useRef<(chartPath: string, range: string) => Promise<ChartVectorRead>>(
     () => Promise.reject(new Error('Workbook not ready.')),
@@ -780,6 +1230,7 @@ export function App({
   /// A3 editing of an existing pivot: context locked when the dialog opens, used
   /// on Apply.
   const pivotEditContextRef = useRef<PivotEditContext | null>(null)
+  const [pivotSelectionKey, setPivotSelectionKey] = useState<string | null>(null)
   const lazyPreviewRef = useRef<{
     sessionId: string
     sheetId: string
@@ -805,6 +1256,16 @@ export function App({
       timelinePicker,
       setTimelines,
       setTimelinePicker,
+      markSlicersChanged: () => {
+        slicersDirtyRef.current = true
+      },
+      recordSlicerRemoval: (control) => {
+        if (control.partPath === undefined || control.cachePath === undefined) return
+        removedSlicerPartsRef.current.push({
+          partPath: control.partPath,
+          cachePath: control.cachePath,
+        })
+      },
       setMessage,
       setPendingEdits,
     }
@@ -828,12 +1289,38 @@ export function App({
       pivotContext,
       queueDemoVisualInstall,
       refreshLazyVisuals,
+      refreshCellImages,
     }
   }
 
   /** App-scope refs/state bundle for the extracted data-tool actions (data-tools-actions.ts). */
   function dataToolsContext(): DataToolsContext {
     return { univerRef, lazyWorkbookRef, setMessage, setPendingEdits, setAdvancedFilterColumns }
+  }
+
+  function tableDesignContext(): TableDesignContext {
+    return {
+      univerRef,
+      lazyWorkbookRef,
+      setMessage,
+      setPendingEdits,
+      refreshSelection: () => refreshSelectionFormatRef.current(),
+      onTableCreated: () => setTableCreatedSeq((seq) => seq + 1),
+    }
+  }
+
+  function requestVisualInstall(): void {
+    const runtime = univerRef.current
+    if (!runtime) return
+    queueVisualInstall(
+      runtime,
+      lazyWorkbookRef,
+      visualDisposablesRef,
+      visualInstallTimerRef,
+      chartEditRef,
+      chartVectorRef,
+      shapeEditRef,
+    )
   }
 
   function pageLayoutContext(): PageLayoutContext {
@@ -843,19 +1330,7 @@ export function App({
       setMessage,
       setPendingEdits,
       refreshPageBreakPreview,
-      requestVisualInstall: () => {
-        const runtime = univerRef.current
-        if (!runtime) return
-        queueVisualInstall(
-          runtime,
-          lazyWorkbookRef,
-          visualDisposablesRef,
-          visualInstallTimerRef,
-          chartEditRef,
-          chartVectorRef,
-          shapeEditRef,
-        )
-      },
+      requestVisualInstall,
       runOps: runUiOps,
     }
   }
@@ -886,7 +1361,7 @@ export function App({
               if (state.flags.preloadComplete) return true
               const runtime = univerRef.current
               if (runtime && !state.flags.preloadRunning) {
-                void preloadEntireWorkbook(runtime, lazyWorkbookRef, setMessage)
+                void startFullLoad(runtime, lazyWorkbookRef, setMessage)
               }
               return false
             },
@@ -901,11 +1376,30 @@ export function App({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per renderer; reads the latest state through refs
   }, [])
 
+  function reportFullLoadGate(
+    verdict: Exclude<ReorderGateVerdict, 'allow'>,
+    tooLarge: string,
+  ): void {
+    if (verdict === 'offerFullLoad') setFullLoadPrompt('ask')
+    else if (verdict === 'loading') {
+      setMessage(t('appFullLoadRunning'))
+      showToast(t('appFullLoadRunning'), 'info')
+    } else {
+      const message =
+        verdict === 'workbookTooLarge'
+          ? tooLarge
+          : t(verdict === 'valueModeFormulas' ? 'appSortValueModeFormulas' : 'appSortRangeTooLarge')
+      setMessage(message)
+      showToast(message, 'info')
+    }
+  }
+
   function csvExportContext(): CsvExportContext {
     return {
       univerRef,
       lazyWorkbookRef,
       setMessage,
+      reportFullLoadGate,
       requestSaveAs: () => void handleSaveRef.current('save-as'),
     }
   }
@@ -916,10 +1410,52 @@ export function App({
       lazyWorkbookRef,
       setMessage,
       openLazyWorkbook,
+      setPendingEdits,
       readCells: (addresses, sheetId) => readCellsImpl(readContext(), addresses, sheetId),
+      // null until the file's own part has been read: an empty array means
+      // "clear the part" to the gateway, and a save that lands before the read
+      // would wipe the withheld-cell marks the file already carries.
+      redactionStates: () =>
+        loadedRedactionStatesRef.current === null ? null : redactionStatesRef.current,
+      redactionsPending: redactionsPendingSave,
+      slicerState: () => {
+        // Only a session that changed its slicers rides them on the save:
+        // untouched panels keep their parts byte-identical (raw-copied), and
+        // a file without slicers never gains any.
+        if (!slicersDirtyRef.current) return null
+        if (slicers.length === 0 && removedSlicerPartsRef.current.length === 0) {
+          return null
+        }
+        return {
+          slicers: slicers.map((slicer) => ({
+            sheetId: slicer.sheetId,
+            pivotPath: slicer.pivotPath,
+            sourceName: slicer.fieldName,
+            caption: slicer.caption ?? slicer.fieldName,
+            ...(slicer.name === undefined ? {} : { name: slicer.name }),
+            ...(slicer.partPath === undefined ? {} : { partPath: slicer.partPath }),
+            ...(slicer.cachePath === undefined ? {} : { cachePath: slicer.cachePath }),
+            ...(slicer.cacheName === undefined ? {} : { cacheName: slicer.cacheName }),
+            items: slicer.members.map((member) => ({
+              x: member.x,
+              selected: slicer.selected.includes(member.member),
+            })),
+          })),
+          removals: removedSlicerPartsRef.current.map((removal) => ({ ...removal })),
+        }
+      },
+      externalLinkOps: () => pendingExternalLinkOpsRef.current,
       stashViewRestore: (view) => {
         viewRestoreRef.current = view
       },
+    }
+  }
+
+  function refreshCellImages(): void {
+    cellPicturesChanged()
+    const runtime = univerRef.current
+    if (runtime) {
+      queueSparklineInstall(runtime, lazyWorkbookRef, sparklineDisposablesRef, sparklineTimerRef)
     }
   }
 
@@ -935,6 +1471,23 @@ export function App({
     }
   }
 
+  function visualArrangeContext(): VisualArrangeContext {
+    return {
+      univerRef,
+      lazyWorkbookRef,
+      shapeEditRef,
+      setMessage,
+      refreshLazyVisuals,
+      setPendingEdits,
+      openDialog: (kind, visualId) => setVisualDialog({ kind, visualId }),
+      resyncChart: (state, editKey) => queueChartRefResync(visualSyncContext(), state, editKey),
+      refreshCellImages,
+      viewImage: setViewImage,
+    }
+  }
+  visualCommandRef.current = (command, visualId) =>
+    handleVisualCommand(visualArrangeContext(), command, visualId)
+
   function proposeOperations(
     operations: readonly WorkbookOperation[],
     summary: string,
@@ -947,7 +1500,7 @@ export function App({
   }
 
   // ---- AI: real LLM agent (falls back to the deterministic planner above
-  // when no provider is configured — see isAgentConfigured/handleSend) ----
+  // when no provider is configured — see sendRoute/handleSend) ----
   const [aiSettings, setAiSettingsState] = useState<AiSettings | null>(null)
   const aiSettingsRef = useRef<AiSettings | null>(null)
   aiSettingsRef.current = aiSettings
@@ -975,6 +1528,22 @@ export function App({
   // Display history survives restarts via localStorage; the AgentLoop's model
   // context does not, so restored turns are read-only transcript.
   const [chat, setChat] = useState<readonly AiChatMessage[]>([])
+  // A browser-approved Genspark login landed (from the chat's sign-in button
+  // or any other surface): confirm it where the user is and retire the inline
+  // sign-in buttons — nothing else in an editor view changes visibly on login.
+  useEffect(
+    () =>
+      window.desktopApi?.onGskLoginLanded?.(() => {
+        gskLoggedInRef.current = true
+        setChat((prev) =>
+          prev.some((m) => m.loginRequired)
+            ? prev.map((m) => (m.loginRequired ? { ...m, loginRequired: false } : m))
+            : prev,
+        )
+        showToast(t('aiGskLoginOk'), 'success')
+      }),
+    [],
+  )
   /** History loaded from project-store (read-only transcript, not fed to the model) */
   const [historicChat, setHistoricChat] = useState<readonly AiChatMessage[]>([])
   // ── Chat attachments (same structure as docs/slides: text types go through the
@@ -983,6 +1552,13 @@ export function App({
   const [attachNotice, setAttachNotice] = useState<string | null>(null)
   const attachmentsRef = useRef(attachments)
   attachmentsRef.current = attachments
+  const [attachedSkills, setAttachedSkills] = useState<readonly string[]>([])
+  const attachedSkillsRef = useRef(attachedSkills)
+  attachedSkillsRef.current = attachedSkills
+  const toggleSkill = (name: string) =>
+    setAttachedSkills((prev) =>
+      prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name],
+    )
   /** Attachments consumed by earlier sends this session: sending clears the composer, but the
       files skill must keep reading them mid-run and in follow-up turns. Deduped by path. */
   const sentAttachmentsRef = useRef<readonly AttachmentMeta[]>([])
@@ -999,6 +1575,9 @@ export function App({
   /** The shell can repeat its queued-open nudge while the renderer starts.
    * Only one picker/open request may own the workbook session at a time. */
   const workbookOpeningRef = useRef(false)
+  /** The user stopped the delimited import rather than the file selection:
+   *  the open ends with nothing opened, but it is not a failed open. */
+  const importCancelledRef = useRef(false)
   /** Current session's projectId/chatId (resolved when the workbook opens) */
   const chatRefIdsRef = useRef<{ projectId: string; chatId: string } | null>(null)
 
@@ -1012,6 +1591,19 @@ export function App({
     [],
   )
 
+  // The sidecar process died, so every session id this tab holds is unknown
+  // to the replacement. Record the crash: the next range read re-opens the
+  // workbook through the normal open path and adopts a live session. Only an
+  // actual process death reaches here — a session the app closed or swapped
+  // on purpose is not a crash and must not re-open anything.
+  useEffect(
+    () =>
+      window.desktopApi?.onSidecarCrashed?.(() => {
+        noteSidecarCrash()
+      }) ?? (() => undefined),
+    [],
+  )
+
   useEffect(() => {
     setVisualSelectionListener({
       select: (visual) =>
@@ -1019,9 +1611,11 @@ export function App({
       deselect: () => setSelectedVisual(null),
     })
     setChartDialogListener((editKey, dialog) => setChartDialog({ kind: dialog, editKey }))
+    setVisualCommandListener((command, visualId) => visualCommandRef.current(command, visualId))
     return () => {
       setVisualSelectionListener(null)
       setChartDialogListener(null)
+      setVisualCommandListener(null)
     }
   }, [])
 
@@ -1234,6 +1828,10 @@ export function App({
   const runToolsRef = useRef<
     Array<{ name: string; summary: string; isError?: boolean; input?: string; output?: string }>
   >([])
+  /** tokens billed so far in the in-flight run (summed across turns) */
+  const runUsageRef = useRef<AiTokenUsageView | undefined>(undefined)
+  /** tokens billed across the session (the composer chip) */
+  const [sessionUsage, setSessionUsage] = useState<AiTokenUsageView | undefined>(undefined)
   /** AI plans apply asynchronously after propose_operations returns. Run
    * completion waits for these before doing the run's single auto-save. */
   const aiApplyPromisesRef = useRef<Promise<boolean>[]>([])
@@ -1242,6 +1840,61 @@ export function App({
   const runLastTextRef = useRef('')
   /** true once any tool of the run mutated the workbook */
   const runMutatedRef = useRef(false)
+
+  /** the run in flight: nothing applied yet, its first undo entry is pinned, or an edit kept none */
+  const runPointRef = useRef<'none' | 'pinned' | 'lost'>('none')
+  /** which run (or chat) is current: an apply that finishes after it changed is nobody's edit here */
+  const runSerialRef = useRef(0)
+
+  /** One batch of the run in flight landed; `entry` holds it in the undo history, if anything does. */
+  function noteRunEdit(entry: object | undefined, dropped: boolean): void {
+    if (entry) {
+      if (runPointRef.current !== 'none') return
+      runPointRef.current = 'pinned'
+      patchLastAssistant((message) => ({ ...message, snapshot: { first: entry } }))
+      return
+    }
+    // an edit undo cannot take back: reverting the run would leave it in place
+    runPointRef.current = 'lost'
+    patchLastAssistant((message) => ({ ...message, snapshot: undefined }))
+    // and nothing older can be walked back to across a batch the history dropped
+    if (dropped) setChat(dropStackPoints)
+  }
+  /** undo entries the last roll-back took out, while they can still be redone from its reply */
+  const rollbackPendingRef = useRef<readonly object[] | null>(null)
+  const rollbackInFlightRef = useRef(false)
+  /** revision points already stepped back: a second activation of the same reply does nothing */
+  const spentPointsRef = useRef(new WeakSet<object>())
+  const rollbackSyncQueuedRef = useRef(false)
+
+  /** Bring the replies' roll-back actions in line with the workbook's history as it stands. */
+  function syncRollbackPoints(): void {
+    // a save is rebuilding the stacks: the carried history is not installed yet
+    if (rollbackInFlightRef.current || hasPendingUndoCarry()) return
+    const stacks = undoRedoStacks(univerRef.current)
+    const pending = rollbackPendingRef.current
+    const standing = pending ? rollbackStanding(pending, stacks) : null
+    if (standing) rollbackPendingRef.current = standing.state === 'reverted' ? standing.items : null
+    setChat((previous) => {
+      const settled =
+        standing?.state === 'reapplied'
+          ? unmarkRolledBack(previous)
+          : standing?.state === 'gone'
+            ? settleRolledBack(previous)
+            : previous
+      return dropLostPoints(settled, stacks)
+    })
+  }
+
+  /** Deferred: a history install pushes entry by entry, and only the finished stacks count. */
+  function queueRollbackSync(): void {
+    if (rollbackSyncQueuedRef.current) return
+    rollbackSyncQueuedRef.current = true
+    setTimeout(() => {
+      rollbackSyncQueuedRef.current = false
+      syncRollbackPoints()
+    }, 0)
+  }
 
   const agentLoopRef = useRef<AgentLoop | null>(null)
   if (!agentLoopRef.current) {
@@ -1321,6 +1974,11 @@ export function App({
             }
           })
         },
+        onUsage: (usage) => {
+          runUsageRef.current = addTokenUsage(runUsageRef.current, usage)
+          setSessionUsage((prev) => addTokenUsage(prev, usage))
+          patchLastAssistant((entry) => ({ ...entry, usage: runUsageRef.current }))
+        },
         onDone: ({ text, cancelled, turnLimit, truncated }) => {
           // Prefer tool summaries when the model finished via tools with no prose
           // (agent-core fills history with COMPLETED_VIA_TOOLS_TEXT so follow-ups
@@ -1399,11 +2057,14 @@ export function App({
             return next
           })
           // Signed-out failures get an inline sign-in button; detected via
-          // gsk status rather than matching the localized error text
+          // gsk status rather than matching the localized error text — but only
+          // when Genspark is the provider: a BYOK user's error (e.g. their own
+          // provider's rate limit) must not advertise a Genspark sign-in (genoffice#1948)
           void window.desktopApi
             .aiGskStatus()
             .then((status) => {
               if (status.loggedIn) return
+              if ((aiSettingsRef.current?.provider ?? 'genspark') !== 'genspark') return
               setChat((previous) => {
                 const next = [...previous]
                 const last = next.at(-1)
@@ -1419,17 +2080,6 @@ export function App({
         },
       },
     })
-  }
-
-  function isAgentConfigured(): boolean {
-    const settings = aiSettingsRef.current
-    if (!settings) return false
-    const config = settings.providers[settings.provider]
-    if (!config?.model) return false
-    // Genspark's key never lands in the settings file; the main process injects
-    // it from the gsk login state. When logged out, requests return an error
-    // guiding sign-in — not intercepted here.
-    return settings.provider === 'genspark' || !!config.apiKey
   }
 
   /** Image attachments read as base64 and sent multimodal with this user message
@@ -1457,9 +2107,32 @@ export function App({
     return images
   }
 
-  function runAgent(instruction: string, sentAttachments: readonly AttachmentMeta[]): void {
+  /** the attached skills' full text in front of the request; a skill that vanished is skipped */
+  const withSkillBodies = async (instruction: string, names: readonly string[]) => {
+    if (names.length === 0) return instruction
+    const bodies = await Promise.all(
+      names.map(async (name) => {
+        try {
+          return { name, body: await window.desktopApi.skillText(name) }
+        } catch {
+          return null
+        }
+      }),
+    )
+    return withAttachedSkills(
+      instruction,
+      bodies.filter((b): b is { name: string; body: string } => b !== null),
+    )
+  }
+
+  function runAgent(
+    instruction: string,
+    sentAttachments: readonly AttachmentMeta[],
+    sentSkills: readonly string[] = [],
+  ): void {
     const loop = agentLoopRef.current
     if (!instruction.trim() || !loop || loop.busy || runStartingRef.current) return
+    if (rollbackInFlightRef.current) return
     runStartingRef.current = true
     // Freeze the selection scope for the whole run: users go on clicking around
     // while the AI works, so a live read would retarget "this column" mid-run.
@@ -1468,17 +2141,24 @@ export function App({
     aiApplyPromisesRef.current = []
     runLastTextRef.current = ''
     runMutatedRef.current = false
+    runPointRef.current = 'none'
+    runSerialRef.current += 1
     setAiBusy(true)
     setMessage(t('appAiThinking'))
     appendChat({ role: 'assistant', text: '', tools: [], streaming: true })
     void collectImageAttachments(sentAttachments)
-      .then((images) => {
+      .then(async (images) => {
+        const modelInstruction = await withSkillBodies(instruction, sentSkills)
         runStartingRef.current = false
-        loop.run(instruction, images)
+        loop.run(modelInstruction, images)
       })
-      .catch(() => {
+      .catch(async () => {
+        // an unreadable image must not strand the run, nor drop the skills the user attached
+        const modelInstruction = await withSkillBodies(instruction, sentSkills).catch(
+          () => instruction,
+        )
         runStartingRef.current = false
-        loop.run(instruction)
+        loop.run(modelInstruction)
       })
   }
 
@@ -1509,6 +2189,13 @@ export function App({
     mergeAttachments(await window.desktopApi.addPastedImage(data, ext))
   }
 
+  /** Files handed over with a request join the composer first, so the send that follows consumes them like picked ones. */
+  function handleAttach(files: readonly AttachmentMeta[]): void {
+    const seen = new Set(attachmentsRef.current.map((a) => a.path))
+    attachmentsRef.current = [...attachmentsRef.current, ...files.filter((a) => !seen.has(a.path))]
+    setAttachments(attachmentsRef.current)
+  }
+
   function handleRemoveAttachment(path: string): void {
     setAttachments((prev) => prev.filter((a) => a.path !== path))
   }
@@ -1530,12 +2217,15 @@ export function App({
     agentLoopRef.current?.reset()
     setAiRunScope(undefined)
     setAiBusy(false)
+    rollbackPendingRef.current = null
+    runSerialRef.current += 1
     setChat([])
     setHistoricChat([])
     // Unsent composer attachments would otherwise ride into the next chat's
     // file context (availableAttachments merges sent + live) — same as docs
     // (#224) and slides. The typed draft itself is kept.
     setAttachments([])
+    setAttachedSkills([])
     setAttachNotice(null)
     sentAttachmentsRef.current = []
     setPreview(null)
@@ -1547,11 +2237,207 @@ export function App({
    * preview-then-apply path handlePlan/handleLazyPlan already exercise. */
   /** App-scope refs bundle for the extracted workbook readers (ai/workbook-readers.ts). */
   function readContext(): WorkbookReadContext {
-    return { univerRef, lazyWorkbookRef, adapterRef }
+    return { univerRef, lazyWorkbookRef, adapterRef, redactionIndexRef }
+  }
+
+  /**
+   * The index the grid, the tint and the model all read.
+   *
+   * `redactionStatesRef` holds the marks in file coordinates — where the
+   * reader put them, and where a save writes them. The grid is somewhere else
+   * after this session's row and column edits, so the index is derived by
+   * replaying the journal's structural ops rather than by moving the marks and
+   * trying to move them back on undo. The journal is already how a streamed
+   * viewport survives the same shift, and it cancels an insert/remove pair on
+   * undo, so a mark follows the grid for free and returns with ⌘Z.
+   */
+  function rebuildRedactionIndex(): void {
+    const journal = lazyWorkbookRef.current?.editJournal
+    if (!journal) return
+    const sheets = getActiveSheetInfo().sheets
+    const idByName = new Map(sheets.map((sheet) => [sheet.name, sheet.id]))
+    const onScreen = statesOnScreen(redactionStatesRef.current, (name) => {
+      const id = idByName.get(name)
+      return id === undefined ? [] : (journal.structuralOps.get(id) ?? [])
+    })
+    redactionIndexRef.current = indexFor(onScreen, sheets)
   }
 
   function getActiveSheetInfo(): ActiveSheetInfo {
     return getActiveSheetInfoImpl(readContext(), aiRunScopeRef.current)
+  }
+
+  /**
+   * Re-derive the index whenever the grid's structure changes.
+   *
+   * A row inserted above a mark leaves it covering whatever shifted down into
+   * its place, and the app looks right the whole time — the tint is drawn from
+   * the mark — so the leak only appears in the saved file, on the next open, on
+   * someone else's machine. The AI's own inserts are refused while a mark would
+   * move (`ai/redact-guard.ts`); a person inserting a row from the grid is the
+   * case no guard sees.
+   */
+  const watchStructuralEditsForMarks = (): void => {
+    const api = univerRef.current?.univerAPI
+    if (!api) return
+    api.onCommandExecuted((command: { id?: string }) => {
+      if (!command?.id || !STRUCTURAL_EDIT_COMMAND_PATTERN.test(command.id)) return
+      rebuildRedactionIndex()
+    })
+  }
+
+  /** Turn a grid right-click into either a dialog or an immediate clear. */
+  function onRedactSelection(request: SelectionRequest) {
+    const state = lazyWorkbookRef.current
+    if (!state) return
+    const workbook = univerRef.current?.univerAPI.getActiveWorkbook()
+    const sheetName = workbook?.getSheetBySheetId(request.sheetId)?.getSheetName()
+    const intent = redactIntentFor(request, redactionIndexRef.current ?? NO_REDACTIONS, (id) =>
+      workbook?.getSheetBySheetId(id)?.getSheetName(),
+    )
+    if (intent.kind === 'ignore') return
+    if (intent.kind === 'clear') {
+      // The tint was clicked on the grid, so what arrives is in screen
+      // coordinates; the store keeps file coordinates. Same translation the
+      // create path makes, so the two actually meet.
+      const clearOps = lazyWorkbookRef.current?.editJournal.structuralOps.get(request.sheetId) ?? []
+      const clearRow = screenToFile(clearOps, 'row', intent.mark.startRow)
+      const clearEndRow = screenToFile(clearOps, 'row', intent.mark.endRow)
+      const clearCol = screenToFile(clearOps, 'column', intent.mark.startColumn)
+      const clearEndCol = screenToFile(clearOps, 'column', intent.mark.endColumn)
+      // The same gesture that withheld it stops withholding it — one item, and
+      // no second string in a locale set that must not grow.
+      const marked =
+        clearRow === null || clearEndRow === null || clearCol === null || clearEndCol === null
+          ? undefined
+          : redactionStatesRef.current
+              .find((entry) => entry.sheetName === intent.sheetName)
+              ?.marks.find(
+                (mark) =>
+                  mark.startRow === clearRow &&
+                  mark.endRow === clearEndRow &&
+                  mark.startColumn === clearCol &&
+                  mark.endColumn === clearEndCol,
+              )
+      const next =
+        clearRow === null || clearEndRow === null || clearCol === null || clearEndCol === null
+          ? redactionStatesRef.current
+          : clearMark(redactionStatesRef.current, intent.sheetName, {
+              ...intent.mark,
+              startRow: clearRow,
+              endRow: clearEndRow,
+              startColumn: clearCol,
+              endColumn: clearEndCol,
+            })
+      redactionStatesRef.current = next
+      rebuildRedactionIndex()
+      // The tint is the only thing the mark ever did to the reader's own
+      // formatting, so clearing has to take it back off.
+      if (marked && workbook) {
+        try {
+          restoreCellFill(
+            univerRef.current!,
+            request.sheetId,
+            workbook.getSheetBySheetId(request.sheetId)!.getRange(a1Of(intent.mark)) as never,
+            marked.previousFill,
+            workbook.getId(),
+          )
+        } catch {
+          // A cell the grid will not hand out (filtered out, never loaded) is
+          // not a reason to keep the mark; the mark is already gone.
+        }
+      }
+      return
+    }
+    // A single cell offers its own text as the label, so the common case is
+    // one word of typing; a range has no text and starts empty.
+    let seed = ''
+    if (request.isSingleCell) {
+      try {
+        seed =
+          (
+            workbook
+              ?.getSheetBySheetId(request.sheetId)
+              ?.getRange(`${columnLabel(request.startColumn)}${request.startRow + 1}`)
+              .getValue() as string | undefined
+          )?.slice(0, 24) ?? ''
+      } catch {
+        // An unreadable cell just means no seed offered.
+      }
+    }
+    setRedactDialog({ ...intent.dialog, seed })
+    if (sheetName === undefined) setRedactDialog(null)
+  }
+
+  /** Commit the label the reader typed. */
+  function onRedactConfirm(label: string) {
+    const pending = redactDialog
+    setRedactDialog(null)
+    if (!pending) return
+    const clean = sanitizeLabel(label)
+    if (!clean) return
+    const workbook = univerRef.current?.univerAPI.getActiveWorkbook()
+    const worksheet = workbook?.getSheetBySheetId(pending.sheetId)
+    // A mark is written into the package part, so it has to name the cell the
+    // FILE has, not the one the grid is showing: this session may have
+    // inserted rows above it that the file has never seen. `screenToFile`
+    // answers null for a row inserted this session — it has no file coordinate
+    // to write down — so the reader is told to save rather than handed a mark
+    // the save would later shift a second time.
+    const ops = lazyWorkbookRef.current?.editJournal.structuralOps.get(pending.sheetId) ?? []
+    const startRow = screenToFile(ops, 'row', pending.startRow)
+    const endRow = screenToFile(ops, 'row', pending.endRow)
+    const startColumn = screenToFile(ops, 'column', pending.startColumn)
+    const endColumn = screenToFile(ops, 'column', pending.endColumn)
+    if (startRow === null || endRow === null || startColumn === null || endColumn === null) {
+      showToast(t('redactNeedsSavedRow'), 'error')
+      return
+    }
+    const inFile = { startRow, endRow, startColumn, endColumn }
+    // buildMark reads the fill, paints the tint and returns both, so the mark
+    // cannot be assembled without the value that has to be restored later. The
+    // tint is drawn on the grid, so it takes the screen bounds.
+    let mark: MarkKey & { label: string; previousFill: string | null } = {
+      ...inFile,
+      label: clean,
+      previousFill: null,
+    }
+    try {
+      if (worksheet) {
+        mark = buildMark(worksheet, a1Of(pending), clean, {
+          startRow: pending.startRow,
+          endRow: pending.endRow,
+          startColumn: pending.startColumn,
+          endColumn: pending.endColumn,
+        })
+        // buildMark echoes the bounds it was handed; the stored copy is the
+        // file-coord one, the painted one is the screen one.
+        mark = { ...mark, ...inFile }
+      }
+    } catch {
+      // A range the grid will not hand out still gets its mark; it just goes
+      // unmarked on screen, which is the same state the reader is in anyway
+      // for a sheet that has not finished streaming.
+    }
+    const next = addMark(redactionStatesRef.current, pending.sheetName, mark)
+    redactionStatesRef.current = next
+    // Not `indexFor(next, …)`: the states are in file coordinates now, and the
+    // index the grid reads has to be the screen ones. The same replay the
+    // loaded marks go through covers this one.
+    rebuildRedactionIndex()
+  }
+
+  /** `A1:B2` for a mark's rectangle, for the range the tint is painted on. */
+  function a1Of(area: {
+    startRow: number
+    endRow: number
+    startColumn: number
+    endColumn: number
+  }): string {
+    return (
+      `${columnLabel(area.startColumn)}${area.startRow + 1}:` +
+      `${columnLabel(area.endColumn)}${area.endRow + 1}`
+    )
   }
 
   function sheetsSkillDeps(): SheetsSkillDeps {
@@ -1586,22 +2472,33 @@ export function App({
         traceWorkbookPrecedents(readContext(), sheetId, address),
       traceDependents: (sheetId, address) =>
         traceWorkbookDependents(readContext(), sheetId, address),
+      redactions: () => redactionIndexRef.current ?? NO_REDACTIONS,
       proposeOperations,
       createDocument: (request) => createAiDocument({ univerRef, lazyWorkbookRef }, request),
     }
   }
 
   useEffect(() => {
-    void window.desktopApi.getAiSettings().then(setAiSettingsState)
+    const loadSettings = () => void window.desktopApi.getAiSettings().then(setAiSettingsState)
+    loadSettings()
+    return window.desktopApi.onAiSettingsChanged?.(loadSettings)
   }, [])
 
   useEffect(() => {
     // Univer paints the grid on canvas, so it can't follow the CSS tokens —
-    // mirror the <html data-theme> state into its official darkMode flag
+    // mirror the canvas state into its official darkMode flag: an explicit
+    // <html data-doc-theme> pin (genoffice#1811) wins, otherwise the <html data-theme>
+    // state as before
     const prefersDark = window.matchMedia('(prefers-color-scheme: dark)')
-    const isDarkTheme = () =>
-      document.documentElement.getAttribute('data-theme') === 'dark' ||
-      (!document.documentElement.hasAttribute('data-theme') && prefersDark.matches)
+    const isDarkTheme = () => {
+      const docAttr = document.documentElement.getAttribute('data-doc-theme')
+      if (docAttr === 'dark') return true
+      if (docAttr === 'light') return false
+      return (
+        document.documentElement.getAttribute('data-theme') === 'dark' ||
+        (!document.documentElement.hasAttribute('data-theme') && prefersDark.matches)
+      )
+    }
     const runtime = createUniver({
       // green selection/highlight instead of Univer's default blue
       theme: greenTheme,
@@ -1620,7 +2517,10 @@ export function App({
           numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS),
           // last wins per namespace: feed the alert-patched pack through so
           // both sheets-ui patches survive the shallow merge
-          insertRowsBelowLocale(numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS)),
+          hideFromAiLocale(
+            insertRowsBelowLocale(numberAsTextAlertLocale(UniverPresetSheetsCoreEnUS)),
+            'en',
+          ),
         ),
       },
       presets: [
@@ -1660,6 +2560,7 @@ export function App({
     // must precede the first render: the filter render module registers at
     // lifecycle Rendered, and Excel draws no outline around a filtered range
     installFilterRangeOutlineSuppression(runtime)
+    installVeryHiddenSheetGuard(runtime, lazyWorkbookRef)
     loadSnapshotIntoUniver(runtime, initialSnapshot, 'new-workbook', 'Untitled')
     univerRef.current = runtime
     // The hidden spare can have a canvas/editor before Univer finishes booting.
@@ -1673,6 +2574,53 @@ export function App({
     installInjectorResolutionGuard(runtime)
     // find-bar reveals share scrollToCell's broken freeze offset (r135)
     const findRevealDispose = installFindRevealFix(runtime)
+    // the grid is sized to the data, so a blank sheet stops scrolling a few
+    // columns past its last cell; this extends it ahead of the viewport
+    const gridGrowthDispose = installGridGrowth(runtime)
+    // View ▸ Split: panes drawn as a freeze that stays out of the journal
+    const split = installSplit(runtime, setSplitActive)
+    splitRef.current = split
+    // Excel's scroll thumbs: sized by the used range and the view, not the sheet
+    const virtualScrollbarDispose = installVirtualScrollbar(runtime)
+    // pictures, charts and shapes stop at the scrollbars instead of covering them
+    const floatClipDispose = installFloatDomScrollbarClip(runtime)
+    // the canvas follows its host even while the page is too busy for Univer's
+    // idle-time resize
+    const canvasResizeDispose = installCanvasResize(runtime)
+    // Univer places the open cell editor once; keep it on its cell while the
+    // grid scrolls (the bridge refresh is a no-op when no editor is open)
+    const editorScrollFollow = installEditorScrollFollow(runtime)
+    /// Zoom with a cell editor open. `worksheet.zoom()` runs
+    /// SetZoomRatioCommand, whose handler returns false while the editor is
+    /// visible (Excel zooms anyway); the operation it delegates to is the same
+    /// call without that guard, so every entry point uses it to stay one path.
+    /// Two things the command did for us have to be done here: the facade's
+    /// SheetZoomChanged event only fires for the command, and the editor
+    /// overlay sits wherever Univer last placed it — on open, or on the last
+    /// scroll — so it is re-placed on the next frame. It takes the percent the
+    /// user sees and draws it at the platform's ratio (zoom-range.ts). Unlike
+    /// `worksheet.zoom()` the operation has no 0.1 floor, so 10% on a Mac
+    /// draws at 0.075 and is still 10% in the status bar and the file.
+    const applyZoom = (percent: number): Promise<unknown> => {
+      const workbook = runtime.univerAPI.getActiveWorkbook()
+      const sheet = workbook?.getActiveSheet()
+      if (!workbook || !sheet) return Promise.resolve()
+      const landed = runtime.univer
+        .__getInjector()
+        .get(ICommandService)
+        .executeCommand(SET_ZOOM_OPERATION, {
+          unitId: workbook.getId(),
+          subUnitId: sheet.getSheetId(),
+          zoomRatio: ratioFromPercent(percent),
+        })
+      setZoomPercent(clampZoomPercent(percent))
+      setAiSelectionAskAnchor(null)
+      editorScrollFollow.refresh()
+      return landed
+    }
+    applyZoomRef.current = applyZoom
+    // Excel's Ready / Enter / Edit indicator in the status bar
+    const cellModeDispose = installCellModeWatch(runtime, setCellMode)
     // Load-time wrap-row measures queue until Univer's auto-height
     // interceptor exists (lifecycle Rendered).
     const wrapMeasureDisposable = installWrapMeasureLifecycle(runtime)
@@ -1685,12 +2633,15 @@ export function App({
       crossHighlightRef.current?.refresh()
     }
     const offThemeChanged = window.desktopApi?.onThemeChanged?.(applyUniverDark)
+    const offDocThemeChanged = window.desktopApi?.onDocumentThemeChanged?.(applyUniverDark)
     prefersDark.addEventListener('change', applyUniverDark)
     // Undo/redo stack occupancy: the QAT buttons grey out when there is nothing to apply
     const undoRedoService = runtime.univer.__getInjector().get(IUndoRedoService)
     const undoRedoSub = undoRedoService.undoRedoStatus$.subscribe(
-      ({ undos, redos }: { undos: number; redos: number }) =>
-        setUniverHist({ canUndo: undos > 0, canRedo: redos > 0 }),
+      ({ undos, redos }: { undos: number; redos: number }) => {
+        setUniverHist({ canUndo: undos > 0, canRedo: redos > 0 })
+        queueRollbackSync()
+      },
     )
     // Programmatic installs (viewport streaming, file loads, merges, row
     // heights, notes, CF/filter rules) run through the same undoable commands
@@ -1707,6 +2658,7 @@ export function App({
     installLoadAutoHeightGate()
     installBorderOverflowExclusionFix()
     installCfEmptySheetFastPath()
+    installOtherFormulaAnchor()
     installCellClipAnchorFix()
     // Borders stored on a merged range's main cell must render their edge
     // segments like Excel; stock Univer drops them entirely.
@@ -1719,19 +2671,36 @@ export function App({
     installRtlTextDirectionFix()
     // sheetView rightToLeft="1": mirror the grid geometry (column A on the
     // right, headers on the right) while keeping logical indices.
+    installSparseSheetRender()
+    installGridlinePrecision()
+    // Excel's two-pixel selection outline
+    installExcelSelectionBorder()
     installRtlGridMirror()
+    installDeferredVerticalThumb()
+    // Univer defines the right-to-left command/mutation pair but never
+    // registers it; without this the View tab's toggle would silently no-op.
+    installRightToLeftCommand(runtime)
     installRichTextBidiFix()
     // Excel's "Center Across Selection": center anchor text over its run of
     // blank same-format neighbors instead of folding it inside one cell.
     installCenterContinuousRender()
+    installExcelFilterButton()
     // Paragraph-sized plain text cells: draw only the slice that can reach the
     // clip box instead of shaping the whole string every frame.
     installLongTextRender()
+    // A whole-cell superscript/subscript (Home ribbon, or <vertAlign> in the
+    // file) must draw raised/lowered; Univer's plain painter ignores `va`.
+    installVertAlignRender()
     installAutofitWrapBudget()
     // Wrapped auto rows must stack Excel's per-font row height, not the
     // canvas line box (Calibri 10: 12.75 pt per line, not ~10 pt).
     installAutofitLinePitch()
     installHeaderUnhideDebounce()
+    installSparseRowGeometry()
+    installRangeThemeVisibilityGate(runtime)
+    // The dashed border on a copied range is a per-frame animation. It must
+    // not keep repainting the scene while nobody is looking at it.
+    installCopyAnimationIdle()
     installNumberAsTextAlertSeverity()
     installForceStringMarkGate(runtime.univer.__getInjector().get(SheetInterceptorService))
     // Hold the formula engine's per-chunk recalculation while file data streams
@@ -1768,6 +2737,19 @@ export function App({
     // Copying in a filtered sheet must skip hidden rows;
     // see filtered-copy.ts for why the built-in hook is not enough.
     const filteredCopyDisposable = installFilteredCopyHook(runtime)
+    // A sort that cuts a shared formula group keeps the rest of the group (sort-formula-refs.ts).
+    const sortFormulaRefsDisposable = installSortFormulaRefs(runtime)
+    // CJK text sorts by pinyin instead of code point in the built-in sort comparator.
+    const pinyinSortCompareDisposable = installPinyinSortCompare(runtime)
+    // Undoing a deletion gives heights and hidden rows back to the right rows.
+    const deletedLineInfoDisposable = installDeletedLineInfo(runtime)
+    const cellImageClearDisposable = installCellImageClear(runtime, {
+      state: () => lazyWorkbookRef.current,
+      changed: (state) => {
+        setPendingEdits(journalSize(state.editJournal))
+        refreshCellImages()
+      },
+    })
     // Excel-compatible TSV plain text (TRUE/FALSE, quoted newlines).
     const tsvClipboardDisposable = installTsvClipboardFix(runtime)
     // Formula view: swap formula cells to their formula text per sheet.
@@ -1777,6 +2759,11 @@ export function App({
     const formulaTextDisposable = installFormulaTextInterceptor(runtime, lazyWorkbookRef)
     // The fx bar grows to fit a wrapped formula instead of clipping it.
     const formulaBarAutosizeDisposable = installFormulaBarAutosize(runtime)
+    const formulaBarSurfaceDisposable = installFormulaBarSurface(runtime)
+    const fxButtonDisposable = installFxButtonHook(runtime)
+    // The picking side of the cross-workbook range picker (genoffice#2109): another
+    // tab's dialog can arm a pick against this workbook's grid.
+    const pickRelayDisposable = installWorkbookPickRelay(runtime)
     // A file formula the engine re-computes into an error shows the file's
     // cached result instead; display-only.
     const cachedValueDisposable = installCachedValueFallbackInterceptor(runtime, lazyWorkbookRef)
@@ -1792,6 +2779,16 @@ export function App({
       runtime,
       () => lazyWorkbookRef.current?.file.date1904 === true,
     )
+    // Decimal-comma regions: the grid, the editors and the formula bar speak
+    // the region's notation; the model stays canonical.
+    const numberSeparatorsDisposable = installNumberSeparators(runtime)
+    // a language switch with the workbook open: the cells take the new names
+    const stopDisplayRepaint = onNumberSeparatorsChange(() => repaintCellText(runtime))
+    // Day-first regions: typed dates commit day-first, format in that order.
+    const dayFirstDateDisposable = installDayFirstDateEntry(runtime)
+    const leadingSignFormulaDisposable = installLeadingSignFormula(runtime)
+    // Backspace/Delete remove one character in connected scripts too (genoffice#3166)
+    const graphemeDeleteDisposable = installGraphemeDelete(runtime)
     const errorAlignDisposable = installErrorValueAlignment(runtime)
     // CELL("filename") resolves the session's on-disk path; converted
     // imports (needsSaveAs) count as never-saved, like Excel.
@@ -1803,11 +2800,33 @@ export function App({
     })
     // RATE converges near -100% via bisection instead of erroring.
     const rateFallbackDisposable = installRateFallback(runtime)
+    // YEARFRAC basis 1 counts one whole year as 1, not 0.9986.
+    const yearfracDisposable = installYearfracFix(runtime)
+    // =MAX(A1,) is at least 0, because the empty argument is 0.
+    const emptyMaxArgumentDisposable = installEmptyMaxArgumentFix(runtime)
+    // LOOKUP over a 2-D lookup_vector still answers from result_vector, the
+    // way Excel reduces the range, instead of the engine's array form.
+    const lookupVectorDisposable = installLookupArrayVectorFix(runtime)
+    // =VLOOKUP(A1,T,2,) is an exact search, because the empty argument is FALSE.
+    const emptyArgumentDisposable = installEmptyArgumentFix(runtime)
     // MINIFS/MAXIFS over zero matching cells return 0, not blank.
     const ifsEmptySetDisposable = installIfsEmptySetFix(runtime)
+    // TODAY is the local date, and EDATE stays within the month.
+    const dateFunctionsDisposable = installDateFunctions(runtime)
+    // SUM(Costs) uses the new cells of Costs after a row was inserted there.
+    const definedNameCacheDisposable = installDefinedNameCacheFix(runtime)
+    // GROUPBY/PIVOTBY with Excel's bare-function argument shape.
+    const excel365AggregatorsDisposable = installExcel365Aggregators(runtime)
+    const excel365Disposable = installExcel365Functions(runtime)
+    // Text numbers coerce by the session's separators, like Excel: "15,68"
+    // computes as 15.68 under a comma-decimal language instead of the #VALUE!
+    // the engine's en-US parse leaves there (genoffice#2883).
+    const localeCoercionDisposable = installFormulaLocaleCoercion(getLang)
     // Repeated *IF(S) '=' compares on text columns survive the inverted-
     // index cache when the criteria was number-coerced ("2026-06").
     const criteriaCompareCacheDisposable = installCriteriaCompareCacheFix()
+    // =B2/SUM($B$2:$B$9001) in 9,000 rows adds up the range once, not 9,000 times.
+    const rangeAggregateCacheDisposable = installRangeAggregateCache()
     // Escaped quotes ("") no longer shift lexer indices and silently
     // rewrite committed formulas.
     const formulaLexerFixDisposable = installFormulaLexerFix(runtime)
@@ -1818,13 +2837,36 @@ export function App({
     // Arrows on a multi-cell selection collapse to the active cell first,
     // then move one step (Excel), instead of stepping past the range edge.
     const arrowCollapseDisposable = installArrowCollapse(runtime)
+    const sheetProtectionDisposable = installSheetProtectionGuard(runtime, {
+      getState: () => lazyWorkbookRef.current,
+      notifyPreview: notifyPreviewWait,
+      notify: (message) => {
+        setMessage(message)
+        showToast(message, 'error')
+      },
+    })
+    const previewPermissionSub = runtime.univer
+      .__getInjector()
+      .get(SheetPermissionCheckController)
+      .triggerPermissionUIEvent$.subscribe(() => {
+        if (previewLock.current !== null) notifyPreviewWait()
+      })
+    const streamedColumnWidthDisposable = installStreamedColumnWidth(runtime, lazyWorkbookRef)
     const ctrlDragFillDisposable = installCtrlDragFill(runtime)
+    // The grid's right-click item that withholds the selected cells from the
+    // AI. Contributed to Univer's own menu rather than replacing it, so every
+    // built-in item keeps working.
+    const redactMenuDisposable = installRedactMenu(runtime, onRedactSelection)
     // A context-menu submenu re-hovered within Univer's close delay stays
     // invisible; re-trigger its positioning (genoffice#337).
     const contextSubmenuReopenDisposable = installContextSubmenuReopenFix()
+    // Moving to another item closes the open submenu at once, as a macOS
+    // menu does, instead of after Univer's 500 ms delay.
+    const contextSubmenuSwitchDisposable = installContextSubmenuSwitch()
     // Enter in a context-menu count box (insert N rows/columns, column
     // width) runs the row's action instead of only committing the number.
     installMenuInputEnter(runtime)
+    const cellContextMenuDisposable = installCellContextMenu(runtime)
     // Pasting into an anchor-shaped target (rows a multiple, columns
     // narrower than the copy — or vice versa) repeats like Excel.
     installClipboardAnchorTile(runtime)
@@ -1837,6 +2879,8 @@ export function App({
     // Ctrl/Cmd+Arrow data-edge jumps must stop at formula cells even when
     // their values are empty strings or not yet materialized (cache mode).
     registerExcelJumpNav(runtime)
+    // Ctrl+arrow (mac: Option) word jumps inside the cell editor / formula bar
+    registerEditorWordJump(runtime)
     // Excel-standard keys Univer doesn't ship: worksheet-tab switching,
     // Ctrl+Home/End, Home, whole row/column selection. The used-end hint
     // covers streamed workbooks whose cell matrix is a loaded window.
@@ -1866,6 +2910,8 @@ export function App({
     // Empty-value formula results (IFERROR/IF/CHOOSE over blank refs)
     // display as 0 like Excel.
     const nullResultDisposable = installFormulaNullResultFix(runtime)
+    // Indenting a formula cell, or loading a formatted one again, keeps the formula.
+    const formulaKeepDisposable = installFormulaKeepOnFormat(runtime)
     // Copy/cut load their selection into the lazy window first so streamed
     // workbooks don't serialize blanks for never-viewed rows.
     const copyMaterializeDisposable = installCopyMaterialize(runtime, lazyWorkbookRef, setMessage)
@@ -1885,6 +2931,31 @@ export function App({
     const dataValidationChromeDisposable = installActiveCellDataValidationChrome(runtime)
     // Excel shows no invalid-data marker until Circle Invalid Data is run.
     const dataValidationMarkerDisposable = installInvalidDataMarkerSuppression(runtime)
+    const threadedCommentDisposable = installThreadedCommentAffordances(runtime, {
+      theme: () => (isDarkTheme() ? 'dark' : 'light'),
+      onHover: setThreadHover,
+    })
+    // Excel's error checking for numbers stored as text: green corner
+    // triangles plus a hover card with Convert / Ignore (session-scoped).
+    const numberAsTextDisposable = installNumberAsTextIndicators(runtime, {
+      onHover: setNumTextHover,
+    })
+    // A note that carries a picture shows it under Univer's note popup: the
+    // popup itself is text-only (see note-pictures.ts).
+    const notePopupCardDisposable = installNotePopupCard(runtime, {
+      picturesAt: notePictureAt,
+      onCard: setNotePopupCard,
+    })
+    threadStore.onChange = (sheetId) => {
+      const state = lazyWorkbookRef.current
+      if (!state) return
+      recordNoteChange(state.editJournal, sheetId)
+      setPendingEdits(journalSize(state.editJournal))
+    }
+    void window.desktopApi.getUserDisplayName?.().then((name) => threadStore.setAuthor(name))
+    const offAuthorChanged = window.desktopApi.onUserDisplayNameChanged?.((name) =>
+      threadStore.setAuthor(name),
+    )
     // Univer's own UI (rule-management panels, dialogs) follows the app
     // language instead of hard-coded English.
     void applyUniverLocale(runtime, getLang())
@@ -1908,6 +2979,19 @@ export function App({
     crossHighlightRef.current = installCrossHighlight(runtime, {
       theme: () => (isDarkTheme() ? 'dark' : 'light'),
     })
+    // Excel's headers: grey labels, the selected rows/columns in bold green
+    const headerEcho = installHeaderEcho(runtime, () => (isDarkTheme() ? 'dark' : 'light'))
+    const gutterHost = document.querySelector<HTMLElement>('.workbook-area')
+    outlineGutterRef.current = gutterHost
+      ? installOutlineGutter({
+          runtime,
+          host: gutterHost,
+          state: () => lazyWorkbookRef.current,
+          onToggleGroup: (axis, group, collapsed) =>
+            toggleOutlineGroup(dataToolsContext(), axis, group, collapsed),
+          onLevel: (axis, level) => showOutlineLevel(dataToolsContext(), axis, level),
+        })
+      : null
     const scrollDisposable = runtime.univerAPI.addEvent(
       runtime.univerAPI.Event.Scroll,
       (params) => {
@@ -1926,28 +3010,23 @@ export function App({
             ? { row: eventStart.sheetViewStartRow, column: eventStart.sheetViewStartColumn }
             : undefined,
         )
+        // Sheet drawings are mounted for the whole sheet. Univer already moves
+        // them on scroll. Reinstalling them here resets measured SVG text to
+        // its default size for a frame and makes bar labels and gutters jump.
+        // Sparklines still need fresh values as lazy cells come into view.
         let visible: ReturnType<typeof worksheet.getVisibleRange>
         try {
           visible = worksheet.getVisibleRange()
         } catch {
           // The lazy loader falls back to the top-left viewport while Univer
-          // replaces its scroll controller; visual installation can wait.
+          // replaces its scroll controller; the sparkline refresh can wait.
           return
         }
         const viewportKey = visible
           ? `${worksheet.getSheetId()}:${visible.startRow}:${visible.endRow}:${visible.startColumn}:${visible.endColumn}`
           : worksheet.getSheetId()
-        if (visualViewportKeyRef.current === viewportKey) return
-        visualViewportKeyRef.current = viewportKey
-        queueVisualInstall(
-          runtime,
-          lazyWorkbookRef,
-          visualDisposablesRef,
-          visualInstallTimerRef,
-          chartEditRef,
-          chartVectorRef,
-          shapeEditRef,
-        )
+        if (sparklineViewportKeyRef.current === viewportKey) return
+        sparklineViewportKeyRef.current = viewportKey
         queueSparklineInstall(runtime, lazyWorkbookRef, sparklineDisposablesRef, sparklineTimerRef)
       },
     )
@@ -1955,7 +3034,7 @@ export function App({
       runtime.univerAPI.Event.SheetZoomChanged,
       ({ worksheet }) => {
         setAiSelectionAskAnchor(null)
-        setZoomPercent(Math.round(worksheet.getZoom() * 100))
+        setZoomPercent(percentFromRatio(worksheet.getZoom()))
       },
     )
     // In-cell editor open/closed, read by the AutoSave tick: saving reloads
@@ -1988,26 +3067,31 @@ export function App({
     const sheetDisposable = runtime.univerAPI.addEvent(
       runtime.univerAPI.Event.ActiveSheetChanged,
       ({ activeSheet }) => {
+        setActiveSheetId(activeSheet.getSheetId())
+        if (installingFileSkeleton.current) return
+        syncProgressivePreview(activeSheet.getSheetId())
         setAiSelectionAskAnchor(null)
-        void loadVisibleRange(runtime, lazyWorkbookRef, activeSheet, setMessage)
+        const state = lazyWorkbookRef.current
+        const sheetId = activeSheet.getSheetId()
+        const viewport = loadVisibleRange(runtime, lazyWorkbookRef, activeSheet, setMessage)
+        if (state?.closure.bySheet) {
+          const afterViewport = () => loadProgressiveSheetIndexes(runtime, state, sheetId)
+          void viewport.then(afterViewport, afterViewport)
+        }
         // formula view is per-sheet (sheetView/@showFormulas)
         applyShowFormulasView(runtime, lazyWorkbookRef.current, activeSheet.getSheetId())
         // zoom is per-sheet state; echo the new sheet's level
-        setZoomPercent(Math.round(activeSheet.getZoom() * 100))
+        setZoomPercent(percentFromRatio(activeSheet.getZoom()))
         refreshSelectionFormatRef.current()
-        visualViewportKeyRef.current = ''
-        if (!lazyWorkbookRef.current) {
+        sparklineViewportKeyRef.current = ''
+        if (!state) {
           queueDemoVisualInstall(runtime)
+        } else if (state.installedVisualSheetId !== sheetId) {
+          // Background loads restore focus via ActiveSheetChanged even when
+          // the same sheet's drawings are still mounted. Edits and explicit
+          // layout changes schedule their own installs.
+          requestVisualInstall()
         }
-        queueVisualInstall(
-          runtime,
-          lazyWorkbookRef,
-          visualDisposablesRef,
-          visualInstallTimerRef,
-          chartEditRef,
-          chartVectorRef,
-          shapeEditRef,
-        )
         queueSparklineInstall(runtime, lazyWorkbookRef, sparklineDisposablesRef, sparklineTimerRef)
       },
     )
@@ -2019,6 +3103,11 @@ export function App({
         const sheetId = event.worksheet.getSheetId()
         const sheet = state.file.sheets.find((candidate) => candidate.id === sheetId)
         if (!sheet) return
+        if (sheet.progressive && !state.sheetProtections.has(sheetId)) {
+          event.cancel = true
+          notifyPreviewWait()
+          return
+        }
         // Pivot output is baked into the worksheet; editing it would corrupt
         // the file's pivot semantics. Protected in every load mode.
         if (
@@ -2057,10 +3146,16 @@ export function App({
           event.row <= loaded.endRow &&
           event.column >= loaded.startColumn &&
           event.column <= loaded.endColumn
+        // frozen rows and columns (or a split's panes) stay loaded
+        const panes = pinnedPanes(state, sheetId, sheet)
+        const pinnedRows = pinnedRowBand(panes)
+        const pinnedColumns = pinnedColumnBand(panes)
         const inFrozen =
           loaded !== undefined &&
-          (event.row < (sheet.freeze?.frozenRows ?? 0) ||
-            event.column < (sheet.freeze?.frozenColumns ?? 0))
+          ((pinnedRows !== null && event.row >= pinnedRows[0] && event.row <= pinnedRows[1]) ||
+            (pinnedColumns !== null &&
+              event.column >= pinnedColumns[0] &&
+              event.column <= pinnedColumns[1]))
         if (!beyondData && !journalOwned && !inLoaded && !inFrozen) {
           event.cancel = true
           setMessage(t('appAreaStreaming'))
@@ -2070,15 +3165,31 @@ export function App({
     const calcEndDisposable = runtime.univerAPI.getFormula().calculationEnd((executed) => {
       if (executed === FormulaExecutedStateType.SUCCESS) {
         flushPendingChartDataSync(visualSyncContext())
+        rereadChartCells()
       }
     })
+    /// The rows or columns that an undo has just put back.
+    let linesBack: { readonly sheetId: string; readonly op: RowColumnJournalOp } | null = null
     const journalDisposable = runtime.univerAPI.addEvent(
       runtime.univerAPI.Event.CommandExecuted,
       (event) => {
         if (journalSuppression.active) return
         // The formula engine re-applies cached results with these execution
-        // options; they are derived state, never user edits.
+        // options; they are derived state, never user edits. They can still
+        // land inside a chart series' c:f range, so dirty those cells for the
+        // live chart sync (the user's own edit already queued its bounds).
         const options = event.options as { fromFormula?: boolean } | undefined
+        const resultSync = formulaResultSyncBounds(
+          { id: event.id, options, params: event.params },
+          (id) => id === SET_RANGE_VALUES_MUTATION,
+          cellValueBounds,
+        )
+        // Only after a user edit: the recalculation on open and volatile
+        // cells must not journal a chart edit into an untouched workbook.
+        const resultState = lazyWorkbookRef.current
+        if (resultSync && (!resultState || journalHasEdits(resultState.editJournal))) {
+          queueChartDataSync(resultSync.sheetId, resultSync.bounds)
+        }
         if (options?.fromFormula) return
         // The copy finished (or failed); a stale source must not claim a
         // later, unrelated insert-sheet.
@@ -2089,15 +3200,19 @@ export function App({
         const rowColumn = ROW_COLUMN_MUTATIONS[event.id]
         const merge = MERGE_MUTATIONS[event.id]
         const axisAttr = AXIS_ATTR_MUTATIONS[event.id]
+        const autoHeight = event.id === 'sheet.mutation.set-worksheet-row-auto-height'
+        const filter = FILTER_MUTATIONS.has(event.id)
         if (
           event.id !== SET_RANGE_VALUES_MUTATION &&
           event.id !== SET_NUMFMT_MUTATION &&
+          event.id !== REMOVE_NUMFMT_MUTATION &&
           !rowColumn &&
           !merge &&
           !axisAttr &&
+          !autoHeight &&
           !SHEET_LIFECYCLE_MUTATIONS.has(event.id) &&
           event.id !== REORDER_RANGE_MUTATION &&
-          !FILTER_MUTATIONS.has(event.id) &&
+          !filter &&
           !CF_MUTATIONS.has(event.id) &&
           !DV_MUTATIONS.has(event.id) &&
           !DEFINED_NAME_MUTATIONS.has(event.id) &&
@@ -2105,7 +3220,9 @@ export function App({
           event.id !== MOVE_RANGE_MUTATION &&
           event.id !== MOVE_ROWS_MUTATION &&
           event.id !== SET_FROZEN_MUTATION &&
+          event.id !== HELD_FREEZE_MUTATION &&
           event.id !== TOGGLE_GRIDLINES_MUTATION &&
+          event.id !== SET_RIGHT_TO_LEFT_MUTATION &&
           event.id !== SET_ZOOM_OPERATION &&
           event.id !== SET_ZOOM_COMMAND
         ) {
@@ -2126,6 +3243,7 @@ export function App({
           | {
               unitId?: string
               subUnitId?: string
+              trigger?: string
               cellValue?: unknown
               range?: IRange
               ranges?: IRange[]
@@ -2141,6 +3259,7 @@ export function App({
             if (typeof id === 'string' && typeof name === 'string') {
               if (pendingCopySource !== undefined) {
                 recordSheetDuplicate(state.editJournal, id, name, pendingCopySource)
+                threadStore.copySheet(pendingCopySource, id)
                 if (
                   lazySheetMeta(state, pendingCopySource) &&
                   !(state.formulaMode && state.flags.preloadComplete)
@@ -2159,11 +3278,37 @@ export function App({
                 pendingCopySource = undefined
               } else {
                 recordSheetInsert(state.editJournal, id, name)
+                // a new sheet starts at Univer's own 1.0, not at what 100% draws
+                // at on this platform (zoom-range.ts): it would show larger than
+                // the workbook's other sheets
+                if (SHEET_ZOOM_BASE !== 1) {
+                  setTimeout(() => {
+                    const workbook = runtime.univerAPI.getActiveWorkbook()
+                    const added = workbook?.getSheetBySheetId(id)
+                    if (!workbook || !added || added.getZoom() !== 1) return
+                    // the operation, not `zoom()`: that is refused while a cell is edited
+                    void runtime.univer
+                      .__getInjector()
+                      .get(ICommandService)
+                      .executeCommand(SET_ZOOM_OPERATION, {
+                        unitId: workbook.getId(),
+                        subUnitId: id,
+                        zoomRatio: ratioFromPercent(100),
+                      })
+                      .then(() => {
+                        // the operation raises no zoom event, and the sheet was activated at 1.0
+                        if (workbook.getActiveSheet()?.getSheetId() === id) {
+                          setZoomPercent(percentFromRatio(added.getZoom()))
+                        }
+                      })
+                  }, 0)
+                }
               }
             }
           } else if (event.id === 'sheet.mutation.remove-sheet') {
             if (typeof params.subUnitId === 'string') {
               recordSheetRemove(state.editJournal, params.subUnitId)
+              threadStore.removeSheet(params.subUnitId)
             }
           } else if (event.id === 'sheet.mutation.set-worksheet-order') {
             recordSheetOrderChange(state.editJournal)
@@ -2177,6 +3322,15 @@ export function App({
                 params.subUnitId,
                 hidden === true || hidden === 1,
                 originallyHidden,
+              )
+            }
+          } else if (event.id === 'sheet.mutation.set-tab-color') {
+            if (typeof params.subUnitId === 'string') {
+              recordSheetTabColor(
+                state.editJournal,
+                params.subUnitId,
+                (params as { color?: unknown }).color,
+                state.file.sheets.find((sheet) => sheet.id === params.subUnitId)?.tabColor,
               )
             }
           } else if (typeof params.subUnitId === 'string' && typeof params.name === 'string') {
@@ -2214,6 +3368,9 @@ export function App({
           const toRange = move?.toRange ?? matrixBounds(move?.to?.value)
           if (fromSheet && fromRange) journalRangeSnapshot(runtime, state, fromSheet, fromRange)
           if (toSheet && toRange) journalRangeSnapshot(runtime, state, toSheet, toRange)
+          if (fromSheet && fromRange && toSheet && toRange) {
+            threadStore.moveRange(fromSheet, fromRange, toSheet, toRange)
+          }
           // Moved cells feed charts too, same as value mutations.
           if (fromSheet && fromRange) queueChartDataSync(fromSheet, fromRange)
           if (toSheet && toRange) queueChartDataSync(toSheet, toRange)
@@ -2239,6 +3396,17 @@ export function App({
           return
         }
         if (!params.subUnitId) return
+        // Univer moves floats on scroll, but their pixel spans are measured
+        // at install time. Inserts and deletes already refresh after shifting
+        // the anchors in the structural edit handler below.
+        if (
+          (axisAttr || autoHeight || filter) &&
+          visualDisposablesRef.current.length > 0 &&
+          runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId() === params.subUnitId
+        ) {
+          requestVisualInstall()
+        }
+        if (autoHeight) return // Derived layout, never a journal entry.
         if (axisAttr) {
           const attrParams = event.params as {
             ranges?: IRange[]
@@ -2247,9 +3415,10 @@ export function App({
             autoHeightInfo?: number | Record<number, number>
           }
           const uniform = axisAttr.axis === 'row' ? attrParams.rowHeight : attrParams.colWidth
+          // a row of no pixels saves as one pixel: the save refuses a size of 0
           const toFileSize = (pixels: number): number =>
             axisAttr.axis === 'row'
-              ? Math.round(pixels * 0.75 * 100) / 100
+              ? Math.max(Math.round(pixels * 0.75 * 100) / 100, 0.75)
               : pixelsToCharacterWidth(pixels)
           for (const range of attrParams.ranges ?? []) {
             const start = axisAttr.axis === 'row' ? range.startRow : range.startColumn
@@ -2278,8 +3447,26 @@ export function App({
                   })
                 }
               } else if (info && typeof info === 'object') {
+                const rows = runtime.univerAPI
+                  .getActiveWorkbook()
+                  ?.getSheetBySheetId(params.subUnitId)
+                  ?.getSheet()
+                  .getRowManager()
                 for (let line = start; line <= end; line += 1) {
-                  if (info[line] !== 1) continue
+                  if (info[line] === 0) {
+                    // Undoing an auto-fit turns auto off again and sends no
+                    // height: the row shows its own height once more, so that
+                    // is what the save writes, not the fit it replaces.
+                    const pixels = rows?.getRow(line)?.h
+                    recordStructuralOp(state.editJournal, params.subUnitId, {
+                      kind: sizeKind,
+                      start: line,
+                      end: line,
+                      size: typeof pixels === 'number' && pixels > 0 ? toFileSize(pixels) : null,
+                    })
+                    continue
+                  }
+                  // An undo restores "never set", which is auto as well.
                   recordStructuralOp(state.editJournal, params.subUnitId, {
                     kind: sizeKind,
                     start: line,
@@ -2316,8 +3503,24 @@ export function App({
           setPendingEdits(journalSize(state.editJournal))
           return
         }
-        if (FILTER_MUTATIONS.has(event.id)) {
+        if (filter) {
           recordFilterChange(state.editJournal, params.subUnitId)
+          if (
+            event.id === 'sheet.mutation.set-filter-range' &&
+            isLargeFilterSheet(state, params.subUnitId)
+          ) {
+            const worksheet = runtime.univerAPI
+              .getActiveWorkbook()
+              ?.getSheetBySheetId(params.subUnitId)
+            if (worksheet) extendLargeFilterRange(runtime, state, worksheet)
+          }
+          if (event.id === 'sheet.mutation.remove-filter') {
+            resetLargeFilter(state, params.subUnitId)
+            const worksheet = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()
+            if (worksheet?.getSheetId() === params.subUnitId) {
+              void loadVisibleRange(runtime, lazyWorkbookRef, worksheet, setMessage)
+            }
+          }
           setPendingEdits(journalSize(state.editJournal))
           return
         }
@@ -2333,17 +3536,73 @@ export function App({
           }
           return
         }
-        if (event.id === SET_FROZEN_MUTATION) {
+        // the freeze a split sheet holds aside is still the sheet's own: saved like one
+        const heldFreeze = event.id === HELD_FREEZE_MUTATION
+        if (event.id === SET_FROZEN_MUTATION || heldFreeze) {
+          const freeze = event.params as
+            | {
+                subUnitId?: string
+                startRow?: number
+                startColumn?: number
+                ySplit?: number
+                xSplit?: number
+              }
+            | undefined
+          if (isViewSplit(event.params)) {
+            // A view split is no freeze of the sheet: nothing to journal or
+            // save. Its panes stay on screen like frozen ones, so the
+            // streaming eviction guard and strip loaders keep and fetch
+            // them, wherever the top pane's rows start; once it ends, the
+            // sheet's own freeze is what they keep again.
+            if (freeze?.subUnitId) {
+              setSplitPanes(
+                state,
+                freeze.subUnitId,
+                splitRef.current?.sheetId() === freeze.subUnitId ? panesOfFreeze(freeze) : null,
+              )
+              state.frozenStripKeys.delete(freeze.subUnitId)
+              state.frozenRowStripKeys.delete(freeze.subUnitId)
+              const splitSheet = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()
+              if (splitSheet?.getSheetId() === freeze.subUnitId) {
+                void loadVisibleRange(runtime, lazyWorkbookRef, splitSheet, setMessage)
+              }
+            }
+            return
+          }
+          // the sheet's own freeze (the split controller has already let a
+          // split go when one takes its place)
+          if (freeze?.subUnitId && !heldFreeze) setSplitPanes(state, freeze.subUnitId, null)
           // Recording from the mutation (not the ribbon handler) keeps the
           // journal in step with Univer's undo/redo of the freeze.
-          const freeze = event.params as
-            { subUnitId?: string; ySplit?: number; xSplit?: number } | undefined
           if (freeze?.subUnitId && !isSheetRemoved(state.editJournal, freeze.subUnitId)) {
+            const frozenRows = Math.max(0, freeze.ySplit ?? 0)
+            const frozenColumns = Math.max(0, freeze.xSplit ?? 0)
             recordPageSetup(state.editJournal, freeze.subUnitId, {
-              frozenRows: Math.max(0, freeze.ySplit ?? 0),
-              frozenColumns: Math.max(0, freeze.xSplit ?? 0),
+              frozenRows,
+              frozenColumns,
             })
             setPendingEdits(journalSize(state.editJournal))
+            // The streaming eviction guard and the frozen strip loaders read
+            // the freeze from the parsed file model, which an in-session
+            // freeze never reached — the guard stayed off and the next window
+            // advance null-wiped the pinned rows (a frozen top row that
+            // "unfroze" after scrolling a streamed workbook — really pinned
+            // but blank).
+            // Keep the model in step with the mutation (ribbon, AI op,
+            // undo/redo alike) and refetch the strips for the new split.
+            const sheetMeta = state.file.sheets.find(
+              (candidate) => candidate.id === freeze.subUnitId,
+            )
+            if (sheetMeta) {
+              sheetMeta.freeze =
+                frozenRows === 0 && frozenColumns === 0 ? null : { frozenRows, frozenColumns }
+              state.frozenStripKeys.delete(freeze.subUnitId)
+              state.frozenRowStripKeys.delete(freeze.subUnitId)
+              const frozenSheet = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()
+              if (frozenSheet?.getSheetId() === freeze.subUnitId) {
+                void loadVisibleRange(runtime, lazyWorkbookRef, frozenSheet, setMessage)
+              }
+            }
           }
           return
         }
@@ -2362,6 +3621,25 @@ export function App({
           }
           return
         }
+        if (event.id === SET_RIGHT_TO_LEFT_MUTATION) {
+          // Journaling from the mutation (not the ribbon handler) keeps the
+          // save in step with Univer's own undo/redo of the direction flip;
+          // the rebuild also re-runs the mirrored viewport anchors, which
+          // undo/redo dispatches without the command's render side effects.
+          const rtl = event.params as { subUnitId?: string; rightToLeft?: number } | undefined
+          if (
+            rtl?.subUnitId &&
+            rtl.rightToLeft !== undefined &&
+            !isSheetRemoved(state.editJournal, rtl.subUnitId)
+          ) {
+            recordPageSetup(state.editJournal, rtl.subUnitId, {
+              rightToLeft: rtl.rightToLeft === 1,
+            })
+            setPendingEdits(journalSize(state.editJournal))
+          }
+          refreshSheetRender(runtime)
+          return
+        }
         if (event.id === SET_ZOOM_OPERATION || event.id === SET_ZOOM_COMMAND) {
           // Excel persists the normal-view zoom in the file; without this the
           // save keeps the stored zoom and the post-save session reload snaps
@@ -2374,7 +3652,8 @@ export function App({
             !isSheetRemoved(state.editJournal, zoom.subUnitId)
           ) {
             recordPageSetup(state.editJournal, zoom.subUnitId, {
-              zoomScale: Math.min(400, Math.max(10, Math.round(zoom.zoomRatio * 100))),
+              // the percent the user sees, which is Excel's (zoom-range.ts)
+              zoomScale: percentFromRatio(zoom.zoomRatio),
             })
             setPendingEdits(journalSize(state.editJournal))
           }
@@ -2418,12 +3697,72 @@ export function App({
               ?.getSheetBySheetId(structuralSheetId)
               ?.getSheetName() ??
             state.file.sheets.find((sheet) => sheet.id === structuralSheetId)?.name
-          recordStructuralOp(
+          // Undo of a filled insert (see below) must still cancel the insert:
+          // drop the fill op so the inverse remove meets the insert itself.
+          if (rowColumn && rowColumn.kind.startsWith('remove')) {
+            const ops = state.editJournal.structuralOps.get(structuralSheetId)
+            const fill = ops?.[ops.length - 1]
+            const insert = ops?.[ops.length - 2]
+            const rows = rowColumn.axis === 'row'
+            if (
+              fill &&
+              insert &&
+              'level' in fill &&
+              fill.kind === (rows ? 'set-rows-outline' : 'set-cols-outline') &&
+              'index' in insert &&
+              insert.kind === (rows ? 'insert-rows' : 'insert-cols') &&
+              insert.index === structuralOp.index &&
+              insert.count === structuralOp.count &&
+              fill.start === structuralOp.index &&
+              fill.end === structuralOp.index + structuralOp.count - 1
+            ) {
+              ops.pop()
+            }
+          }
+          const { undone, inFile } = recordStructuralOp(
             state.editJournal,
             structuralSheetId,
             structuralOp,
             structuralSheetName,
+            params.range,
           )
+          if (structuralOp.kind === 'move-rows') {
+            const outline = sheetOutline(state, structuralSheetId)
+            moveOutlineEntries(
+              outline.rows,
+              structuralOp.index,
+              structuralOp.count,
+              structuralOp.before,
+            )
+            outline.version += 1
+          }
+          if (rowColumn) {
+            const outline = sheetOutline(state, structuralSheetId)
+            const entries = rowColumn.axis === 'row' ? outline.rows : outline.cols
+            const { index, count } = structuralOp
+            if (rowColumn.kind.startsWith('remove')) {
+              const removed = [...entries].filter(([at]) => at >= index && at < index + count)
+              whenUndone(structuralOp, () => {
+                for (let at = index; at < index + count; at += 1) entries.delete(at)
+                for (const [at, entry] of removed) entries.set(at, entry)
+              })
+            }
+            const filled = shiftOutlineEntries(
+              entries,
+              index,
+              rowColumn.kind.startsWith('insert') ? count : -count,
+            )
+            if (filled > 0 && !inFile) {
+              recordStructuralOp(state.editJournal, structuralSheetId, {
+                kind: rowColumn.axis === 'row' ? 'set-rows-outline' : 'set-cols-outline',
+                start: structuralOp.index,
+                end: structuralOp.index + structuralOp.count - 1,
+                level: filled,
+              })
+            }
+            outline.version += 1
+          }
+          threadStore.applyStructuralOp(structuralSheetId, structuralOp)
           // File visuals shift on-screen too (the save shifts the file's own
           // anchors and c:f refs independently); keeping the in-memory copy in
           // the new space keeps the preview and the live data sync honest.
@@ -2433,16 +3772,23 @@ export function App({
               structuralSheetId,
               structuralSheetName,
               structuralOp,
+              undone,
             )
           })
           refreshLazyVisuals(state)
           // Allow-edit ranges are kept in screen space; the page-break
           // overlay's boundaries moved with the rows/columns too.
           const protectedRanges = state.sheetProtectedRanges.get(structuralSheetId)
-          if (protectedRanges && protectedRanges.length > 0) {
+          if (protectedRanges) {
             state.sheetProtectedRanges.set(
               structuralSheetId,
-              mapProtectedRanges(protectedRanges, [structuralOp]),
+              shiftOrRestore(
+                [`protected ${structuralSheetId}`],
+                protectedRanges,
+                structuralOp,
+                undone,
+                (ranges) => mapProtectedRanges(ranges, [structuralOp]),
+              ),
             )
           }
           if (pageBreakLayersRef.current.has(structuralSheetId)) {
@@ -2456,6 +3802,7 @@ export function App({
           if (structuralOp.kind !== 'move-rows') {
             state.loadedRanges.delete(params.subUnitId)
             state.frozenStripKeys.delete(params.subUnitId)
+            state.frozenRowStripKeys.delete(params.subUnitId)
           }
           // Pinned closure values shift with the model; pinned formulas are
           // dropped — Univer rewrote their references in the model, so a
@@ -2467,10 +3814,27 @@ export function App({
               if (cell.f !== undefined) shifted.delete(key)
             }
             state.closure.pinned.set(params.subUnitId, shifted)
+            if (rowColumn?.kind.startsWith('remove')) {
+              const { index, count } = structuralOp
+              const removed = [...pinnedClosure].filter(([key, cell]) => {
+                const line = Number(key.split(':')[rowColumn.axis === 'row' ? 0 : 1])
+                return line >= index && line < index + count && cell.f === undefined
+              })
+              whenUndone(structuralOp, () => {
+                const pinned = state.closure.pinned.get(structuralSheetId) ?? []
+                state.closure.pinned.set(structuralSheetId, new Map([...pinned, ...removed]))
+              })
+            }
           }
+          if (undone) restoreRemoved(undone)
+          linesBack =
+            inFile && 'index' in structuralOp
+              ? { sheetId: structuralSheetId, op: structuralOp }
+              : null
           // The recalc fallback reads the on-disk file; structural edits
           // desync every coordinate, so its overlays must not re-apply.
           state.recalc.overlay.clear()
+          state.recalc.externalOverlay.clear()
           state.recalc.formulaCells.clear()
           const activeSheet = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()
           if (activeSheet?.getSheetId() === params.subUnitId) {
@@ -2482,6 +3846,13 @@ export function App({
         if (merge) {
           for (const range of params.ranges ?? []) {
             if (range.endRow < range.startRow || range.endColumn < range.startColumn) continue
+            if (
+              merge === 'merge-cells' &&
+              range.endRow === range.startRow &&
+              range.endColumn === range.startColumn
+            ) {
+              continue
+            }
             recordStructuralOp(state.editJournal, params.subUnitId, {
               kind: merge,
               range: {
@@ -2508,15 +3879,28 @@ export function App({
         ) {
           return
         }
+        // The undo of a deletion goes on with the cells that the window had. The file
+        // and the journal have them again, so they aren't edits.
+        const cellsBack =
+          event.id === SET_RANGE_VALUES_MUTATION &&
+          params.trigger === UndoCommand.id &&
+          linesBack?.sheetId === params.subUnitId &&
+          cellsWithin(linesBack.op, cellValueBounds(params.cellValue))
+            ? new Map(state.editJournal.cells.get(params.subUnitId))
+            : null
+        linesBack = null
         const recorded =
           event.id === SET_NUMFMT_MUTATION
             ? recordSetNumfmt(state.editJournal, params.subUnitId, params)
-            : recordSetRangeValues(
-                state.editJournal,
-                params.subUnitId,
-                params.cellValue,
-                sharedFormulaResolverFor(runtime, params.subUnitId),
-              )
+            : event.id === REMOVE_NUMFMT_MUTATION
+              ? recordRemoveNumfmt(state.editJournal, params.subUnitId, params)
+              : recordSetRangeValues(
+                  state.editJournal,
+                  params.subUnitId,
+                  params.cellValue,
+                  sharedFormulaResolverFor(runtime, params.subUnitId),
+                )
+        if (cellsBack) state.editJournal.cells.set(params.subUnitId, cellsBack)
         if (recorded.length === 0) return
         setPendingEdits(journalSize(state.editJournal))
         const contentEdited = recorded.some(
@@ -2535,7 +3919,8 @@ export function App({
           // Sparkline values read live from the grid — re-render them too.
           if (
             state.editJournal.sparklineAdds.length > 0 ||
-            state.file.sheets.some((sheet) => sheet.sparklines.length > 0)
+            state.file.sheets.some((sheet) => sheet.sparklines.length > 0) ||
+            [...(state.deferredSparklines?.values() ?? [])].some((groups) => groups.length > 0)
           ) {
             queueSparklineInstall(
               runtime,
@@ -2548,13 +3933,16 @@ export function App({
         if (
           !state.formulaMode &&
           contentEdited &&
-          state.closure.status === 'unavailable' &&
+          formulaClosureStatus(
+            state,
+            runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId(),
+          ) === 'unavailable' &&
           state.recalc.failures < RECALC_MAX_FAILURES
         ) {
           queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
         } else if (
           !state.formulaMode &&
-          state.closure.status !== 'active' &&
+          formulaClosureStatus(state, params.subUnitId) !== 'active' &&
           recorded.some((entry) => entry.formula)
         ) {
           setMessage(t('appFormulaRecordedPartial'))
@@ -2695,27 +4083,129 @@ export function App({
             event.cancel = true
             // A silent footer note read as "filtering is broken" — raise an
             // explicit offer to fully load instead.
-            if (fullLoadRunning.current || state.formulaMode) {
-              // formula-mode workbooks preload automatically at open — the
-              // gate only holds during that brief window
-              setMessage(t('appFullLoadRunning'))
-            } else {
-              const totalCells = state.file.sheets.reduce(
-                (sum, sheet) => sum + sheet.rowCount * sheet.columnCount,
-                0,
-              )
-              setFullLoadPrompt(totalCells > FULL_LOAD_MAX_CELLS ? 'tooLarge' : 'ask')
+            // Formula-mode workbooks preload automatically at open — the gate
+            // only holds during that brief window. Any other running
+            // preload (Load all, Print / PDF export) shows the same notice.
+            const verdict = fullLoadGate({
+              formulaMode: state.formulaMode,
+              preloadRunning: state.flags.preloadRunning,
+              cellCounts: workbookCellCounts(state.file.sheets),
+            })
+            if (verdict === 'workbookTooLarge' && subUnitId !== undefined) {
+              const workbook = runtime.univerAPI.getActiveWorkbook()
+              const worksheet = workbook?.getSheetBySheetId(subUnitId)
+              const current = () => lazyWorkbookRef.current === state
+              const finish = async () => {
+                if (!current()) return
+                setPendingEdits(journalSize(state.editJournal))
+                if (
+                  workbook &&
+                  worksheet &&
+                  workbook.getActiveSheet()?.getSheetId() === subUnitId
+                ) {
+                  // Streamed filters update the visibility mask outside the journal.
+                  if (visualDisposablesRef.current.length > 0) requestVisualInstall()
+                  const range = filterModelFor(runtime, worksheet)?.getRange()
+                  const anchor = getScrollAnchor(workbook, worksheet)
+                  const column = anchor?.column ?? 0
+                  if (range && anchor?.row !== range.startRow) {
+                    worksheet.scrollToCell(range.startRow, column)
+                  }
+                  await loadVisibleRange(
+                    runtime,
+                    lazyWorkbookRef,
+                    worksheet,
+                    setMessage,
+                    range ? { row: range.startRow, column } : undefined,
+                  )
+                }
+                if (current()) setMessage(t('appReadyInitial'))
+              }
+              if (event.id === OPEN_FILTER_PANEL_OPERATION && worksheet) {
+                const column = (event.params as { col?: number } | undefined)?.col
+                if (typeof column === 'number') {
+                  const target = streamedFilterTarget(
+                    runtime,
+                    state,
+                    worksheet,
+                    column,
+                    async (criteria) => {
+                      await setLargeFilterCriteria(
+                        runtime,
+                        state,
+                        worksheet,
+                        column,
+                        criteria,
+                        current,
+                      )
+                      if (!current()) return
+                      await runtime.univerAPI.executeCommand('sheet.operation.close-filter-panel')
+                      await finish()
+                    },
+                  )
+                  if (target) prepareLargeFilterPanel(runtime, lazyWorkbookRef, target)
+                }
+              }
+              const action = worksheet ? largeFilterAction(event.id, event.params, worksheet) : null
+              if (!action) {
+                event.cancel = false
+                return
+              }
+              setMessage(t('appLargeFilterApplying'))
+              void action(runtime, state, current)
+                .then(finish)
+                .catch((error: unknown) => setMessage(String(error)))
+              return
             }
+            if (verdict === 'loading') {
+              // The footer note alone read as "filtering is broken" (a user
+              // clicked Filter during the silent print load and saw nothing
+              // happen) — surface it where the click landed too.
+              setMessage(t('appFullLoadRunning'))
+              showToast(t('appFullLoadRunning'), 'info')
+            } else setFullLoadPrompt(verdict === 'offerFullLoad' ? 'ask' : 'tooLarge')
             return
           }
-          // Sorting and range moves read/rewrite model content: partially
-          // streamed data would silently produce wrong results, and in
-          // value mode a rewrite would detach formula cells from their
-          // sidecar-held formulas — those stay gated on formula mode.
-          if (!isFilter && !isAddedSheet && (!state.formulaMode || !state.flags.preloadComplete)) {
-            event.cancel = true
-            setMessage(t('appNeedFullLoadSort'))
-            return
+          if (!isFilter) {
+            // move-rows journals as a structural op, not a cell snapshot
+            const ranges =
+              event.id === MOVE_ROWS_COMMAND
+                ? []
+                : reorderCommandRanges(
+                    event.id,
+                    event.params,
+                    runtime.univerAPI.getActiveWorkbook()?.getActiveRange()?.getRange(),
+                    subUnitId === undefined ? null : lazySheetScreenExtent(state, subUnitId),
+                  )
+            const verdict = reorderGate({
+              formulaMode: state.formulaMode,
+              preloadComplete: state.flags.preloadComplete,
+              preloadRunning: state.flags.preloadRunning,
+              isAddedSheet,
+              cellCounts: workbookCellCounts(state.file.sheets),
+              rangeCells: largestRangeCells(ranges),
+              rangeHasStreamedFormulas: () =>
+                subUnitId !== undefined && rangeHasStreamedFormulas(state, subUnitId, ranges),
+            })
+            if (verdict !== 'allow') {
+              event.cancel = true
+              if (verdict === 'loading') {
+                setMessage(t('appFullLoadRunning'))
+                showToast(t('appFullLoadRunning'), 'info')
+              } else if (verdict === 'offerFullLoad') setFullLoadPrompt('ask')
+              else if (verdict === 'workbookTooLarge') {
+                if (event.id === MOVE_RANGE_COMMAND && ranges[0]?.rangeType === RANGE_TYPE.COLUMN) {
+                  // A full-column selection border can start a drag-move
+                  // next to the header's resize handle. Keep a move blocked
+                  // without putting a full-load dialog over the grid.
+                  const message = t('appMoveRowsColsUnsaved')
+                  setMessage(message)
+                  showToast(message, 'info')
+                } else setFullLoadPrompt('tooLarge')
+              } else if (verdict === 'valueModeFormulas') setMessage(t('appSortValueModeFormulas'))
+              else setMessage(t('appSortRangeTooLarge'))
+              return
+            }
           }
           if (
             (event.id === MOVE_RANGE_COMMAND ||
@@ -2726,14 +4216,6 @@ export function App({
             event.cancel = true
             setMessage(t('appPivotSheetNoMove'))
             return
-          }
-          if (
-            FILTER_COMMAND_PATTERN.test(event.id) &&
-            subUnitId !== undefined &&
-            state.filterOrigins.get(subUnitId)?.origin === 'table'
-          ) {
-            event.cancel = true
-            setMessage(t('appTableFilterNoEdit'))
           }
           return
         }
@@ -2838,13 +4320,82 @@ export function App({
           insert: (file, anchor) => handleInsertPictureFile(visualContext(), file, anchor),
         })
       : () => undefined
+    // Double-click on a cell picture opens the viewer instead of the editor.
+    const openCellImagePreview = (row: number, column: number): boolean => {
+      const state = lazyWorkbookRef.current
+      const worksheet = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()
+      if (!state || !worksheet) return false
+      const sheetId = worksheet.getSheetId()
+      const session = cellImageAddAt(state.editJournal, sheetId, row, column)
+      if (session) {
+        setViewImage(session.dataUrl)
+        return true
+      }
+      const fileImage = fileCellImageAt(
+        state.editJournal,
+        sheetId,
+        state.file.sheets.find((sheet) => sheet.id === sheetId)?.cellImages ?? [],
+        row,
+        column,
+      )
+      if (!fileImage) return false
+      void window.desktopApi
+        .readWorkbookMedia({ sessionId: state.file.sessionId, visualId: fileImage.id })
+        .then(async (media) => {
+          const next = await workbookMediaDataUrl(media)
+          if (next) setViewImage(next)
+        })
+        .catch((reason: unknown) => {
+          console.warn(`cell picture preview unavailable (${fileImage.id})`, reason)
+        })
+      return true
+    }
+    setCellPictureProbe(() => {
+      const state = lazyWorkbookRef.current
+      const active = runtime.univerAPI.getActiveWorkbook()?.getActiveCell()
+      const sheetId = active?.getSheetId()
+      return (
+        !!state &&
+        !!active &&
+        !!sheetId &&
+        cellHoldsPicture(state, sheetId, active.getRow(), active.getColumn())
+      )
+    })
+    const cellImageEditGuard = installCellImageEditGuard(runtime, (row, column) => {
+      const state = lazyWorkbookRef.current
+      const sheetId = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId()
+      if (!state || !sheetId) return false
+      return (
+        cellImageAddAt(state.editJournal, sheetId, row, column) !== undefined ||
+        fileCellImageAt(
+          state.editJournal,
+          sheetId,
+          state.file.sheets.find((sheet) => sheet.id === sheetId)?.cellImages ?? [],
+          row,
+          column,
+        ) !== undefined
+      )
+    })
+    const disposeCellImagePreview = gridHost
+      ? installCellImagePreview(gridHost, {
+          isCellEditing: () => editingCellRef.current,
+          cellAtPoint: (x, y) => cellAtClientPoint(runtime, x, y),
+          openPreview: openCellImagePreview,
+        })
+      : () => undefined
     const disposeWheelZoom = gridHost
       ? installWheelZoomSteps(gridHost, {
           isCellEditing: () => editingCellRef.current,
-          getZoom: () => runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getZoom(),
-          setZoom: (zoom) => {
-            runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()?.zoom(zoom)
+          // the steps run on the percent the user sees (zoom-range.ts), not
+          // rounded, so a continuous pinch keeps its fraction of a percent
+          getZoom: () => {
+            const ratio = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getZoom()
+            return ratio === undefined ? undefined : ratio / SHEET_ZOOM_BASE
           },
+          setZoom: (zoom) => void applyZoom(zoom * 100),
+          // Univer's own pinch stops at the ratio limits of its facade, 0.1-4:
+          // 10-400% only where 100% draws at 1.0
+          continuousZoom: SHEET_ZOOM_BASE !== 1,
         })
       : () => undefined
     let selectionAskRaf: number | null = null
@@ -2936,8 +4487,17 @@ export function App({
         if (selectionDragRef.current) selectionDragRef.current.selectionChanged = true
         else if (!selectionAskSettling) setAiSelectionAskAnchor(null)
         refreshSelectionFormatRef.current()
+        refreshFilterEchoRef.current()
         // A grid click ends any floating-visual selection.
         clearVisualSelection()
+      },
+    )
+    // The Filter button's pressed echo follows the sheet's auto-filter: set,
+    // removed (ribbon, ⇧⌘F, undo) or the sheet switched.
+    const filterEchoDisposable = runtime.univerAPI.addEvent(
+      runtime.univerAPI.Event.CommandExecuted,
+      ({ id }) => {
+        if (FILTER_ECHO_COMMANDS.has(id)) refreshFilterEchoRef.current()
       },
     )
     // Style edits (ribbon, dialog, undo/redo, AI apply) all land as these
@@ -2989,16 +4549,38 @@ export function App({
       unsubscribeMenu()
       unsubscribeCloseSave()
       offThemeChanged?.()
+      offDocThemeChanged?.()
+      offAuthorChanged?.()
       undoRedoSub.unsubscribe()
       findRevealDispose()
+      gridGrowthDispose()
+      split.dispose()
+      splitRef.current = null
+      virtualScrollbarDispose()
+      floatClipDispose()
+      canvasResizeDispose()
+      editorScrollFollow.dispose()
+      cellModeDispose()
       wrapMeasureDisposable.dispose()
       prefersDark.removeEventListener('change', applyUniverDark)
       dateTextDisposable.dispose()
       filteredCopyDisposable.dispose()
+      sortFormulaRefsDisposable.dispose()
+      pinyinSortCompareDisposable.dispose()
+      deletedLineInfoDisposable.dispose()
+      cellImageClearDisposable.dispose()
       tsvClipboardDisposable.dispose()
       formulaViewDisposable.dispose()
       formulaTextDisposable.dispose()
+      numberSeparatorsDisposable.dispose()
+      stopDisplayRepaint()
+      dayFirstDateDisposable.dispose()
+      leadingSignFormulaDisposable.dispose()
+      graphemeDeleteDisposable.dispose()
       formulaBarAutosizeDisposable.dispose()
+      formulaBarSurfaceDisposable.dispose()
+      fxButtonDisposable.dispose()
+      pickRelayDisposable.dispose()
       cachedValueDisposable.dispose()
       formulaNewlineDisposable.dispose()
       functionProbeDisposable.dispose()
@@ -3006,31 +4588,60 @@ export function App({
       errorAlignDisposable.dispose()
       cellFilenameDisposable.dispose()
       rateFallbackDisposable.dispose()
+      yearfracDisposable.dispose()
+      emptyMaxArgumentDisposable.dispose()
+      lookupVectorDisposable.dispose()
       ifsEmptySetDisposable.dispose()
+      emptyArgumentDisposable.dispose()
+      dateFunctionsDisposable.dispose()
+      definedNameCacheDisposable.dispose()
+      excel365AggregatorsDisposable.dispose()
+      excel365Disposable.dispose()
+      localeCoercionDisposable.dispose()
       criteriaCompareCacheDisposable.dispose()
+      rangeAggregateCacheDisposable.dispose()
       formulaLexerFixDisposable.dispose()
       sheetRenameFixDisposable.dispose()
       selectionWrapGuardDisposable.dispose()
       arrowCollapseDisposable.dispose()
+      sheetProtectionDisposable.dispose()
+      previewPermissionSub.unsubscribe()
+      const currentWorkbook = runtime.univerAPI.getActiveWorkbook()
+      if (currentWorkbook && previewLock.current === currentWorkbook.getId()) {
+        setProgressivePreviewEditable(runtime, currentWorkbook, true)
+        previewLock.current = null
+      }
+      streamedColumnWidthDisposable.dispose()
       ctrlDragFillDisposable.dispose()
+      redactMenuDisposable.dispose()
       contextSubmenuReopenDisposable.dispose()
+      contextSubmenuSwitchDisposable.dispose()
       multiRowAutofitDisposable.dispose()
+      cellContextMenuDisposable.dispose()
       formatPainterDisposable.dispose()
       cfFormulaFoldDisposable.dispose()
       cfDisplayKeyDisposable.dispose()
       nullResultDisposable.dispose()
+      formulaKeepDisposable.dispose()
       copyMaterializeDisposable.dispose()
       statusBarFileStatsDisposable.dispose()
       statusBarStatsFilterRef.current?.dispose()
       statusBarStatsFilterRef.current = null
       dataValidationChromeDisposable.dispose()
       dataValidationMarkerDisposable.dispose()
+      threadedCommentDisposable.dispose()
+      numberAsTextDisposable.dispose()
+      notePopupCardDisposable.dispose()
+      threadStore.onChange = null
       ruleDetailDisposable()
       lazyFindDisposable.dispose()
       replaceAutoSearchDisposable.dispose()
       setFindReplaceService(null)
       crossHighlightRef.current?.dispose()
       crossHighlightRef.current = null
+      headerEcho.dispose()
+      outlineGutterRef.current?.dispose()
+      outlineGutterRef.current = null
       scrollDisposable.dispose()
       zoomDisposable.dispose()
       editStartDisposable.dispose()
@@ -3042,10 +4653,14 @@ export function App({
       structuralDisposable.dispose()
       selectionDisposable.dispose()
       formatEchoDisposable.dispose()
+      filterEchoDisposable.dispose()
       clickDisposable.dispose()
       if (contentTimer) clearTimeout(contentTimer)
       contentDisposable.dispose()
       disposePictureTransfer()
+      disposeCellImagePreview()
+      cellImageEditGuard.dispose()
+      setCellPictureProbe(null)
       disposeWheelZoom()
       gridHost?.removeEventListener('pointerdown', onSelectionPointerDown, true)
       window.removeEventListener('pointermove', onSelectionPointerMove, true)
@@ -3056,7 +4671,7 @@ export function App({
       if (selectionAskSettleRaf !== null) cancelAnimationFrame(selectionAskSettleRaf)
       if (visualInstallTimerRef.current) clearTimeout(visualInstallTimerRef.current)
       disposeVisuals(visualDisposablesRef.current)
-      visualViewportKeyRef.current = ''
+      sparklineViewportKeyRef.current = ''
       const lazyState = lazyWorkbookRef.current
       lazyWorkbookRef.current = null
       clearLazyState(lazyState)
@@ -3081,11 +4696,14 @@ export function App({
     const instruction = (overrideInstruction ?? prompt).trim()
     if (!instruction || aiBusy) return
     runToolsRef.current = []
+    runUsageRef.current = undefined
     // The message consumes the composer attachments: they ride along (echoed on the
     // bubble, images multimodal, files via the files skill) and the composer clears.
     // Retry passes the failed message's original set instead.
     const sentAtts = overrideAttachments ?? attachmentsRef.current
-    const agentConfigured = isAgentConfigured()
+    // skills ride with this one message only: the chips clear like attachments do
+    const sentSkills = overrideInstruction ? [] : attachedSkillsRef.current
+    if (sentSkills.length > 0) setAttachedSkills([])
     // Retry re-sends in place: drop the failed bubble and its error reply instead
     // of stacking a "Not sent" duplicate above the resent copy.
     const alreadyPersisted = retryIndex !== undefined && chat[retryIndex]?.persisted === true
@@ -3110,6 +4728,7 @@ export function App({
       tools: [],
       persisted,
       ...(sentAtts.length > 0 ? { attachments: sentAtts } : {}),
+      ...(sentSkills.length > 0 ? { skills: sentSkills } : {}),
       ...(scope ? { scope } : {}),
     })
     if (!overrideInstruction) setPrompt('')
@@ -3125,8 +4744,8 @@ export function App({
     // real LLM configured → let the agent read context and propose operations;
     // otherwise fall back to the local, deterministic regex planner
     // (kept for offline use and for the fixed micro-DSL it still supports).
-    if (agentConfigured) {
-      runAgent(instruction, sentAtts)
+    if (sendRoute(aiSettingsRef.current, instruction) === 'agent') {
+      runAgent(instruction, sentAtts, sentSkills)
       return
     }
     const outcome = runDeterministicPlan(instruction)
@@ -3232,8 +4851,7 @@ export function App({
     const state = lazyWorkbookRef.current
     if (!state || journalSize(state.editJournal) === 0) return
     // AutoSave off = the user decides when the file is written: the
-    // run's edits stay pending in the journal, so the offered Undo / ⌘Z keeps
-    // working (saving would reopen the session and reset the undo stack).
+    // run's edits stay pending in the journal.
     if (!autoSaveRef.current) {
       setMessage(t('appAiChangesNotSaved'))
       return
@@ -3242,8 +4860,6 @@ export function App({
     await handleSave('save', true)
     const after = lazyWorkbookRef.current
     if (after && journalSize(after.editJournal) === 0) {
-      // Saving reopens the sidecar session and resets Univer's undo stack.
-      patchLastAssistant(({ autoApplied: _autoApplied, ...entry }) => entry)
       // Sheets' analog of slides' deckName: propose the first AI-named sheet as
       // the file name. The main process no-ops unless the file still carries the
       // shell's auto-created untitled name, so user-chosen names are never touched.
@@ -3265,38 +4881,27 @@ export function App({
    *
    * All plans (content, format, and structural) commit immediately for a
    * smoother, Google-Sheets-like flow — AI edits share the ribbon's command
-   * channel + edit journal, so undo (⌘Z / inline button) covers everything.
+   * channel + edit journal, so undo (⌘Z / the reply's roll-back) covers everything.
    *
    * The CAS/planStillMatches guards inside plan()/handleLazyApply are preserved
    * — auto-apply never bypasses the "workbook changed since preview" check.
    * When apply fails, the preview card stays up as a manual fallback.
    */
   async function autoApplySafePlan(plan: ChangePlan): Promise<ApplyOutcome> {
+    // taken before the first await: a stop lets the next run begin while the editor commits
+    const runSerial = runSerialRef.current
     if (!(await commitActiveEditor())) {
       return { ok: false, reason: t('appApplyTxFailed') }
     }
-    const opCount =
-      plan.cellChanges.length +
-      plan.formatChanges.length +
-      plan.sheetRenames.length +
-      plan.structuralChanges.length
     const state = lazyWorkbookRef.current
     if (state) {
-      const undoDepthBefore = undoStackDepth(univerRef.current)
       // Lazy path reads lazyPreviewRef (a ref, already set by the caller) —
       // safe to invoke synchronously right after propose.
       const apply = handleLazyApply(state).then((outcome) => {
-        if (outcome.ok) {
-          const undoSteps = Math.max(0, undoStackDepth(univerRef.current) - undoDepthBefore)
-          // Patch last assistant message with inline undo button.
-          patchLastAssistant((entry) => ({
-            ...entry,
-            autoApplied: {
-              opCount: (entry.autoApplied?.opCount ?? 0) + opCount,
-              undoSteps: (entry.autoApplied?.undoSteps ?? 0) + undoSteps,
-            },
-          }))
-        } else {
+        if ((outcome.ok || outcome.partiallyApplied) && runSerialRef.current === runSerial) {
+          noteRunEdit(outcome.undoEntry, !!outcome.undoDropped)
+        }
+        if (!outcome.ok) {
           // No manual-apply entry point: the failure reason is already in the
           // chat/status bar, and the preview card just collapses.
           lazyPreviewRef.current = null
@@ -3368,12 +4973,12 @@ export function App({
       setRevision(revision)
       setPreview(null)
       setMessage(t('appAppliedRevision', { revision }))
-      // Patch last assistant message to show inline undo button.
       patchLastAssistant((entry) => ({
         ...entry,
-        autoApplied: {
-          opCount: (entry.autoApplied?.opCount ?? 0) + opCount,
-          undoSteps: (entry.autoApplied?.undoSteps ?? 0) + 1,
+        snapshot: {
+          adapterSteps:
+            (entry.snapshot && 'adapterSteps' in entry.snapshot ? entry.snapshot.adapterSteps : 0) +
+            1,
         },
       }))
       return Promise.resolve({ ok: true })
@@ -3457,15 +5062,25 @@ export function App({
     ops: readonly WorkbookOperation[],
     successMessage?: string | null,
   ): Promise<ApplyOutcome> {
+    return runUiOpSteps([() => ops], successMessage)
+  }
+
+  /** Each step's ops are planned once the steps before it have applied; all of them are one undo step. */
+  function runUiOpSteps(
+    steps: ReadonlyArray<() => readonly WorkbookOperation[]>,
+    successMessage?: string | null,
+    batch: readonly WorkbookOperation[] = [],
+  ): Promise<ApplyOutcome> {
     const runtime = univerRef.current
     const state = lazyWorkbookRef.current
     const workbook = runtime?.univerAPI.getActiveWorkbook()
     if (!runtime || !state || !workbook) {
       return Promise.resolve({ ok: false, reason: t('appNoWorkbookOpen') })
     }
+    const plans = steps.map((step) => () => planFromOps(step(), workbook, 'ribbon'))
     let plan: ChangePlan
     try {
-      plan = planFromOps(ops, workbook, 'ribbon')
+      plan = plans[0]!()
     } catch (error: unknown) {
       const reason = error instanceof Error ? error.message : t('appApplyTxFailed')
       setMessage(reason)
@@ -3474,6 +5089,7 @@ export function App({
     return applyChangePlan(plan, opExecutorContext(runtime, workbook, state), {
       userFacing: true,
       ...(successMessage === undefined ? {} : { successMessage }),
+      then: { ops: batch, plans: plans.slice(1) },
       // The apply queues behind in-flight applies; the file may be closed or
       // replaced meanwhile — drop the click silently rather than mutate the
       // wrong workbook.
@@ -3509,29 +5125,20 @@ export function App({
     }
   }
 
-  function handleUndo(steps?: number): void {
-    const count =
-      typeof steps === 'number' && Number.isFinite(steps) ? Math.max(1, Math.floor(steps)) : 1
-    const fromAiBatch = typeof steps === 'number'
-    const clearInlineUndo = () => {
-      if (!fromAiBatch) return
-      patchLastAssistant(({ autoApplied: _autoApplied, ...entry }) => entry)
-    }
-    // Mirror ⌘Z: interactive grid edits live on Univer's undo stack even in a
-    // blank in-memory workbook, so drain that stack first; the adapter's
-    // revision history (AI plan applies) is the fallback once it is empty.
-    if (lazyWorkbookRef.current || univerHist.canUndo) {
-      const api = univerRef.current?.univerAPI
-      if (!api) return
-      void (async () => {
-        for (let step = 0; step < count; step += 1) await api.undo()
-        clearInlineUndo()
-      })()
-      return
-    }
+  /// Step the in-memory workbook back `count` revisions and redraw it.
+  function undoAdapterRevisions(count: number): boolean {
+    let receipt: CommitReceipt | null = null
+    let failed = false
     try {
-      let receipt = adapterRef.current.undo()
-      for (let step = 1; step < count; step += 1) receipt = adapterRef.current.undo()
+      for (let step = 0; step < count; step += 1) receipt = adapterRef.current.undo()
+    } catch (error: unknown) {
+      failed = true
+      setMessage(error instanceof Error ? error.message : t('appUndoFailed'))
+    }
+    if (!receipt) return false
+    // revisions were stepped back, also when a later step failed: show them, and report the
+    // history as moved so no caller repeats the count
+    try {
       // Rebuild instead of patching: undo can remove cells and reverse
       // structural changes, neither of which syncUniver can express.
       loadSnapshotIntoUniver(
@@ -3543,10 +5150,102 @@ export function App({
       queueDemoVisualInstallForActiveSheet()
       setRevision(receipt.revision)
       setPreview(null)
-      setMessage(t('appUndoCommitted', { revision: receipt.revision }))
-      clearInlineUndo()
+      if (!failed) setMessage(t('appUndoCommitted', { revision: receipt.revision }))
     } catch (error: unknown) {
       setMessage(error instanceof Error ? error.message : t('appUndoFailed'))
+    }
+    return true
+  }
+
+  function handleUndo(): void {
+    // Mirror ⌘Z: interactive grid edits live on Univer's undo stack even in a
+    // blank in-memory workbook, so drain that stack first; the adapter's
+    // revision history (AI plan applies) is the fallback once it is empty.
+    if (lazyWorkbookRef.current || univerHist.canUndo) {
+      void univerRef.current?.univerAPI.undo()
+      return
+    }
+    if (!undoAdapterRevisions(1)) return
+    // the replies' revision counts no longer line up with the adapter's history
+    setChat((previous) =>
+      previous.map((entry) =>
+        entry.snapshot && 'adapterSteps' in entry.snapshot
+          ? { ...entry, snapshot: undefined }
+          : entry,
+      ),
+    )
+  }
+
+  /** Put the workbook back to before the run of `chat[index]`: that run's edits and every later one. */
+  async function handleAiRollback(index: number): Promise<void> {
+    const point = chat[index]?.snapshot
+    if (aiBusy || !point || rollbackInFlightRef.current) return
+    if ('adapterSteps' in point) {
+      if (spentPointsRef.current.has(point)) return
+      const steps = chat
+        .slice(index)
+        .reduce(
+          (sum, entry) =>
+            entry.snapshot && 'adapterSteps' in entry.snapshot && !entry.rolledBack
+              ? sum + entry.snapshot.adapterSteps
+              : sum,
+          0,
+        )
+      // revisions have no redo: the roll-back is final
+      if (undoAdapterRevisions(steps)) {
+        spentPointsRef.current.add(point)
+        setChat((previous) => settleRolledBack(markRolledBack(previous, index)))
+      }
+      return
+    }
+    const runtime = univerRef.current
+    if (!runtime) return
+    rollbackInFlightRef.current = true
+    try {
+      const items = undoItemsFrom(point.first, undoRedoStacks(runtime))
+      for (let step = 0; step < items.length; step += 1) {
+        if (!(await runtime.univerAPI.undo())) break
+      }
+      const left = new Set(undoRedoStacks(runtime).undo)
+      const undone = items.filter((item) => !left.has(item))
+      if (undone.length < items.length) setMessage(t('appUndoFailed'))
+      if (undone.length > 0) {
+        rollbackPendingRef.current = undone
+        // by the point, not the position: the chat may have changed while the steps ran
+        setChat((previous) => {
+          const at = previous.findIndex((entry) => entry.snapshot === point)
+          return at < 0 ? previous : markRolledBack(previous, at)
+        })
+      }
+    } finally {
+      rollbackInFlightRef.current = false
+      syncRollbackPoints()
+    }
+  }
+
+  /** Redo what the last roll-back undid. */
+  async function handleAiReapply(): Promise<void> {
+    const held = rollbackPendingRef.current
+    const runtime = univerRef.current
+    if (aiBusy || !held || !runtime || rollbackInFlightRef.current) return
+    // a save may have swapped the entries for carried copies since the last sync
+    const standing = rollbackStanding(held, undoRedoStacks(runtime))
+    if (standing.state !== 'reverted') {
+      syncRollbackPoints()
+      return
+    }
+    const pending = standing.items
+    rollbackInFlightRef.current = true
+    try {
+      // the user may have undone further since: redo until every entry is back
+      for (let guard = 0; guard < 64; guard += 1) {
+        const { redo } = undoRedoStacks(runtime)
+        if (!pending.some((item) => redo.includes(item))) break
+        if (!(await runtime.univerAPI.redo())) break
+      }
+    } finally {
+      rollbackInFlightRef.current = false
+      syncRollbackPoints()
     }
   }
 
@@ -3592,6 +5291,19 @@ export function App({
           columns: (fileSheet?.columnCount ?? 0) + netAxisDelta(ops, 'column'),
         },
         `page-break-${pageBreakIdRef.current}`,
+        (patch, removed) => {
+          const current = lazyWorkbookRef.current
+          if (!current) return
+          recordPageSetup(current.editJournal, sheetId, patch)
+          setPendingEdits(journalSize(current.editJournal))
+          const note =
+            patch.scale !== undefined
+              ? t('appPrintScaleNote', { scale: patch.scale })
+              : t(removed ? 'appBreakRemoved' : 'appBreakInserted')
+          setMessage(t('appPageSetupRecorded', { note }))
+          // The dragged line is one of the layers this replaces.
+          setTimeout(() => installPageBreakLayers(sheetId), 0)
+        },
       ),
     )
   }
@@ -3627,18 +5339,43 @@ export function App({
     setMessage(t('appPageBreakPreviewOn'))
   }
 
+  /**
+   * The pictures put into notes this session, so the pane can show them
+   * before the save writes them into the file.
+   */
+  function pendingNotePictures(): PendingNotePicture[] {
+    const journal = lazyWorkbookRef.current?.editJournal
+    if (!journal) return []
+    return journal.notePictures.map((entry) => ({
+      sheetId: entry.sheetId,
+      row: entry.row,
+      column: entry.column,
+      dataUrl: entry.picture?.dataUrl ?? null,
+    }))
+  }
+
+  /** The note's picture at a cell — what the file has merged with what this
+   *  session's journal carries, the same merge the pictures pane shows. */
+  function notePictureAt(sheetId: string, row: number, column: number): NotePicture | undefined {
+    return collectNotePictures(workbookFileRef.current, pendingNotePictures()).find(
+      (entry) => entry.sheetId === sheetId && entry.row === row && entry.column === column,
+    )
+  }
+
   /** App-scope refs/state bundle for the extracted ribbon dispatcher (ribbon-actions.ts). */
   function ribbonContext(): RibbonCommandContext {
     return {
       univerRef,
       lazyWorkbookRef,
       runOps: runUiOps,
+      reportFullLoadGate,
       traceArrowsRef,
       sparklineDisposablesRef,
       sparklineTimerRef,
       chartEditRef,
       shapeEditRef,
       refreshSelectionFormatRef,
+      applyZoom: (percent) => applyZoomRef.current(percent),
       selectedVisual,
       selectedChart,
       setMessage,
@@ -3656,25 +5393,207 @@ export function App({
       setPendingEdits,
       visualContext,
       dataToolsContext,
+      tableDesignContext,
+      visualArrangeContext,
       pivotContext,
       handlePageLayoutCommand: (rest) => handlePageLayoutCommandImpl(pageLayoutContext(), rest),
       handleExportPdf: () => handleExportPdfImpl(pageLayoutContext()),
     }
   }
 
+  const functionArgumentsHost = useMemo(
+    () =>
+      createFunctionArgumentsHost(
+        () => univerRef.current,
+        () => t('appWorkbookNotReady'),
+        () => {
+          const file = lazyWorkbookRef.current?.file
+          return file && !file.needsSaveAs && file.csvPath === undefined ? file.sessionId : null
+        },
+      ),
+    [],
+  )
   const isCellEditing = useCallback((): boolean => {
     const workbook = univerRef.current?.univerAPI.getActiveWorkbook() as
       { isCellEditing?(): boolean } | null | undefined
     return workbook?.isCellEditing?.() === true
   }, [])
 
+  async function readPasteSpecialSourceFromRuntime(): Promise<PasteSpecialSource> {
+    const runtime = univerRef.current
+    return runtime ? readPasteSpecialSource(runtime) : { kind: 'none' }
+  }
+
+  async function handlePasteSpecial(
+    source: PasteSpecialSource,
+    options: PasteSpecialOptions,
+  ): Promise<string | null> {
+    const runtime = univerRef.current
+    if (!runtime) return t('dlgPasteSpecialNothing')
+    const result = await applyPasteSpecial(runtime, source, options)
+    if (result.ok) return null
+    return t(
+      result.reason === 'out-of-bounds'
+        ? 'dlgPasteSpecialOutOfBounds'
+        : result.reason === 'no-selection'
+          ? 'dlgPasteSpecialNoSelection'
+          : 'dlgPasteSpecialNothing',
+    )
+  }
+
+  /// A clicked ribbon button keeps DOM focus, so arrow-key cell navigation
+  /// dies until the user clicks the grid — Excel hands the keyboard straight
+  /// back. Only the button that issued the command is sent back: text fields
+  /// commit on blur (focus is already moving on, e.g. Tab to the next box) and
+  /// the More Colors native input applies live while its picker stays open.
+  /// Two frames let a dialog or panel the command opened claim focus first.
+  function handleRibbonCommandFromRibbon(command: string): void {
+    const source = document.activeElement
+    handleRibbonCommand(command)
+    if (!(source instanceof HTMLElement) || !source.closest('[data-ribbon-body]')) return
+    if (source.matches('input, select, textarea, [contenteditable="true"]')) return
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        const active = document.activeElement
+        // a palette swatch unmounts when the popover closes, dropping focus to body
+        const dropped = !source.isConnected && (active === null || active === document.body)
+        if (active !== source && !dropped) return
+        source.blur()
+        focusSheetGrid()
+      }),
+    )
+  }
+
+  // The workbook's refreshable web queries: the list is read from the package
+  // (the renderer never scans it) and each entry carries the sheet and range
+  // its rows fill — the destination Excel writes, not the queryTable's own.
+  useEffect(() => {
+    const sessionId = workbookFile?.sessionId
+    if (!sessionId) {
+      setQueryConnections([])
+      return
+    }
+    let cancelled = false
+    void window.desktopApi
+      .listWorkbookConnections({ sessionId })
+      .then((result) => {
+        if (!cancelled) setQueryConnections(result.connections)
+      })
+      .catch(() => {
+        if (!cancelled) setQueryConnections([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [workbookFile?.sessionId])
+
+  /**
+   * Refresh one query: main resolves the URL from the workbook and fetches the
+   * table through the SSRF gate, then the plan turns it into grid values for
+   * the range the query fills. Numbers go in as numbers (Excel's web query
+   * does the same — a SUM over a text copy would read zeros), and the whole
+   * writable region is written so cells a shrinking answer no longer fills are
+   * cleared instead of keeping stale rows. A ListObject's header cells are
+   * preserved: Excel repairs the whole table when a header cell differs from
+   * its column name, so the fetched page's header row never overwrites them.
+   */
+  async function refreshQueryConnection(connectionId: string): Promise<void> {
+    const connection = queryConnections.find((c) => c.id === connectionId)
+    const sessionId = workbookFile?.sessionId
+    const runtime = univerRef.current
+    if (!connection || !sessionId || !runtime) return
+    setMessage(t('appQueryRefreshing', { name: connection.name }))
+    try {
+      const table = await window.desktopApi.refreshWorkbookConnection({
+        sessionId,
+        connectionId: connection.id,
+      })
+      const target = a1RangeToTarget(connection.range, connection.sheetName)
+      const worksheet = target
+        ? runtime.univerAPI.getActiveWorkbook()?.getSheetByName(connection.sheetName)
+        : undefined
+      if (!target || !worksheet) throw new Error('The query has no target range.')
+      if (table.headers.length === 0 && table.rows.length === 0) {
+        throw new Error('The query returned no rows.')
+      }
+      const plan = planTableRefresh(target, table, {
+        headerRows: connection.headerRows,
+        totalsRows: connection.totalsRows,
+        hasTable: connection.hasTable,
+      })
+      // Only the writable region is touched: a ListObject's header row and
+      // totals row stay exactly as they were.
+      if (plan.values.length > 0) {
+        const matrix: ICellData[][] = plan.values.map((row) =>
+          row.map((value) => ({ v: value, f: null, si: null, p: null })),
+        )
+        worksheet
+          .getRange(plan.startRow, target.startColumn, plan.values.length, target.width)
+          .setValues(matrix)
+      }
+      // Growing the destination range is out of scope: say so rather than drop
+      // the extra rows silently.
+      if (plan.droppedRows > 0) {
+        setMessage(
+          t('appQueryRefreshedClipped', {
+            name: connection.name,
+            rows: table.rows.length,
+            dropped: plan.droppedRows,
+          }),
+        )
+      } else {
+        setMessage(t('appQueryRefreshed', { name: connection.name, rows: table.rows.length }))
+      }
+    } catch {
+      setMessage(t('appQueryRefreshFailed', { name: connection.name }))
+    }
+  }
+
   function handleRibbonCommand(command: string): void {
+    if (command.startsWith('query-refresh:')) {
+      void refreshQueryConnection(command.slice('query-refresh:'.length))
+      return
+    }
+    if (command === 'workbook-change-password') {
+      if (lazyWorkbookRef.current?.file.passwordProtected) {
+        setChangeWorkbookPasswordOpen(true)
+      }
+      return
+    }
     if (command === 'watch-window') {
       setWatchOpen((open) => !open)
       return
     }
+    if (command === 'external-links-panel') {
+      setLinksOpen((open) => !open)
+      return
+    }
     if (command === 'toggle-page-break-preview') {
       togglePageBreakPreview()
+      return
+    }
+    if (command === 'view-normal' || command === 'view-page-break-preview') {
+      setPageLayoutView(false)
+      const worksheet = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()
+      const previewOn = worksheet ? pageBreakPreviewSheets.has(worksheet.getSheetId()) : false
+      if (previewOn !== (command === 'view-page-break-preview')) togglePageBreakPreview()
+      return
+    }
+    if (command === 'view-page-layout') {
+      const worksheet = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()
+      if (worksheet && pageBreakPreviewSheets.has(worksheet.getSheetId())) togglePageBreakPreview()
+      // a split is a Normal-view arrangement: Page Layout shows whole pages
+      splitRef.current?.end()
+      setPageLayoutResult(null)
+      setPageLayoutView(true)
+      return
+    }
+    if (command === 'toggle-ruler') {
+      setShowRuler((on) => !on)
+      return
+    }
+    if (command === 'toggle-split') {
+      splitRef.current?.toggle()
       return
     }
     if (command === 'toggle-cross-highlight') {
@@ -3689,6 +5608,23 @@ export function App({
       document.getElementById('univer-container')?.classList.toggle('formula-bar-hidden', !next)
       setFormulaBarVisible(next)
       setMessage(t(next ? 'appFormulaBarShown' : 'appFormulaBarHidden'))
+      return
+    }
+    if (command === 'spell-check') {
+      // the preference gates the whole feature: F7 and the Review button both
+      // land here, so a disabled checker is one consistent answer everywhere
+      if (!spellcheckOn) {
+        setMessage(t('appSpellOff'))
+        return
+      }
+      setSpellDialogOpen(true)
+      return
+    }
+    if (command === 'spellcheck-toggle') {
+      const next = !spellcheckOn
+      setSpellcheckOn(next)
+      storeSpellcheckEnabled(next)
+      setMessage(t(next ? 'appSpellOn' : 'appSpellOff'))
       return
     }
     const runtime = univerRef.current
@@ -3835,6 +5771,16 @@ export function App({
     setAiScopeDismissed(false)
   }
 
+  refreshFilterEchoRef.current = () => {
+    let on = false
+    try {
+      on = Boolean(univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getFilter())
+    } catch {
+      // a disposing workbook can race the read; the next event refreshes it
+    }
+    setFilterOn(on)
+  }
+
   refreshSelectionFormatRef.current = () => {
     let range: ReturnType<ActiveWorkbook['getActiveRange']> | undefined
     try {
@@ -3847,11 +5793,18 @@ export function App({
     }
     if (!range) {
       setSelectionFormat(null)
+      setSelectedTable(null)
       setActiveCellA1('')
+      setPivotSelectionKey(null)
       clearAiScope()
       return
     }
     setActiveCellA1(`${columnLetter(range.getColumn())}${range.getRow() + 1}`)
+    setPivotSelectionKey(pivotSelectionKeyImpl(pivotContext()))
+    const tableEcho = selectedTableEcho(tableDesignContext())
+    setSelectedTable((previous) =>
+      selectedTableEquals(previous, tableEcho) ? previous : tableEcho,
+    )
     refreshAiScope(range)
     let pattern: string
     try {
@@ -3877,11 +5830,71 @@ export function App({
     return state.hyperlinkTargets.get(sheetId)?.get(`${row}:${column}`) ?? null
   }
 
+  function notifyPreviewWait(): void {
+    const now = Date.now()
+    if (now - lastPreviewToast.current < 800) return
+    lastPreviewToast.current = now
+    const activeSheetId = univerRef.current?.univerAPI
+      .getActiveWorkbook()
+      ?.getActiveSheet()
+      ?.getSheetId()
+    const failed =
+      activeSheetId && lazyWorkbookRef.current?.metadataScanFailedSheets?.has(activeSheetId)
+    showToast(t(failed ? 'appReadOnlyMetadataFailed' : 'appReadOnlyIndexing'), 'info', 'top-right')
+  }
+
+  function syncProgressivePreview(sheetId: string): void {
+    const state = lazyWorkbookRef.current
+    const runtime = univerRef.current
+    const workbook = runtime?.univerAPI.getActiveWorkbook()
+    if (!runtime || !workbook || !state || workbook.getId() !== `file-${state.file.sha256}`) {
+      setProgressivePreview(null)
+      return
+    }
+    const preview =
+      lazySheetMeta(state, sheetId)?.progressive === true && !state.sheetProtections.has(sheetId)
+    if (preview && previewLock.current !== workbook.getId()) {
+      setProgressivePreviewEditable(runtime, workbook, false)
+      previewLock.current = workbook.getId()
+    } else if (!preview && previewLock.current === workbook.getId()) {
+      setProgressivePreviewEditable(runtime, workbook, true)
+      previewLock.current = null
+    }
+    setProgressivePreview(
+      !preview
+        ? null
+        : state.metadataScanFailedSheets?.has(sheetId)
+          ? 'appReadOnlyMetadataFailed'
+          : 'appReadOnlyIndexing',
+    )
+  }
+
+  function loadProgressiveSheetIndexes(
+    runtime: UniverRuntime,
+    state: LazyWorkbookState,
+    sheetId: string,
+  ): void {
+    const current = () =>
+      lazyWorkbookRef.current === state &&
+      runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId() === sheetId
+    if (!current()) return
+    void loadRowOutlines(state, lazyWorkbookRef, sheetId)
+    setTimeout(() => {
+      if (!current()) return
+      if (formulaClosureStatus(state, sheetId) === 'unavailable') {
+        queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
+      } else {
+        void activateFormulaClosure(runtime, lazyWorkbookRef, setMessage)
+      }
+    }, 1500)
+  }
+
   async function openLazyWorkbook(
     opened: WorkbookFile,
     opts?: { continueChat?: boolean; onInitialRangeLoaded?: () => void },
   ): Promise<boolean> {
     if (!(await commitActiveEditor())) return false
+    await untilCellFontsLoaded(registerCellFontAliases(workbookFontFamilies(opened)))
     if (opts?.continueChat) chatContinuesRef.current = true
     const selected: WorkbookFile = {
       ...opened,
@@ -3891,10 +5904,33 @@ export function App({
           : visual,
       ),
     }
-    const gridCellCount = selected.sheets.reduce(
-      (sum, sheet) => sum + sheet.rowCount * sheet.columnCount,
-      0,
-    )
+    const cellCounts = workbookCellCounts(selected.sheets)
+    const progressive = selected.sheets.some((sheet) => sheet.progressive)
+    // `<calcPr fullCalcOnLoad="1"/>`: the file declares its cached formula
+    // results stale, so the engine has to hold the formulas to show the numbers
+    // the file means — otherwise the session displays the caches the file just
+    // called out of date. The recalculation budget still applies.
+    const recalcOnLoad =
+      selected.fullCalcOnLoad === true &&
+      !recalcOverBudgetAtOpen(selected.fileBytes, cellCounts.gridCells)
+    let initialViewportReady = false
+    function scheduleProgressiveFullLoad(): void {
+      if (
+        !initialViewportReady ||
+        !progressiveFullLoadMode(state.file.sheets, state.file.fullCalcOnLoad === true)
+      )
+        return
+      const load = (): void => {
+        const runtime = univerRef.current
+        if (!runtime || lazyWorkbookRef.current !== state || state.flags.preloadComplete) return
+        if (isCellEditing()) {
+          setTimeout(load, AUTO_FULL_LOAD_DELAY_MS)
+          return
+        }
+        void startProgressiveFullLoad(runtime, lazyWorkbookRef, state, setMessage)
+      }
+      setTimeout(load, AUTO_FULL_LOAD_DELAY_MS)
+    }
     setWorkbookFile(selected)
     // Calculation mode is workbook state: the next file starts automatic,
     // in the engine and in the menu alike.
@@ -3927,27 +5963,84 @@ export function App({
       appliedRowKeys: new Map(),
       measuredWrapRows: new Map(),
       rowColStyleKeys: new Map(),
-      sheetProtections: new Map(),
+      sheetProtections: new Map(
+        selected.sheets.flatMap(({ id, protection }) =>
+          protection ? [[id, fileSheetProtection(protection.sheetProtection)] as const] : [],
+        ),
+      ),
       sheetPageBreaks: new Map(),
       sheetFilePageSetups: new Map(),
-      sheetProtectedRanges: new Map(),
+      sheetProtectedRanges: new Map(
+        selected.sheets.flatMap(({ id, protection }) =>
+          protection ? [[id, mapProtectedRanges(protection.protectedRanges, [])] as const] : [],
+        ),
+      ),
       uninstalledDefinedNames: new Set(),
       appliedCfSheets: new Set(),
       appliedFilterSheets: new Set(),
       appliedDvSheets: new Set(),
       decorationsPendingSheets: new Set(),
+      ...(progressive
+        ? {
+            deferredSparklines: new Map(),
+            metadataScanFailedSheets: new Set(),
+            onMetadataScanFailed: (sheetId: string) => {
+              if (lazyWorkbookRef.current !== state) return
+              const active = univerRef.current?.univerAPI
+                .getActiveWorkbook()
+                ?.getActiveSheet()
+                ?.getSheetId()
+              if (active === sheetId) syncProgressivePreview(sheetId)
+            },
+            onProgressiveSheetReady: (sheetId: string) => {
+              const runtime = univerRef.current
+              if (!runtime || lazyWorkbookRef.current !== state) return
+              const active = runtime.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId()
+              if (active !== sheetId) return
+              syncProgressivePreview(sheetId)
+              if (state.deferredSparklines?.get(sheetId)?.length) {
+                queueSparklineInstall(
+                  runtime,
+                  lazyWorkbookRef,
+                  sparklineDisposablesRef,
+                  sparklineTimerRef,
+                )
+              }
+            },
+            onProgressiveCountsChanged: (recalcFitsBudget: boolean) => {
+              if (lazyWorkbookRef.current !== state) return
+              setWorkbookFile((file) =>
+                file && lazyWorkbookRef.current === state
+                  ? { ...file, sheets: state.file.sheets }
+                  : file,
+              )
+              scheduleProgressiveFullLoad()
+              const runtime = univerRef.current
+              if (initialViewportReady && recalcFitsBudget && runtime) {
+                queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
+              }
+            },
+          }
+        : {}),
       hyperlinkTargets: new Map(),
       frozenStripKeys: new Map(),
+      frozenRowStripKeys: new Map(),
       filterOrigins: new Map(),
       restoredFilterSpans: new Map(),
       showFormulaSheets: new Set(
         selected.sheets.filter((sheet) => sheet.showFormulas).map((sheet) => sheet.id),
       ),
-      formulaMode: gridCellCount <= FORMULA_MODE_MAX_CELLS,
+      formulaMode: !progressive && opensInFormulaMode(cellCounts, recalcOnLoad),
       editJournal: createEditJournal(),
       flags: { preloadComplete: false, preloadRunning: false },
-      closure: { status: 'idle', pinned: new Map() },
+      closure: {
+        status: 'idle',
+        pinned: new Map(),
+        ...(progressive ? { bySheet: new Map() } : {}),
+      },
       formulaText: new Map(),
+      formulaTextTruncated: new Set(),
+      sharedFormulaGroups: new Map(),
       cachedFormulaValues: new Map(),
       pivotDefinitions: new Map(),
       hiddenFileRows: new Map(),
@@ -3957,9 +6050,11 @@ export function App({
         timer: null,
         generation: 0,
         failures: 0,
-        engineOverBudget: recalcOverBudgetAtOpen(selected.fileBytes, gridCellCount),
+        engineOverBudget: recalcOverBudgetAtOpen(selected.fileBytes, cellCounts.gridCells),
         formulaCells: new Map(),
         overlay: new Map(),
+        externalOverlay: new Map(),
+        incompleteRuns: new Set(),
         follow: new Map(),
         running: false,
         lastRunAt: 0,
@@ -3980,25 +6075,76 @@ export function App({
       }
     }
     lazyWorkbookRef.current = state
+    if (!progressive) void loadRowOutlines(state, lazyWorkbookRef)
+    // The cells the reader withheld, read once per open: every read tool asks
+    // about cells, so a lazy read would either cost an archive read per call or
+    // leave a window in which the model sees the real values. The next workbook
+    // starts from nothing until its own read lands, and a part that exists but
+    // cannot be read withholds everything rather than nothing — see
+    // ai/redact-load.ts.
+    redactionIndexRef.current = null
+    redactionStatesRef.current = []
+    loadedRedactionStatesRef.current = null
+    void window.desktopApi
+      .readWorkbookRedactions({ sessionId: selected.sessionId })
+      .then((result) => {
+        // A superseded session's answer must not install its marks.
+        if (lazyWorkbookRef.current !== state) return
+        const session = redactionSessionFor(result, getActiveSheetInfo().sheets, t)
+        redactionIndexRef.current = session.index
+        redactionStatesRef.current = result.status === 'ok' ? result.states : []
+        watchStructuralEditsForMarks()
+        // What the file holds is the baseline a later edit is measured against;
+        // an unreadable part has no baseline, and saves leave it in place.
+        loadedRedactionStatesRef.current =
+          result.status === 'unreadable' ? null : redactionStatesRef.current
+        const redactionMessage = session.error ?? session.notice
+        if (redactionMessage !== null) setMessage(redactionMessage)
+      })
+      .catch((error: unknown) => {
+        if (lazyWorkbookRef.current !== state) return
+        // The read itself failed, so the marks are unknown — the same state a
+        // damaged part produces, and the same answer: withhold, and say so.
+        const reason = error instanceof Error ? error.message : String(error)
+        redactionIndexRef.current = redactionSessionFor(
+          { status: 'unreadable', error: reason },
+          [],
+          t,
+        ).index
+        setMessage(reason)
+      })
     // Pivot definitions load eagerly so refresh (a synchronous apply step)
     // never waits on IPC. Best effort: a failed parse just disables refresh.
+    // Once they are in, the file's own slicer/timeline controls restore
+    // against them (they need the field/member tables to rebuild panels).
+    const pivotDefinitionLoads: Promise<void>[] = []
     for (const sheet of selected.sheets) {
       for (const pivot of sheet.pivotTables) {
         if (pivot.cachePath === null) continue
-        void window.desktopApi
-          .readPivotDefinition({
-            sessionId: selected.sessionId,
-            path: pivot.path,
-            cachePath: pivot.cachePath,
-          })
-          .then((definition) => {
-            if (lazyWorkbookRef.current === state) {
-              state.pivotDefinitions.set(pivot.path, definition)
-            }
-          })
-          .catch(() => undefined)
+        pivotDefinitionLoads.push(
+          window.desktopApi
+            .readPivotDefinition({
+              sessionId: selected.sessionId,
+              path: pivot.path,
+              cachePath: pivot.cachePath,
+            })
+            .then((definition) => {
+              if (lazyWorkbookRef.current === state) {
+                state.pivotDefinitions.set(pivot.path, definition)
+              }
+            })
+            .catch(() => undefined),
+        )
       }
     }
+    void Promise.all(pivotDefinitionLoads)
+      .then(() => window.desktopApi.readSlicerState({ sessionId: selected.sessionId }))
+      .then((entries) => {
+        if (lazyWorkbookRef.current !== state || entries.length === 0) return
+        const restored = restoreSlicerPanels(state, entries)
+        setSlicers(restored)
+      })
+      .catch(() => undefined)
     // Dev-only diagnosis hooks: e2e drivers dump journal state and dispatch
     // Univer commands (drag interactions are hard to synthesize over CDP).
     if (import.meta.env.DEV) {
@@ -4020,6 +6166,21 @@ export function App({
       ;(window as unknown as Record<string, unknown>).__genofficeDebug = {
         univerAPI: univerRef.current?.univerAPI,
         findReplaceService: univerRef.current?.univer.__getInjector().get(IFindReplaceService),
+        // ground truth for typing-into-the-adopted-spare failures: the
+        // shortcut gate is these context bits plus the focused unit, and a
+        // null focusedUnit is exactly the state where character keys die
+        // while Enter/arrows keep working
+        focusContext: () => {
+          const injector = univerRef.current?.univer.__getInjector()
+          const active = document.activeElement as HTMLElement | null
+          return {
+            focusedUnitId:
+              injector?.get(IUniverInstanceService).getFocusedUnit()?.getUnitId() ?? null,
+            activeWorkbookId: univerRef.current?.univerAPI.getActiveWorkbook()?.getId() ?? null,
+            activeUComp: active?.dataset?.uComp ?? null,
+            docHasFocus: document.hasFocus(),
+          }
+        },
       }
     }
     setRevision(0)
@@ -4027,14 +6188,32 @@ export function App({
     lazyPreviewRef.current = null
     setPendingEdits(0)
     // Slicers/timelines belong to the previous workbook's session only;
-    // switching files invalidates them.
+    // switching files invalidates them. The file's own controls are restored
+    // below, once the pivot definitions they bind to have loaded.
     setSlicers([])
     setSlicerPicker(null)
     setTimelines([])
     setTimelinePicker(null)
+    slicersDirtyRef.current = false
+    removedSlicerPartsRef.current = []
     disposeVisuals(visualDisposablesRef.current)
-    loadWorkbookSkeleton(univerRef.current, selected)
+    const previousRuntime = univerRef.current
+    const previousWorkbook = previousRuntime?.univerAPI.getActiveWorkbook()
+    if (previousRuntime && previousWorkbook && previewLock.current === previousWorkbook.getId()) {
+      setProgressivePreviewEditable(previousRuntime, previousWorkbook, true)
+    }
+    previewLock.current = null
+    setProgressivePreview(null)
+    installingFileSkeleton.current = progressive
+    try {
+      loadWorkbookSkeleton(univerRef.current, selected)
+    } finally {
+      installingFileSkeleton.current = false
+    }
     applyWorkbookNotes(univerRef.current, selected)
+    threadStore.load(selected)
+    // a save reopens the same workbook: the user goes on with the comment they were on
+    if (!opts?.continueChat) threadPane.close()
     applyDefinedNames(univerRef.current, selected, state)
     const runtime = univerRef.current
     if (runtime) {
@@ -4044,58 +6223,51 @@ export function App({
           opts?.onInitialRangeLoaded?.()
           return
         }
-        // Register existing file tables so Univer renders filter dropdowns
-        // and banding. This is visual-only (the journal is empty for file
-        // tables), so failures are swallowed — the data is still usable.
+        // Register existing file tables under their displayName so Univer
+        // renders filter dropdowns and resolves structured references. The
+        // journal stays empty for file tables, so failures are swallowed —
+        // the data is still usable.
         const tableInstalls: Promise<unknown>[] = []
-        for (const sheet of selected.sheets) {
-          if (sheet.tables.length === 0) continue
-          const ws = workbook.getSheetBySheetId(sheet.id)
+        const sessionNames = state.editJournal.tableAdds.map((table) => table.name)
+        for (const entry of planFileTableRegistrations(selected.sheets, sessionNames)) {
+          const ws = workbook.getSheetBySheetId(entry.sheetId)
           if (!ws) continue
-          for (let index = 0; index < sheet.tables.length; index += 1) {
-            const table = sheet.tables[index]!
-            // Univer's table header is not optional yet: registering a
-            // headerless table injects synthesized "Column N" labels over the
-            // first data row, so skip it (banding still paints).
-            if (table.headerRowCount === 0) continue
-            const tableId = `file-table-${sheet.id}-${index}`
-            const tableName = `Table${index + 1}_${sheet.id.slice(0, 6)}`
-            try {
-              // File column names must reach Univer, or empty header cells
-              // fall back to its locale template ("Column 1" with a space)
-              // where Excel shows the table part's names ("Column1").
-              const columnOptions = table.columns?.length
-                ? {
-                    columns: table.columns.map((name, columnIndex) => ({
-                      id: `${tableId}-col-${columnIndex}`,
-                      displayName: name,
-                    })),
-                  }
-                : undefined
-              const added = ws.addTable(
-                tableName,
-                table.range,
-                tableId,
-                columnOptions as never,
-              ) as unknown
-              // Univer paints its own lavender default table theme over the
-              // cells; file tables carry Excel's real banding in the cell
-              // fills (applyTableBanding), so mute the theme to plain.
-              tableInstalls.push(
-                Promise.resolve(added)
-                  .then(() =>
-                    (
-                      ws as unknown as {
-                        addTableTheme(id: string, theme: { name: string }): unknown
-                      }
-                    ).addTableTheme(tableId, { name: `plain-${tableId}` }),
-                  )
-                  // Theme muting is cosmetic; the table itself is registered.
-                  .catch(() => undefined),
-              )
-            } catch {
-              // Best-effort: skip if Univer rejects (e.g. overlapping ranges)
-            }
+          const { tableId, tableName } = entry
+          try {
+            // File column names must reach Univer, or empty header cells
+            // fall back to its locale template ("Column 1" with a space)
+            // where Excel shows the table part's names ("Column1").
+            const columnOptions = entry.columns
+              ? {
+                  columns: entry.columns.map((name, columnIndex) => ({
+                    id: `${tableId}-col-${columnIndex}`,
+                    displayName: name,
+                  })),
+                }
+              : undefined
+            const added = ws.addTable(
+              tableName,
+              entry.range,
+              tableId,
+              columnOptions as never,
+            ) as unknown
+            // Univer paints its own lavender default table theme over the
+            // cells; file tables carry Excel's real banding in the cell
+            // fills (applyTableBanding), so mute the theme to plain.
+            tableInstalls.push(
+              Promise.resolve(added)
+                .then(() =>
+                  (
+                    ws as unknown as {
+                      addTableTheme(id: string, theme: { name: string }): unknown
+                    }
+                  ).addTableTheme(tableId, { name: `plain-${tableId}` }),
+                )
+                // Theme muting is cosmetic; the table itself is registered.
+                .catch(() => undefined),
+            )
+          } catch {
+            // Best-effort: skip if Univer rejects (e.g. overlapping ranges)
           }
         }
         // Post-save reopen: swap the load-time decoration's undo entries
@@ -4116,6 +6288,9 @@ export function App({
         }
         // apply the opening sheet's formula view (sheetView/@showFormulas)
         applyShowFormulasView(runtime, state, worksheet.getSheetId())
+        setActiveSheetId(worksheet.getSheetId())
+        if (progressive) setZoomPercent(percentFromRatio(worksheet.getZoom()))
+        syncProgressivePreview(worksheet.getSheetId())
         queueVisualInstall(
           runtime,
           lazyWorkbookRef,
@@ -4126,7 +6301,7 @@ export function App({
           shapeEditRef,
         )
         // A post-save reinstall lands back where the user was; anything else
-        // (fresh opens) starts at the first sheet's origin. Falls back to the
+        // (fresh opens) starts at the active sheet's origin. Falls back to the
         // origin when the stashed sheet no longer exists.
         const restore = viewRestoreRef.current
         viewRestoreRef.current = null
@@ -4151,7 +6326,7 @@ export function App({
         }
         // getVisibleRange lags the jump by a frame (same as name-box goto) —
         // anchor the first stream at the restored cell, not the stale origin.
-        void loadVisibleRange(
+        const initialRange = loadVisibleRange(
           runtime,
           lazyWorkbookRef,
           restoredSheet ?? worksheet,
@@ -4159,20 +6334,47 @@ export function App({
           restore && restoredSheet
             ? { row: restore.viewRow, column: restore.viewColumn }
             : undefined,
-        ).then(
-          () => opts?.onInitialRangeLoaded?.(),
-          (error: unknown) => {
-            setMessage(error instanceof Error ? error.message : t('appLoadRangeFailed'))
-            opts?.onInitialRangeLoaded?.()
-          },
+          progressive,
         )
+        const afterViewport = () => {
+          opts?.onInitialRangeLoaded?.()
+          if (progressive) {
+            initialViewportReady = true
+            scheduleProgressiveFullLoad()
+            loadProgressiveSheetIndexes(runtime, state, (restoredSheet ?? worksheet).getSheetId())
+          }
+        }
+        void initialRange.then(afterViewport, (error: unknown) => {
+          setMessage(error instanceof Error ? error.message : t('appLoadRangeFailed'))
+          afterViewport()
+        })
         if (state.formulaMode) {
-          void preloadEntireWorkbook(runtime, lazyWorkbookRef, setMessage)
+          void startFullLoad(runtime, lazyWorkbookRef, setMessage)
         } else {
-          // Deferred so first paint and initial streaming win the sidecar.
-          setTimeout(() => {
-            void activateFormulaClosure(runtime, lazyWorkbookRef, setMessage)
-          }, 1500)
+          if (!progressive) {
+            setTimeout(() => {
+              if (lazyWorkbookRef.current === state) {
+                void activateFormulaClosure(runtime, lazyWorkbookRef, setMessage)
+              }
+            }, 1500)
+          }
+          // A streamed book within the Full Load budget scrolls badly: every
+          // viewport past the ±80-row/±8-column buffer waits on a sidecar
+          // round-trip before it paints. Print already makes such books
+          // resident silently; take the same path unprompted once open and
+          // closure activation have settled, and scrolling stops streaming.
+          if (!progressive && autoFullLoadsAtOpen(cellCounts)) {
+            setTimeout(() => {
+              // Guarded: by now another workbook may own the view, and
+              // startFullLoad reads the ref — it would load that one instead.
+              // A load Print or Load-all already started keeps its own status;
+              // behind Print's load of one sheet this one waits its turn.
+              if (lazyWorkbookRef.current !== state) return
+              if (state.flags.preloadComplete || fullLoadInFlight(state)) return
+              setMessage(t('appFullLoadRunning'))
+              void startFullLoad(runtime, lazyWorkbookRef, setMessage)
+            }, AUTO_FULL_LOAD_DELAY_MS)
+          }
         }
       })
     } else {
@@ -4184,9 +6386,19 @@ export function App({
   // A workbook loaded into an already-mounted view (the prewarmed spare) can
   // leave document focus on a node Univer no longer reads keys from; hand it
   // back to the cell editor unless chrome (AI composer, dialogs) holds it.
-  function focusSheetGrid(): void {
+  // The main process reports how far a delimited import is; the overlay shows
+  // it and offers the cancel that stops it (see useImportProgress).
+  // Runs from finishOpening, in the same tick that clears openingWorkbook: the
+  // <main inert> that guarded the load is still in the DOM until React commits,
+  // and an inert subtree refuses focus. The shell also hands webContents focus
+  // to an adopted spare asynchronously, so the document may not have focus yet.
+  function focusSheetGrid(framesLeft = 10): void {
     const runtime = univerRef.current
-    if (!runtime || !document.hasFocus()) return
+    if (!runtime) return
+    if (!document.hasFocus()) {
+      window.addEventListener('focus', () => focusSheetGrid(), { once: true })
+      return
+    }
     const active = document.activeElement
     const chromeHoldsFocus =
       active !== null &&
@@ -4194,13 +6406,21 @@ export function App({
       active.isConnected &&
       !active.closest('#univer-container')
     if (chromeHoldsFocus) return
+    const editor = document.querySelector<HTMLElement>('#univer-container [contenteditable="true"]')
+    if (editor?.closest('[inert]') && framesLeft > 0) {
+      requestAnimationFrame(() => focusSheetGrid(framesLeft - 1))
+      return
+    }
     runtime.univer.__getInjector().get(ILayoutService).focus()
+    if (editor && document.activeElement !== editor) editor.focus()
   }
 
   async function handleInspectWorkbook(): Promise<void> {
     if (workbookOpeningRef.current) return
     workbookOpeningRef.current = true
     setOpeningWorkbook(true)
+    // each open starts fresh: a cancel belongs to the open it happened in
+    importCancelledRef.current = false
     const finishOpening = (): void => {
       workbookOpeningRef.current = false
       setOpeningWorkbook(false)
@@ -4210,11 +6430,39 @@ export function App({
       if (!window.desktopApi) {
         throw new Error(t('appBridgeUnavailable'))
       }
-      const selected = await window.desktopApi.selectWorkbook()
+      let selected = await window.desktopApi.selectWorkbook()
       if (!selected) {
-        setMessage(t('appOpenCanceled'))
+        // The import was cancelled, not the file selection: the user picked a
+        // file and then stopped the conversion.
+        setMessage(importCancelledRef.current ? t('appImportCanceled') : t('appOpenCanceled'))
         finishOpening()
         return
+      }
+      if ('passwordRequired' in selected) {
+        const encryptedPath = selected.path
+        let passwordError: string | null = null
+        let decryptedWorkbook: WorkbookFile | null = null
+        while (decryptedWorkbook === null) {
+          const password = await requestEncryptedWorkbookPassword(passwordError)
+          if (password === null) break
+          try {
+            decryptedWorkbook = await window.desktopApi.openEncryptedWorkbook(
+              encryptedPath,
+              password,
+            )
+          } catch (error: unknown) {
+            const message = stripIpcErrorWrapper(error instanceof Error ? error.message : '')
+            passwordError = message.includes('password is incorrect')
+              ? t('appProtectionWrongPassword')
+              : message || t('appOpenFailed')
+          }
+        }
+        selected = decryptedWorkbook
+        if (!selected) {
+          setMessage(importCancelledRef.current ? t('appImportCanceled') : t('appOpenCanceled'))
+          finishOpening()
+          return
+        }
       }
       if (!(await openLazyWorkbook(selected, { onInitialRangeLoaded: finishOpening }))) {
         finishOpening()
@@ -4233,27 +6481,88 @@ export function App({
     mode: 'save' | 'save-as' | 'recovery',
     quiet = false,
     explicitTarget?: { path: string; overwrite: boolean },
+    defaultName?: string,
+    session?: 'keep' | 'reopen',
   ): Promise<SaveOutcome> {
-    if (!(await commitActiveEditor())) return { ok: false }
-    return handleSaveImpl(saveContext(), mode, quiet, explicitTarget)
+    // Manual and AI saves take the same gate as the timers: a recovery copy
+    // written beside a real save would outlive it as a phantom Restore prompt.
+    const gate = saveGateRef.current
+    if (mode === 'recovery' && gate.busy) return { ok: false }
+    return gate.run(async () => {
+      if (!(await commitActiveEditor())) return { ok: false }
+      return handleSaveImpl(saveContext(), mode, quiet, explicitTarget, defaultName, session)
+    })
+  }
+  async function updateWorkbookPassword(newPassword: string): Promise<string | null> {
+    try {
+      return await saveGateRef.current.run(async () => {
+        if (!(await commitActiveEditor())) return t('appSaveFailed')
+        const beforeSave = lazyWorkbookRef.current
+        if (!beforeSave?.file.passwordProtected) {
+          return t('appWorkbookNotPasswordProtected')
+        }
+
+        // Commit all current sheet edits before changing the package password.
+        // The sidecar snapshot stays plaintext for this session, while the
+        // main process updates the encrypted file atomically on disk.
+        const saved = await handleSaveImpl(saveContext(), 'save', true)
+        const current = lazyWorkbookRef.current
+        if (!current) return t('appWorkbookNotReady')
+        if (!saved.ok && journalSize(current.editJournal) > 0) {
+          return saved.error ?? t('appSaveFailed')
+        }
+        if (!current.file.passwordProtected) {
+          return t('appWorkbookNotPasswordProtected')
+        }
+
+        const result = await window.desktopApi.updateWorkbookPassword(
+          current.file.sessionId,
+          newPassword,
+        )
+        const file: WorkbookFile = { ...current.file, ...result }
+        // not in a new state object: that would end a load that is still running
+        current.file = file
+        setWorkbookFile(file)
+        setMessage(t('appWorkbookPasswordChanged'))
+        return null
+      })
+    } catch (error: unknown) {
+      return error instanceof Error ? error.message : t('appSaveFailed')
+    }
+  }
+
+  /**
+   * Ask the model to name this workbook, on request, then open Save As with its
+   * answer prefilled.
+   *
+   * The stem goes into the dialog rather than renaming the file on disk: a
+   * workbook that may be open in another window, referenced from a note, or
+   * synced is not something to move behind the reader's back. A declined or
+   * empty answer leaves the dialog on the workbook's current name, so this is a
+   * no-op rather than a failure.
+   */
+  async function nameWithAi(): Promise<void> {
+    const stem = await modelSaveAsName(readContext())
+    if (!stem) return
+    await handleSave('save-as', false, undefined, stem)
   }
   closeSaveRef.current = async () => {
     if (!(await commitActiveEditor())) {
       window.desktopApi?.reportCloseSaveResult?.(false)
       return
     }
-    const state = lazyWorkbookRef.current
-    if (!state || journalSize(state.editJournal) === 0) {
-      window.desktopApi?.reportCloseSaveResult?.(true)
-      return
+    // An AutoSave leaves the journal of a new workbook empty, but the work is
+    // only saved once Save As has given it a file.
+    const hasUnsavedWork = () => {
+      const state = lazyWorkbookRef.current
+      return (
+        state !== null && (journalSize(state.editJournal) > 0 || state.file.unsavedNew === true)
+      )
     }
-    await handleSave('save')
-    // handleSave swallows errors into the status bar; a drained journal
+    if (hasUnsavedWork()) await handleSave('save')
+    // handleSave swallows errors into the status bar; nothing left to save
     // (fresh state after openLazyWorkbook) is the success signal.
-    const after = lazyWorkbookRef.current
-    window.desktopApi?.reportCloseSaveResult?.(
-      after === null || journalSize(after.editJournal) === 0,
-    )
+    window.desktopApi?.reportCloseSaveResult?.(!hasUnsavedWork())
   }
   function sortColumnOptions(): { label: string; colIndex: number }[] {
     const range = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveRange()
@@ -4270,12 +6579,17 @@ export function App({
     if (action !== 'open' && (openingWorkbook || workbookOpeningRef.current)) return
     if (action === 'open') {
       void handleInspectWorkbook()
+    } else if (action === 'name-with-ai') {
+      // needs a file-backed workbook: the in-memory one has nowhere to copy
+      if (workbookFile !== null) void nameWithAi()
     } else if (action === 'print') {
-      void handlePrintImpl(pageLayoutContext())
+      void openPrintPreviewHost(pageLayoutContext()).then(setPrintHost)
     } else if (action === 'export-pdf') {
       void handleExportPdfImpl(pageLayoutContext())
     } else if (action === 'export-csv') {
-      void handleExportCsvImpl(csvExportContext())
+      void handleExportCsvImpl(csvExportContext(), undefined, {
+        neutralizeFormulas: csvNeutralizeFormulasEnabled(),
+      })
     } else if (action === 'undo' || action === 'redo') {
       // The shell's own text fields (AI prompt, dialog inputs) keep native
       // text undo; everywhere else ⌘Z means workbook history.
@@ -4351,7 +6665,7 @@ export function App({
         /* the address is malformed, or the workbook closed mid-jump */
       }
     },
-    applyOps: async (ops, dryRun) => {
+    applyOps: async (steps, dryRun, batch) => {
       const runtime = univerRef.current
       const state = lazyWorkbookRef.current
       const workbook = runtime?.univerAPI.getActiveWorkbook()
@@ -4360,7 +6674,7 @@ export function App({
       }
       if (dryRun) {
         try {
-          const plan = planFromOps(ops, workbook, 'mcp')
+          const plan = planFromOps(steps[0]!(), workbook, 'mcp')
           return {
             ok: true,
             dryRun: true,
@@ -4376,7 +6690,16 @@ export function App({
           return { ok: false, reason: error instanceof Error ? error.message : String(error) }
         }
       }
-      const outcome = await runUiOps(ops)
+      const ops: WorkbookOperation[] = []
+      const outcome = await runUiOpSteps(
+        steps.map((step) => () => {
+          const next = step()
+          ops.push(...next)
+          return next
+        }),
+        undefined,
+        batch,
+      )
       if (!outcome.ok) return outcome
       // A formula's text lands synchronously but its result is computed
       // asynchronously, so an immediate read of the cells this batch targeted
@@ -4405,8 +6728,11 @@ export function App({
       readCells: (addresses, sheetId) => handlers.current?.readCells(addresses, sheetId) ?? {},
       sheets: () => handlers.current?.sheets() ?? [],
       focusSheet: (sheetId, address) => handlers.current?.focusSheet(sheetId, address),
-      applyOps: async (ops, dryRun) =>
-        (await handlers.current?.applyOps(ops, dryRun)) ?? { ok: false, reason: 'not ready' },
+      applyOps: async (steps, dryRun, batch) =>
+        (await handlers.current?.applyOps(steps, dryRun, batch)) ?? {
+          ok: false,
+          reason: 'not ready',
+        },
       saveTo: async (path, overwrite) =>
         (await handlers.current?.saveTo(path, overwrite)) ?? {
           ok: false,
@@ -4493,6 +6819,23 @@ export function App({
     }
   })()
 
+  // Shape Format echo: the selected shape's paint with pending edits applied.
+  const selectedShape = ((): SelectedShapeRibbon | null => {
+    if (!selectedVisual || selectedVisual.kind !== 'shape') return null
+    const state = lazyWorkbookRef.current
+    if (!state) return null
+    const live = [...state.file.visuals, ...state.editJournal.visualAdds].find(
+      (candidate) => candidate.id === selectedVisual.id,
+    )
+    if (!live || !(isEditableShape(live) || isEditableFileVisual(live))) return null
+    const edit = state.editJournal.visualEdits.get(live.id)
+    if (edit?.remove) return null
+    return {
+      fillColor: edit?.fillColor ?? live.fillColor,
+      lineColor: edit?.lineColor ?? live.lineColor,
+    }
+  })()
+
   const activePageLayout = (() => {
     const worksheet = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()
     const journalState = worksheet
@@ -4500,6 +6843,12 @@ export function App({
       : {}
     return {
       ...journalState,
+      effectiveMargins: resolveMargins(
+        journalState.margins,
+        worksheet
+          ? lazyWorkbookRef.current?.sheetFilePageSetups.get(worksheet.getSheetId())?.margins
+          : undefined,
+      ),
       showGridlines:
         journalState.showGridlines ?? (worksheet ? !worksheet.hasHiddenGridLines() : true),
       showHeadings:
@@ -4507,12 +6856,34 @@ export function App({
         (worksheet
           ? worksheet.getSheet().getConfig().rowHeader.hidden !== BooleanNumber.TRUE
           : true),
+      rightToLeft: journalState.rightToLeft ?? (worksheet ? sheetIsRightToLeft(worksheet) : false),
       pageBreakPreview: worksheet ? pageBreakPreviewSheets.has(worksheet.getSheetId()) : false,
     }
   })()
 
+  // Formula view is per sheet and persisted (sheetView/@showFormulas), so a
+  // sheet can open showing formulas instead of values. The status bar says so;
+  // without it the sheet reads as a broken one. activeSheetId is state so a
+  // sheet switch re-renders this even when nothing else changed.
+  const activeShowFormulas = (() => {
+    const state = lazyWorkbookRef.current
+    const sheetId =
+      activeSheetId ??
+      univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId()
+    if (!sheetId || !state) return false
+    return formulaViewSheets(state).has(sheetId)
+  })()
+
   // Chart panels resolve their chart live (pending edits applied), so every
   // control reflects the state the next save would write.
+  const visualDialogTarget = (() => {
+    if (!visualDialog) return null
+    const state = lazyWorkbookRef.current
+    return state
+      ? liveVisual(state, visualDialog.visualId)
+      : ((adapterRef.current.findVisual(visualDialog.visualId) as WorkbookVisualObject | null) ??
+          null)
+  })()
   const chartDialogTarget = (() => {
     if (!chartDialog) return null
     const state = lazyWorkbookRef.current
@@ -4540,6 +6911,18 @@ export function App({
         req,
         univerRef.current?.univerAPI.getActiveWorkbook(),
         lazyWorkbookRef.current !== null,
+        {
+          ribbon: handleRibbonCommand,
+          edge: async (edge) => {
+            await univerRef.current?.univerAPI.executeCommand(
+              edge === 'start' ? SELECT_SHEET_HOME_ID : SELECT_SHEET_END_ID,
+            )
+          },
+          zoomPercent: () => {
+            const sheet = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()
+            return sheet ? percentFromRatio(sheet.getZoom()) : zoomPercent
+          },
+        },
       )
   })
 
@@ -4583,12 +6966,10 @@ export function App({
                   onClick={() => {
                     setFullLoadPrompt(null)
                     const runtime = univerRef.current
-                    if (!runtime || fullLoadRunning.current) return
-                    fullLoadRunning.current = true
+                    if (!runtime) return
                     setMessage(t('appFullLoadRunning'))
-                    void preloadEntireWorkbook(runtime, lazyWorkbookRef, setMessage).finally(() => {
-                      fullLoadRunning.current = false
-                    })
+                    // Joins a load that is already running (e.g. from Print).
+                    void startFullLoad(runtime, lazyWorkbookRef, setMessage)
                   }}
                 >
                   {t('appFullLoadStart')}
@@ -4597,6 +6978,51 @@ export function App({
             </div>
           </div>
         </div>
+      )}
+      {visualDialog && visualDialogTarget && (
+        <VisualDialog
+          kind={visualDialog.kind}
+          visual={visualDialogTarget}
+          frame={
+            lazyWorkbookRef.current
+              ? visualFrameInfo(lazyWorkbookRef.current, visualDialogTarget.id)
+              : null
+          }
+          onApply={(changes) => {
+            const state = lazyWorkbookRef.current
+            const runtime = univerRef.current
+            if (visualDialog.kind === 'size') {
+              const { size, editAs } = changes as SizeDialogResult
+              const edit =
+                size && state && runtime
+                  ? frameChangeEdit(state, runtime, visualDialogTarget, size)
+                  : null
+              if (!edit && !editAs) return
+              shapeEditRef.current(visualDialogTarget.id, {
+                ...edit,
+                ...(editAs ? { editAs } : {}),
+              })
+              return
+            }
+            shapeEditRef.current(visualDialogTarget.id, changes as ShapeEditChanges)
+          }}
+          onClose={() => setVisualDialog(null)}
+        />
+      )}
+      {viewImage && (
+        <ImageViewer
+          src={viewImage}
+          lang={getLang()}
+          labels={{
+            zoomIn: t('appZoomIn'),
+            zoomOut: t('appZoomOut'),
+            actualSize: t('appImgActualSize'),
+            fitToWindow: t('appImgFitWindow'),
+            save: t('appImgSaveAs'),
+            close: t('appImgClose'),
+          }}
+          onClose={() => setViewImage(null)}
+        />
       )}
       {chartDialog && chartDialogTarget && chartDialog.kind === 'format' && (
         <ChartFormatPane
@@ -4623,32 +7049,67 @@ export function App({
         preview={preview}
         sheetHasContent={sheetHasContent}
         pageLayout={activePageLayout}
+        printHost={printHost}
+        onClosePrint={() => setPrintHost(null)}
         calcManual={calcManual}
+        queryConnections={queryConnections}
+        showFormulas={activeShowFormulas}
         onGoalSeek={(setCell, toValue, byCell) => {
           const runtime = univerRef.current
           if (!runtime) return Promise.reject(new Error(t('appWorkbookNotReady')))
           return solveGoalSeek(runtime, { setCell, toValue, byCell })
         }}
+        onDataTable={(input) => {
+          const runtime = univerRef.current
+          if (!runtime) return Promise.reject(new Error(t('appWorkbookNotReady')))
+          return applyDataTable(runtime, input)
+        }}
+        onGetDataTableRange={() => {
+          // Excel's flow starts from the selected table region; a single-cell
+          // selection cannot be a data table, so the field starts empty.
+          const range = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveRange()
+          return range && range.getHeight() > 1 && range.getWidth() > 1 ? range.getA1Notation() : ''
+        }}
+        onFillSeries={(options) => {
+          const runtime = univerRef.current
+          return runtime ? applyFillSeries(runtime, options, t) : t('appWorkbookNotReady')
+        }}
+        onGetFillSeriesContext={() =>
+          fillSeriesContext(univerRef.current, lazyWorkbookRef.current?.file.date1904 === true)
+        }
         selectionFormat={selectionFormat}
         formatPainterActive={formatPainterActive}
-        statusMessage={openingWorkbook ? t('appOpeningWorkbook') : message}
+        cellMode={cellMode}
+        statusMessage={
+          openingWorkbook
+            ? t('appOpeningWorkbook')
+            : progressivePreview
+              ? t(progressivePreview)
+              : message
+        }
         emptyCsvNotice={emptyCsvNotice}
         onOpenWorkbook={() => void handleInspectWorkbook()}
         onDismissEmptyCsvNotice={() => setEmptyCsvNotice(false)}
         aiBusy={aiBusy}
+        {...(sessionUsage !== undefined ? { sessionUsage } : {})}
         chat={chat}
         historicChat={historicChat}
         attachments={attachments}
+        attachedSkills={attachedSkills}
+        onToggleSkill={toggleSkill}
         attachNotice={attachNotice}
         onPickAttachments={() => void handlePickAttachments()}
         onAddAttachmentPaths={(paths) => void handleAddAttachmentPaths(paths)}
         onAddPastedImage={(data, ext) => void handleAddPastedImage(data, ext)}
         onRemoveAttachment={handleRemoveAttachment}
+        onAttach={handleAttach}
         onPromptChange={setPrompt}
         onSend={handleSend}
         onStop={handleStopAgent}
         onNewChat={handleNewChat}
         onUndo={handleUndo}
+        onAiRollback={(index) => void handleAiRollback(index)}
+        onAiReapply={() => void handleAiReapply()}
         aiScopeRange={aiScopeChip.range}
         aiScopeColumns={aiScopeChip.columns ?? null}
         aiScopeLocked={aiScopeChip.locked}
@@ -4661,33 +7122,61 @@ export function App({
         onAiCitation={handleAiCitation}
         canUndo={univerHist.canUndo || (!lazyWorkbookRef.current && adapterRef.current.canUndo)}
         canRedo={univerHist.canRedo}
-        onCommand={handleRibbonCommand}
+        onCommand={handleRibbonCommandFromRibbon}
         onIsCellEditing={isCellEditing}
         zoomPercent={zoomPercent}
         statusBarFuncs={statusBarFuncs}
         onToggleStatusBarFunc={toggleStatusBarStat}
         canSave={pendingEdits > 0 || workbookFile?.unsavedNew === true}
         onSave={() => void handleSave('save')}
-        canSaveAs={workbookFile !== null}
-        onSaveAs={() => void handleSave('save-as')}
         onRedo={handleRedo}
         autoSave={autoSave}
         onAutoSaveChange={setAutoSave}
         selectedChart={selectedChart}
+        selectedShape={selectedShape}
+        selectedVisualKind={
+          selectedVisual?.kind === 'image' || selectedVisual?.kind === 'shape'
+            ? selectedVisual.kind
+            : null
+        }
+        selectedTable={selectedTable}
+        outlineSummary={outlineSummarySettings(
+          lazyWorkbookRef.current,
+          univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId(),
+        )}
+        tableCreatedSeq={tableCreatedSeq}
+        onGetCreateTableRange={() => createTableDefaultRange(tableDesignContext())}
         onGetSortColumns={sortColumnOptions}
         onGetSheetProtection={sheetProtectionEcho}
+        onProtectSheet={protectActiveSheet}
+        onUnprotectSheet={unprotectActiveSheet}
+        sheetTabActions={sheetTabActions}
         onGetWorkbookProtection={workbookProtectionEcho}
+        passwordProtected={workbookFile?.passwordProtected === true}
+        spellcheckOn={spellcheckOn}
         formulaBarVisible={formulaBarVisible}
         crossHighlightVisible={crossHighlightVisible}
+        splitActive={splitActive}
+        filterOn={filterOn}
+        watchWindowOpen={watchOpen}
+        pageLayoutView={pageLayoutView}
+        showRuler={showRuler}
+        pageLayoutResult={pageLayoutResult}
+        pageLayoutActiveCell={pageLayoutActiveCell}
+        onGetGridCanvas={gridCanvas}
+        onPageLayoutSelectCell={(row, column) => selectPageLayoutCell(row, column, false)}
+        onPageLayoutOpenCell={(row, column) => selectPageLayoutCell(row, column, true)}
         onGetProtectedRanges={protectedRangesSnapshot}
         onApplyProtectedRanges={applyProtectedRanges}
         onGetDefinedNames={definedNameRows}
         onDefinedNameAction={handleDefinedNameAction}
         onGetPivotFields={(sourceRange) => pivotFieldOptionsImpl(pivotContext(), sourceRange)}
         onGetSourceRange={() => getSourceRangeImpl(pivotContext())}
-        onCreatePivot={(config) => handleCreatePivotImpl(pivotContext(), config)}
+        onCreatePivot={(request) => handleCreatePivotImpl(pivotContext(), request)}
         onGetPivotEditSeed={() => pivotEditInitialImpl(pivotContext())}
         onEditPivot={(config) => handleEditPivotApplyImpl(pivotContext(), config)}
+        onGetPivotFieldMembers={(fieldIndex) => pivotFieldMembersImpl(pivotContext(), fieldIndex)}
+        pivotSelectionKey={pivotSelectionKey}
         onRefreshPivot={() => handleRefreshPivotImpl(pivotContext())}
         onIsSelectionInPivot={() => isSelectionInPivotImpl(pivotContext())}
         onGetActiveCell={() => activeCellLabelImpl(dataToolsContext())}
@@ -4695,7 +7184,14 @@ export function App({
         activeCellA1={activeCellA1}
         onGoToReference={(ref) => goToReferenceImpl(dataToolsContext(), ref)}
         onListDefinedNames={() => listDefinedNamesImpl(dataToolsContext())}
-        onApplyFormula={(formula) => handleApplyFormulaImpl(dataToolsContext(), formula)}
+        onReadWorkbookQueries={() =>
+          workbookFile
+            ? window.desktopApi.readWorkbookQueries({ sessionId: workbookFile.sessionId })
+            : Promise.resolve([])
+        }
+        onReadPasteSpecialSource={readPasteSpecialSourceFromRuntime}
+        onPasteSpecial={handlePasteSpecial}
+        functionArguments={functionArgumentsHost}
         onListFunctions={() => {
           const runtime = univerRef.current
           return runtime ? readLiveFunctionInfos(runtime) : []
@@ -4707,8 +7203,58 @@ export function App({
       />
       {openingWorkbook && (
         <div className="workbook-opening-screen" role="status" aria-live="polite">
-          {t('appOpeningWorkbook')}
+          <ImportProgressCard
+            progress={importProgress}
+            label={t('appOpeningWorkbook')}
+            cancelLabel={t('appDialogCancel')}
+            onCancel={() => {
+              // the open ends with nothing opened, but it is the user's own
+              // doing: it is not a failed open and not a cancelled selection
+              importCancelledRef.current = true
+              void window.desktopApi?.cancelImport?.()
+            }}
+          />
         </div>
+      )}
+      {encryptedPasswordPrompt && (
+        <EncryptedWorkbookPasswordDialog
+          error={encryptedPasswordPrompt.error}
+          onSubmit={(password) => answerEncryptedWorkbookPassword(password)}
+          onClose={() => answerEncryptedWorkbookPassword(null)}
+        />
+      )}
+      {changeWorkbookPasswordOpen && (
+        <ChangeWorkbookPasswordDialog
+          onSubmit={updateWorkbookPassword}
+          onClose={() => setChangeWorkbookPasswordOpen(false)}
+        />
+      )}
+      <ThreadedCommentsPane getRuntime={getRuntime} />
+      <NotePicturesPane
+        file={workbookFile}
+        pending={pendingNotePictures()}
+        onRemove={(sheetId, row, column) =>
+          handleRemoveNotePicture(ribbonContext(), sheetId, row, column)
+        }
+        getRuntime={getRuntime}
+      />
+      <ThreadHoverCard hover={threadHover} />
+      <NumberAsTextCard hover={numTextHover} raised={threadHover !== null} />
+      <NotePictureHoverCard
+        card={notePopupCard}
+        sessionId={workbookFile?.sessionId}
+        onRemove={(sheetId, row, column) => {
+          handleRemoveNotePicture(ribbonContext(), sheetId, row, column)
+          setNotePopupCard(null)
+        }}
+      />
+      {redactDialog && (
+        <RedactDialog
+          seed={redactDialog.seed}
+          rangeLabel={redactDialog.rangeLabel}
+          onSubmit={onRedactConfirm}
+          onCancel={() => setRedactDialog(null)}
+        />
       )}
       {findReplaceService && (
         <FindReplacePanel
@@ -4732,6 +7278,30 @@ export function App({
               .registerContainerElement(element)
             return () => disposable?.dispose()
           }}
+        />
+      )}
+      {spellDialogOpen && (
+        <SpellingDialog
+          onClose={() => setSpellDialogOpen(false)}
+          getWorkbook={() => univerRef.current?.univerAPI.getActiveWorkbook() ?? null}
+          isWithheld={(sheetId, row, column) =>
+            (redactionIndexRef.current ?? NO_REDACTIONS).labelAt(sheetId, row, column) !== null
+          }
+          onJumpTo={(sheetId, row, column) => {
+            void selectWorkbookRange(
+              readContext(),
+              sheetId,
+              { startRow: row, endRow: row, startColumn: column, endColumn: column },
+              setMessage,
+            )
+          }}
+          lazyNote={
+            lazyWorkbookRef.current && !lazyWorkbookRef.current.flags.preloadComplete
+              ? t('appLoadedRegionOnly')
+              : ''
+          }
+          sessionIgnoredRef={spellSessionIgnoredRef}
+          setMessage={setMessage}
         />
       )}
       {cellsDialog !== null && univerRef.current && (
@@ -4825,8 +7395,175 @@ export function App({
           onClose={() => setWatchOpen(false)}
         />
       )}
+      {linksOpen && (
+        <ExternalLinksPanel
+          links={linkStatuses}
+          busy={linksBusy}
+          notice={linksNotice}
+          onUpdate={() => {
+            void (async () => {
+              const file = lazyWorkbookRef.current?.file
+              if (!file || file.needsSaveAs || linksBusy) return
+              setLinksBusy(true)
+              try {
+                await updateExternalLinksFlow({
+                  // quiet: a no-op first save is expected here, not a toast.
+                  // Real failures still land in the message bar. The update
+                  // reads the session, so it must hold every edit.
+                  save: () => handleSave('save', true, undefined, undefined, 'reopen'),
+                  update: () => {
+                    // the first save swaps the workbook session, so the id is
+                    // read here rather than captured before the flow ran
+                    const current = lazyWorkbookRef.current?.file
+                    if (!current) return Promise.reject(new Error('Workbook is not open.'))
+                    return window.desktopApi.updateExternalLinks({
+                      sessionId: current.sessionId,
+                    })
+                  },
+                  apply: (report) => {
+                    const linkRuntime = univerRef.current
+                    const linkState = lazyWorkbookRef.current
+                    if (linkRuntime && linkState) {
+                      applyExternalLinkValues(linkState, linkRuntime, report)
+                    }
+                  },
+                  onStatuses: (report) => {
+                    setLinksNotice(null)
+                    setLinkStatuses(report.links)
+                  },
+                })
+              } finally {
+                setLinksBusy(false)
+              }
+            })()
+          }}
+          onBreak={(index) => {
+            void (async () => {
+              const file = lazyWorkbookRef.current?.file
+              const sessionId = file && !file.needsSaveAs ? file.sessionId : null
+              if (sessionId === null || linksBusy) return
+              setLinksBusy(true)
+              try {
+                await breakExternalLinkFlow({
+                  index,
+                  readUsage: () => window.desktopApi.readExternalLinkUsage({ sessionId }),
+                  journal: async (cells) => {
+                    const runtime = univerRef.current
+                    if (!runtime) return async () => {}
+                    const restore = (await journalExternalLinkLiterals(runtime, cells)).restore
+                    const stateAtJournal = lazyWorkbookRef.current
+                    return async () => {
+                      // a split save can land phase one (which carried the ops)
+                      // and then fail phase two after reopening the workbook:
+                      // the file has the break, so putting the formulas back
+                      // would now contradict it
+                      if (lazyWorkbookRef.current !== stateAtJournal) return
+                      await restore()
+                    }
+                  },
+                  queue: (ops) => {
+                    pendingExternalLinkOpsRef.current = ops
+                  },
+                  clear: () => {
+                    pendingExternalLinkOpsRef.current = null
+                  },
+                  save: () => handleSave('save'),
+                })
+              } finally {
+                setLinksBusy(false)
+                refreshLinkStatuses()
+              }
+            })()
+          }}
+          onChangeSource={(index) => {
+            void (async () => {
+              const file = lazyWorkbookRef.current?.file
+              const sessionId = file && !file.needsSaveAs ? file.sessionId : null
+              if (sessionId === null || linksBusy) return
+              // a web source has no local file to point at
+              if (linkStatuses.find((link) => link.index === index)?.source === null) return
+              const picked = await window.desktopApi.selectExternalLinkSource()
+              if (!picked) return
+              setLinksBusy(true)
+              try {
+                pendingExternalLinkOpsRef.current = {
+                  broken: [],
+                  retargets: [{ index, target: externalFileTarget(picked) }],
+                }
+                await handleSave('save')
+              } finally {
+                pendingExternalLinkOpsRef.current = null
+                setLinksBusy(false)
+                refreshLinkStatuses()
+              }
+            })()
+          }}
+          onReveal={(index) => {
+            const file = lazyWorkbookRef.current?.file
+            if (file) window.desktopApi.revealLinkSource({ sessionId: file.sessionId, index })
+          }}
+          onClose={() => setLinksOpen(false)}
+        />
+      )}
     </>
   )
+
+  /** the active sheet laid out as printed pages, for View ▸ Page Layout */
+  async function buildPageLayout(): Promise<PageLayoutResult> {
+    const host = await openPrintPreviewHost(pageLayoutContext())
+    if (!host) return { ok: false, message: t('appPageLayoutUnavailable') }
+    try {
+      const job = await host.buildJob('active', {})
+      const document = job.documents[0]
+      if (!document) return { ok: false, message: t('appPrintNothing') }
+      return {
+        ok: true,
+        build: {
+          html: assemblePrintHtml(job.documents).html,
+          pages: document.pages.map((record) => record.page),
+          paper: document.paper,
+          margins: document.margins,
+        },
+      }
+    } catch (error) {
+      if (!(error instanceof PrintError)) console.error('Page Layout failed', error)
+      return {
+        ok: false,
+        message: error instanceof PrintError ? error.message : t('appPageLayoutUnavailable'),
+      }
+    }
+  }
+
+  /** the grid canvas Page Layout covers (the formula bar and sheet tabs stay usable) */
+  function gridCanvas(): HTMLElement | null {
+    const runtime = univerRef.current
+    const workbook = runtime?.univerAPI.getActiveWorkbook()
+    if (!runtime || !workbook) return null
+    try {
+      return (
+        runtime.univer
+          .__getInjector()
+          .get(PageLayoutRenderManager)
+          .getRenderById(workbook.getId())
+          ?.engine.getCanvasElement() ?? null
+      )
+    } catch {
+      return null
+    }
+  }
+
+  /** a Page Layout click: select the cell; a double-click edits it back in Normal view */
+  function selectPageLayoutCell(row: number, column: number, open: boolean): void {
+    const sheet = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()
+    if (!sheet) return
+    try {
+      sheet.getRange(row, column, 1, 1).activate()
+      setPageLayoutActiveCell({ row, column })
+      if (open) setPageLayoutView(false)
+    } catch (error) {
+      console.error('Page Layout cell selection failed', error)
+    }
+  }
 
   function definedNameRows(): {
     names: DefinedNameRow[]
@@ -4903,15 +7640,43 @@ export function App({
 
   /// Effective protection of the active sheet: journal override, else file
   /// state; null while unknown (still indexing) or in the demo workbook.
-  function sheetProtectionEcho(): boolean | null {
+  function sheetProtectionEcho(): { protected: boolean; hasPassword: boolean } | null {
     const state = lazyWorkbookRef.current
     const sheetId = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId()
     if (!state || !sheetId) return null
-    const journaled = state.editJournal.sheetProtection.get(sheetId)
-    if (journaled !== undefined) return journaled
-    const file = state.sheetProtections.get(sheetId)
-    if (file) return file.protected
-    return state.editJournal.sheets.added.has(sheetId) ? false : null
+    const info = effectiveSheetProtection(state, sheetId)
+    return info ? { protected: info.protected, hasPassword: info.hasPassword } : null
+  }
+
+  async function protectActiveSheet(request: {
+    password: string | null
+    allow: SheetProtectionAllow
+  }): Promise<string | null> {
+    const sheetId = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId()
+    if (!sheetId) return t('appProtectionNeedsFile')
+    const outcome = await runUiOps(
+      [
+        {
+          op: 'protect_sheet',
+          sheetId,
+          protected: true,
+          allow: request.allow,
+          ...(request.password ? { password: request.password } : {}),
+        },
+      ],
+      t('appProtectionWillWrite'),
+    )
+    return outcome.ok ? null : (outcome.reason ?? t('appApplyTxFailed'))
+  }
+
+  async function unprotectActiveSheet(password: string): Promise<string | null> {
+    const sheetId = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId()
+    if (!sheetId) return t('appProtectionNeedsFile')
+    const outcome = await runUiOps(
+      [{ op: 'protect_sheet', sheetId, protected: false, password }],
+      t('appProtectionWillRemove'),
+    )
+    return outcome.ok ? null : (outcome.reason ?? t('appApplyTxFailed'))
   }
 
   function workbookProtectionEcho(): boolean | null {
@@ -4922,7 +7687,13 @@ export function App({
 
   /// The active sheet's allow-edit ranges, or an error the dialog surfaces.
   function protectedRangesSnapshot(): {
-    ranges: readonly { name: string; sqref: string; hasPassword: boolean }[]
+    ranges: readonly {
+      name: string
+      sqref: string
+      hasPassword: boolean
+      /** the hash, when this session computed it; a file's own hashes stay in the file */
+      password?: SheetPasswordHash
+    }[]
     error: string | null
   } {
     const state = lazyWorkbookRef.current
@@ -4935,20 +7706,43 @@ export function App({
     return { ranges: file ?? [], error: null }
   }
 
-  function applyProtectedRanges(ranges: readonly { name: string; sqref: string }[]): string | null {
+  async function applyProtectedRanges(
+    ranges: readonly { name: string; sqref: string; password?: string }[],
+  ): Promise<string | null> {
     const state = lazyWorkbookRef.current
     const sheetId = univerRef.current?.univerAPI.getActiveWorkbook()?.getActiveSheet()?.getSheetId()
     if (!state || !sheetId) return t('appProtectionNeedsFile')
     const snapshot = protectedRangesSnapshot()
     if (snapshot.error !== null) return snapshot.error
-    // A rewrite cannot preserve per-range password hashes; fail closed.
-    if (snapshot.ranges.some((range) => range.hasPassword)) {
+    // A rewrite cannot preserve password hashes it does not know; fail closed.
+    // A hash this session computed travels in the request and survives.
+    if (snapshot.ranges.some((range) => range.hasPassword && range.password === undefined)) {
       return t('appRangesPasswordBlocked')
     }
-    state.sheetProtectedRanges.set(
-      sheetId,
-      ranges.map((range) => ({ name: range.name, sqref: range.sqref, hasPassword: false })),
+    const kept = new Map(snapshot.ranges.map((range) => [range.name, range]))
+    const hashed = await Promise.all(
+      ranges.map(async (range) => {
+        if (range.password) {
+          return {
+            name: range.name,
+            sqref: range.sqref,
+            hasPassword: true,
+            password: await hashSheetPassword(range.password),
+          }
+        }
+        const prior = kept.get(range.name)
+        if (prior?.password !== undefined) {
+          return {
+            name: range.name,
+            sqref: range.sqref,
+            hasPassword: true,
+            password: prior.password,
+          }
+        }
+        return { name: range.name, sqref: range.sqref, hasPassword: false }
+      }),
     )
+    state.sheetProtectedRanges.set(sheetId, hashed)
     recordProtectedRangesChange(state.editJournal, sheetId)
     setPendingEdits(journalSize(state.editJournal))
     setMessage(t('appRangesRecorded', { count: ranges.length }))

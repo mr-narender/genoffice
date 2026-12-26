@@ -7,6 +7,7 @@
  * coordinates and refreshed while the canvas scrolls or zooms.
  */
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { IconAiSpark, useAiPanelPrefs, useImeEnterGuard } from '@genoffice/ui'
 import { useI18n, type StringKey } from '../i18n/locale'
 import {
   EDIT_INSTRUCTION_MAX,
@@ -65,6 +66,7 @@ interface TriggerProps {
 /** Floating Ask AI chip that follows the selected element(s), matching Docs. */
 export function AiAskTrigger({ getAnchorRect, onOpen }: TriggerProps): React.JSX.Element | null {
   const { t } = useI18n()
+  const showAskTrigger = useAiPanelPrefs().showAiAskTrigger
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
   const btnRef = useRef<HTMLButtonElement>(null)
   const pointerDownRef = useRef(false)
@@ -107,9 +109,9 @@ export function AiAskTrigger({ getAnchorRect, onOpen }: TriggerProps): React.JSX
       document.removeEventListener('pointerup', onPointerUp, true)
       document.removeEventListener('pointercancel', onPointerUp, true)
     }
-  }, [getAnchorRect])
+  }, [getAnchorRect, showAskTrigger])
 
-  if (!pos) return null
+  if (!pos || !showAskTrigger) return null
   return (
     <button
       ref={btnRef}
@@ -118,12 +120,7 @@ export function AiAskTrigger({ getAnchorRect, onOpen }: TriggerProps): React.JSX
       onMouseDown={(event) => event.preventDefault()}
       onClick={onOpen}
     >
-      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" aria-hidden>
-        <path
-          d="M12 3l1.7 4.6L18 9.3l-4.3 1.7L12 15.6l-1.7-4.6L6 9.3l4.3-1.7L12 3zM19 15l.85 2.3L22 18.15l-2.15.85L19 21.3l-.85-2.3-2.15-.85 2.15-.85L19 15z"
-          fill="currentColor"
-        />
-      </svg>
+      <IconAiSpark />
       {t('aiAskBtn')}
     </button>
   )
@@ -163,6 +160,7 @@ export function AiAskPopover({
   const [rect, setRect] = useState<AnchorRect | null>(() => getAnchorRect())
   const boxRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const ime = useImeEnterGuard()
 
   // Latest text without re-subscribing the outside-click listener on every keystroke
   const textRef = useRef(text)
@@ -279,8 +277,10 @@ export function AiAskPopover({
         maxLength={EDIT_INSTRUCTION_MAX}
         placeholder={t('aiAskPlaceholder')}
         onChange={(e) => setText(e.target.value)}
+        onCompositionStart={ime.handleCompositionStart}
+        onCompositionEnd={ime.handleCompositionEnd}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+          if (e.key === 'Enter' && !ime.isImeConfirm(e.nativeEvent)) {
             e.preventDefault()
             if (!canSubmit) return
             if (queueBlocked) onSendNow?.(text.trim())

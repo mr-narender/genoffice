@@ -4,7 +4,11 @@
  * pageMargins / printOptions / headerFooter plus the workbook-level
  * _xlnm.Print_Area / _xlnm.Print_Titles defined names).
  */
-import { columnLabel, parseRange } from '@genoffice/xlsx-gateway/domain/cell-address'
+import { columnIndex, columnLabel, parseRange } from '@genoffice/xlsx-gateway/domain/cell-address'
+import {
+  MAX_PAGE_MARGIN_INCHES,
+  type PageMarginsSetting,
+} from '@genoffice/xlsx-gateway/shared/edit-schemas'
 import type { WorkbookPagePrintSettings } from '../shared/desktop-api'
 import type { HeaderFooterParts, PageSetupJournalState, StructuralJournalOp } from './edit-journal'
 import { fileRangeToScreenRange, fileToScreen } from './view-transform'
@@ -50,6 +54,9 @@ export interface EffectivePageSetup {
   readonly printAreas: readonly string[]
   /// Rows repeated at the top of every page ("1:2"), or null.
   readonly printTitles: string | null
+  /// Columns repeated at the left of every page ("A:B"), or null; file-only
+  /// (the session edits title rows).
+  readonly printTitleColumns: string | null
   /// The odd-page (default) header/footer.
   readonly header: HeaderFooterParts | null
   readonly footer: HeaderFooterParts | null
@@ -71,8 +78,71 @@ const MARGIN_PRESETS: Record<'normal' | 'wide' | 'narrow', PrintMargins> = {
   narrow: { left: 0.25, right: 0.25, top: 0.75, bottom: 0.75, header: 0.3, footer: 0.3 },
 }
 
-/// The export wire caps margins at 3in per side.
-const MAX_MARGIN_INCHES = 3
+const MARGIN_EDGES = ['left', 'right', 'top', 'bottom', 'header', 'footer'] as const
+
+/// Each edge clamped to what the export wire carries (3in a side).
+export function clampMargins(margins: PrintMargins): PrintMargins {
+  const clamp = (value: number): number =>
+    Number.isFinite(value) ? Math.min(Math.max(value, 0), MAX_PAGE_MARGIN_INCHES) : 0
+  return {
+    left: clamp(margins.left),
+    right: clamp(margins.right),
+    top: clamp(margins.top),
+    bottom: clamp(margins.bottom),
+    header: clamp(margins.header),
+    footer: clamp(margins.footer),
+  }
+}
+
+/// The session's margins (a preset or custom values) over the file's.
+export function resolveMargins(
+  session: PageMarginsSetting | undefined,
+  file: PrintMargins | undefined,
+): PrintMargins {
+  if (typeof session === 'string') return MARGIN_PRESETS[session]
+  const explicit = session ?? file
+  return explicit === undefined ? MARGIN_PRESETS.normal : clampMargins(explicit)
+}
+
+/// `margins:custom:` command payload: the six edges in inches, comma separated.
+export function encodeMargins(margins: PrintMargins): string {
+  return MARGIN_EDGES.map((edge) => margins[edge]).join(',')
+}
+
+/// null unless all six are in range; Custom Margins rejects rather than clamps.
+export function decodeMargins(payload: string): PrintMargins | null {
+  const values = payload.split(',').map((part) => (part.trim() === '' ? Number.NaN : Number(part)))
+  if (
+    values.length !== MARGIN_EDGES.length ||
+    values.some((value) => !Number.isFinite(value) || value < 0 || value > MAX_PAGE_MARGIN_INCHES)
+  ) {
+    return null
+  }
+  const [left = 0, right = 0, top = 0, bottom = 0, header = 0, footer = 0] = values
+  return { left, right, top, bottom, header, footer }
+}
+
+/// File-space title columns → screen space (column axis only).
+function mapTitleColumnsToScreen(
+  titles: string | null,
+  ops: readonly StructuralJournalOp[],
+): string | null {
+  if (titles === null || ops.length === 0) return titles
+  const match = /^([A-Z]{1,3}):([A-Z]{1,3})$/.exec(titles)
+  if (!match) return null
+  const columns: number[] = []
+  const first = columnIndex(match[1] ?? 'A')
+  const last = columnIndex(match[2] ?? 'A')
+  for (let column = first; column <= last; column += 1) {
+    const screen = fileToScreen(ops, 'column', column)
+    if (screen !== null) columns.push(screen)
+  }
+  if (columns.length === 0) return null
+  const start = Math.min(...columns)
+  const end = Math.max(...columns)
+  if (end - start > 20) return null
+  return `${columnLabel(start)}:${columnLabel(end)}`
+}
 
 export interface FilePrintNames {
   readonly printArea?: string | undefined
@@ -82,7 +152,10 @@ export interface FilePrintNames {
 /// File-space A1 areas → this session's screen space (envelope semantics,
 /// like streamed merges). Fully deleted areas drop out; when nothing
 /// survives the caller falls back to the used range.
-function mapAreasToScreen(areas: readonly string[], ops: readonly StructuralJournalOp[]): string[] {
+export function mapAreasToScreen(
+  areas: readonly string[],
+  ops: readonly StructuralJournalOp[],
+): string[] {
   if (ops.length === 0) return [...areas]
   const mapped: string[] = []
   for (const area of areas) {
@@ -104,13 +177,13 @@ function mapAreasToScreen(areas: readonly string[], ops: readonly StructuralJour
 
 /// File-space title rows → screen space (row axis only — column edits must
 /// not drop them). Deleted rows shrink the span; all deleted → null.
-function mapTitleRowsToScreen(
+export function mapTitleRowsToScreen(
   titles: string | null,
   ops: readonly StructuralJournalOp[],
 ): string | null {
   if (titles === null || ops.length === 0) return titles
   const match = /^([0-9]{1,7}):([0-9]{1,7})$/.exec(titles)
-  if (!match) return null
+  if (!match || Number(match[2]) - Number(match[1]) >= MAX_PRINT_TITLE_ROWS) return null
   const rows: number[] = []
   for (let row = Number(match[1]) - 1; row <= Number(match[2]) - 1; row += 1) {
     const screen = fileToScreen(ops, 'row', row)
@@ -135,21 +208,7 @@ export function resolveEffectivePageSetup(
   /// (journal-sourced values are already screen space).
   ops: readonly StructuralJournalOp[] = [],
 ): EffectivePageSetup {
-  const clampMargin = (value: number): number => Math.min(Math.max(value, 0), MAX_MARGIN_INCHES)
-  const fileMargins = file?.margins
-  const margins =
-    journal.margins !== undefined
-      ? MARGIN_PRESETS[journal.margins]
-      : fileMargins !== undefined
-        ? {
-            left: clampMargin(fileMargins.left),
-            right: clampMargin(fileMargins.right),
-            top: clampMargin(fileMargins.top),
-            bottom: clampMargin(fileMargins.bottom),
-            header: clampMargin(fileMargins.header),
-            footer: clampMargin(fileMargins.footer),
-          }
-        : MARGIN_PRESETS.normal
+  const margins = resolveMargins(journal.margins, file?.margins)
   const fitToPage = journal.fitToPage ?? file?.fitToPage ?? false
   // OOXML default when fitToPage is on and fitToWidth/fitToHeight are
   // absent is 1 page on that axis.
@@ -201,6 +260,10 @@ export function resolveEffectivePageSetup(
     printHeadings: journal.printHeadings ?? file?.printHeadings ?? false,
     printAreas: printArea,
     printTitles,
+    printTitleColumns: mapTitleColumnsToScreen(
+      printTitleColumnsFromFormula(names?.printTitles),
+      ops,
+    ),
     header,
     footer,
     firstPage,
@@ -251,7 +314,7 @@ export function printAreasFromFormula(formula: string | undefined): string[] {
       continue
     }
     if (/^[A-Z]{1,3}[0-9]{1,7}:[A-Z]{1,3}[0-9]{1,7}$/.test(reference)) {
-      areas.push(reference)
+      areas.push(normaliseArea(reference))
       continue
     }
     return []
@@ -273,6 +336,20 @@ export function printTitleRowsFromFormula(formula: string | undefined): string |
   return null
 }
 
+/// `'S'!$A:$B,'S'!$1:$2` → 'A:B'; row parts are skipped, spans beyond the
+/// 21-column cap are dropped.
+export function printTitleColumnsFromFormula(formula: string | undefined): string | null {
+  if (formula === undefined || formula === '') return null
+  for (const part of splitAreas(formula)) {
+    const match = /^([A-Za-z]{1,3}):([A-Za-z]{1,3})$/.exec(plainReference(part))
+    if (!match) continue
+    const start = columnIndex((match[1] ?? 'A').toUpperCase())
+    const end = columnIndex((match[2] ?? 'A').toUpperCase())
+    if (start <= end && end - start <= 20) return `${columnLabel(start)}:${columnLabel(end)}`
+  }
+  return null
+}
+
 /// Print-title rows repeat atop every page: the layout caps the span at 21 rows.
 export const MAX_PRINT_TITLE_ROWS = 21
 
@@ -287,10 +364,23 @@ export function clampTitleRows(start: number, end: number): string {
   return `${safeStart}:${Math.min(Math.max(safeEnd, safeStart), safeStart + MAX_PRINT_TITLE_ROWS - 1)}`
 }
 
+/// `$B$4:$A$1` → A1:B4; the print layout reads corners positionally.
+function normaliseArea(reference: string): string {
+  const bounds = parseRange(reference)
+  return (
+    `${columnLabel(bounds.startColumn)}${bounds.startRow + 1}:` +
+    `${columnLabel(bounds.endColumn)}${bounds.endRow + 1}`
+  )
+}
+
+/// Formatting toggles and codes the layout cannot render; any other &X is literal text.
+const STRIPPED_CODES = new Set(['B', 'I', 'U', 'S', 'E', 'X', 'Y', 'Z', 'O', 'H'])
+
 /// Excel's encoded header/footer → left/center/right parts. Field codes the
 /// layout resolves (&P &N &D &T &F &A &G picture, && literal) stay verbatim;
-/// formatting codes (font/size/color/bold/…) and unsupported codes (&Z
-/// path) are stripped. Text before the first section marker is centered.
+/// formatting codes (font/size/color/bold/…) and unsupported codes (&Z path)
+/// are stripped, while an unrecognised &X is kept as the literal text Excel
+/// prints. Text before the first section marker is centered.
 export function decodeHeaderFooter(encoded: string): HeaderFooterParts | null {
   const sections = { L: '', C: '', R: '' }
   let current: 'L' | 'C' | 'R' = 'C'
@@ -342,7 +432,14 @@ export function decodeHeaderFooter(encoded: string): HeaderFooterParts | null {
       code === 'G'
     ) {
       sections[current] += `&${code}`
+      index += 2
+      continue
     }
+    if (STRIPPED_CODES.has(code)) {
+      index += 2
+      continue
+    }
+    sections[current] += `&${code}`
     index += 2
   }
   if (sections.L === '' && sections.C === '' && sections.R === '') return null
