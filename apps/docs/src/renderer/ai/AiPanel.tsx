@@ -66,8 +66,7 @@ import {
   countFragmentBlocks,
   DOC_MAX_CHARS,
   extractFragment,
-  type DocWriteResult,
-  type DocWriteSpec,
+  type AiDocWriter,
 } from './doc-writer'
 import { EditQueueCard } from './EditQueueCard'
 import {
@@ -654,7 +653,7 @@ export function AiPanel({
       markDocSeen(editorRef.current)
     }
   }
-  /** instruction of the in-flight run */
+  /** The writer needs the user's original request even when the run resumes with Continue. */
   const instructionRef = useRef('')
   /** document state before the run's first edit — attached to the turn's final
       segment at run end (mid-turn segments never show the action toolbar) */
@@ -799,12 +798,11 @@ export function AiPanel({
    * into the document as a draft by the tool. A stream that stops early leaves the
    * user a keep-or-discard choice; a stream that produced nothing is retried once.
    */
-  const runDocWriter = async (
-    spec: DocWriteSpec,
-    onProgress: (html: string) => void,
-    signal?: AbortSignal,
-  ): Promise<DocWriteResult> => {
-    const { system, user } = buildDocWriterRequest(spec, aiLangDirective())
+  const runDocWriter: AiDocWriter['write'] = async (spec, onProgress, signal) => {
+    const { system, user } = buildDocWriterRequest(
+      { ...spec, instruction: instructionRef.current },
+      aiLangDirective(),
+    )
     const epoch = writerEpochRef.current
     let closed = false
     let chipTimer: ReturnType<typeof setTimeout> | null = null
@@ -1052,8 +1050,13 @@ export function AiPanel({
       attachmentsRef.current = merged
       setAttachments(merged)
     }
-    if (preset.autoRun) runWith(preset.text)
-    else {
+    const running = loopRef.current?.busy || pendingSendRef.current
+    if (preset.autoRun && !running) runWith(preset.text)
+    else if (preset.autoRun) {
+      // a run is under way: the request waits in the composer, after what is typed there
+      setInput((typed) => (typed.trim() ? `${typed}\n${preset.text}` : preset.text))
+      inputRef.current?.focus()
+    } else {
       setInput(preset.text)
       inputRef.current?.focus()
     }
@@ -1208,7 +1211,7 @@ export function AiPanel({
     lastScopeRef.current = scope
     // the popover input / composer own the DOM selection now: keep the targeted range visible until the run ends
     if (scope) setInactiveSelectionShown(editor, true)
-    instructionRef.current = instruction
+    if (instruction !== DOCS_CONTINUE_INSTRUCTION) instructionRef.current = instruction
     lastInstructionRef.current = instruction
     runToolsRef.current = []
     runSnapshotRef.current = null
