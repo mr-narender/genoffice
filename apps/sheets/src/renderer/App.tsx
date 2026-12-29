@@ -464,6 +464,7 @@ import {
 import { installClipboardAnchorTile } from './clipboard-anchor-tile'
 import { installSelectionWrapGuard } from './selection-wrap-fix'
 import { sharedFormulaResolverFor } from './shared-formula-journal'
+import { installUndoJournal, rememberJournalBefore, restoreJournalBefore } from './undo-journal'
 import { installCellClipAnchorFix } from './cell-clip-anchor-fix'
 import { installBorderOverflowExclusionFix } from './border-overflow-exclusion'
 import { installCfEmptySheetFastPath } from './cf-empty-fast-path'
@@ -574,13 +575,17 @@ import { installRunningTotals } from './running-totals'
 import { installExcel365Aggregators } from './excel-365-aggregators'
 import { installExcel365Functions } from './excel-365-functions'
 import { installEmptyMaxArgumentFix } from './empty-max-argument'
+import { installFailedFormulaFix } from './failed-formula'
 import { installFormulaLocaleCoercion } from './formula-locale-coercion'
+import { installCouponFix } from './coupon-functions'
 import { installCriteriaCompareCacheFix } from './criteria-compare-cache'
 import { installRangeAggregateCache } from './range-aggregate-cache'
+import { installDbFix } from './db-function'
 import { installIrrFix } from './irr-function'
 import { installRateFallback } from './rate-function'
 import { installYearfracFix } from './yearfrac-function'
 import { installLookupArrayVectorFix } from './lookup-vector'
+import { installOffsetFix } from './offset-function'
 import {
   handleRibbonCommand as handleRibbonCommandImpl,
   prepareCustomSort as prepareCustomSortImpl,
@@ -2824,6 +2829,7 @@ export function App({
     // Formula bar shows harvested formula text on streamed workbooks whose
     // closure gave up; display-only, the engine never sees it.
     const formulaTextDisposable = installFormulaTextInterceptor(runtime, lazyWorkbookRef)
+    const undoJournalDisposable = installUndoJournal(lazyWorkbookRef)
     // The fx bar grows to fit a wrapped formula instead of clipping it.
     const formulaBarAutosizeDisposable = installFormulaBarAutosize(runtime)
     const formulaBarSurfaceDisposable = installFormulaBarSurface(runtime)
@@ -2873,6 +2879,8 @@ export function App({
     const rateFallbackDisposable = installRateFallback(runtime)
     // IRR and XIRR of a loss are above -100%, and XIRR takes a negative guess.
     const irrDisposable = installIrrFix(runtime)
+    // DB has one more period when the first year isn't a whole one.
+    const dbFunctionDisposable = installDbFix(runtime)
     // YEARFRAC basis 1 counts one whole year as 1, not 0.9986.
     const yearfracDisposable = installYearfracFix(runtime)
     // =MAX(A1,) is at least 0, because the empty argument is 0.
@@ -2888,6 +2896,12 @@ export function App({
     const runningTotalsDisposable = installRunningTotals(runtime)
     // TODAY is the local date, and EDATE stays within the month.
     const dateFunctionsDisposable = installDateFunctions(runtime)
+    // The coupons of a bond that matures on 29 February aren't on 1 March.
+    const couponDisposable = installCouponFix(runtime)
+    // OFFSET(A1,0,0,2.5,1) has two rows.
+    const offsetDisposable = installOffsetFix(runtime)
+    // One formula that fails doesn't stop all the others.
+    const failedFormulaDisposable = installFailedFormulaFix(runtime)
     // SUM(Costs) uses the new cells of Costs after a row was inserted there.
     const definedNameCacheDisposable = installDefinedNameCacheFix(runtime)
     // GROUPBY/PIVOTBY with Excel's bare-function argument shape.
@@ -3964,6 +3978,10 @@ export function App({
             ? new Map(state.editJournal.cells.get(params.subUnitId))
             : null
         linesBack = null
+        const undoing = params.trigger === UndoCommand.id
+        if (event.id === SET_RANGE_VALUES_MUTATION && !undoing) {
+          rememberJournalBefore(state, event.params as object)
+        }
         const recorded =
           event.id === SET_NUMFMT_MUTATION
             ? recordSetNumfmt(state.editJournal, params.subUnitId, params)
@@ -3975,6 +3993,9 @@ export function App({
                   params.cellValue,
                   sharedFormulaResolverFor(runtime, params.subUnitId),
                 )
+        if (event.id === SET_RANGE_VALUES_MUTATION && undoing) {
+          restoreJournalBefore(state, event.params as object)
+        }
         if (cellsBack) state.editJournal.cells.set(params.subUnitId, cellsBack)
         if (recorded.length === 0) return
         setPendingEdits(journalSize(state.editJournal))
@@ -4655,6 +4676,7 @@ export function App({
       tsvClipboardDisposable.dispose()
       formulaViewDisposable.dispose()
       formulaTextDisposable.dispose()
+      undoJournalDisposable.dispose()
       numberSeparatorsDisposable.dispose()
       stopDisplayRepaint()
       dayFirstDateDisposable.dispose()
@@ -4674,6 +4696,7 @@ export function App({
       numberLiteralsDisposable.dispose()
       rateFallbackDisposable.dispose()
       irrDisposable.dispose()
+      dbFunctionDisposable.dispose()
       yearfracDisposable.dispose()
       emptyMaxArgumentDisposable.dispose()
       lookupVectorDisposable.dispose()
@@ -4681,6 +4704,9 @@ export function App({
       runningTotalsDisposable.dispose()
       emptyArgumentDisposable.dispose()
       dateFunctionsDisposable.dispose()
+      couponDisposable.dispose()
+      offsetDisposable.dispose()
+      failedFormulaDisposable.dispose()
       definedNameCacheDisposable.dispose()
       excel365AggregatorsDisposable.dispose()
       excel365Disposable.dispose()

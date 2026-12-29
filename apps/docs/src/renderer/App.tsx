@@ -1060,7 +1060,7 @@ import {
   saveCommentsMode,
   type CommentsMode,
 } from './components/comments-mode'
-import { StylesPane } from './components/StylesPane'
+import { StylesPane, type StylesPaneHandle } from './components/StylesPane'
 import { StyleOrganizerDialog } from './components/StyleOrganizerDialog'
 import { unstyleDocument } from './editor/style-delete'
 import { useStoredFlag } from './stored-flag'
@@ -1941,6 +1941,7 @@ export function App() {
   // Contextual mode opens the panel for a composer or a focus the margin cannot host; it stays until closed
   const [commentPanelOpen, setCommentPanelOpen] = useSidePanel('comments', false, false, panelRoom)
   const [showStylesPane, setShowStylesPane] = useSidePanel('styles', false, false, panelRoom)
+  const stylesPaneRef = useRef<StylesPaneHandle>(null)
   const [showSelectionPane, setShowSelectionPane] = useSidePanel(
     'selection',
     false,
@@ -3825,6 +3826,9 @@ export function App() {
 
   useEffect(() => {
     if (!editor) return
+    // The shell holds the previous tab visible until this view has painted
+    // its editor chrome, so dropping a .docx never flashes a blank white view.
+    requestAnimationFrame(() => window.desktop.signalTabReady?.())
     const unsubscribe = window.desktop.onOpenDocx((result) => {
       void commitOpenedFile(result)
     })
@@ -13125,6 +13129,11 @@ export function App() {
         onCommand={runCommand}
         editTarget={editTarget}
         styles={ribbonStyles}
+        onStyleContextMenu={(info, x, y) => {
+          setShowStylesPane(true)
+          // the pane may have been closed: open it first, then show its menu at the click
+          setTimeout(() => stylesPaneRef.current?.openMenuFor(info, x, y), 0)
+        }}
         builtInStyles={undefinedStyles}
         docDefaults={liveDocDefaults}
         documentListPresets={documentLists}
@@ -13731,6 +13740,7 @@ export function App() {
             )}
             {doc && showStylesPane && (
               <StylesPane
+                ref={stylesPaneRef}
                 editor={editor}
                 styles={ribbonStyles}
                 builtIns={undefinedStyles}
