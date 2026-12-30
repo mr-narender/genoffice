@@ -206,13 +206,8 @@ import { cfRuleUnsaveableReason, iconSetSaveable } from '@genoffice/xlsx-gateway
 import type { SheetRedactionState } from '@genoffice/xlsx-gateway/gateway/xlsx-redaction'
 import { statesOnScreen } from './redact-marks-shift'
 import { installLazyFindBridge } from './lazy-find'
-import { fullLoadInFlight, startFullLoad, startProgressiveFullLoad } from './full-load'
-import {
-  autoFullLoadsAtOpen,
-  opensInFormulaMode,
-  progressiveFullLoadMode,
-  workbookCellCounts,
-} from './load-budget'
+import { createProgressiveLoadScheduler, fullLoadInFlight, startFullLoad } from './full-load'
+import { autoFullLoadsAtOpen, opensInFormulaMode, workbookCellCounts } from './load-budget'
 import { installReplaceAutoSearch } from './replace-autosearch'
 import { FindReplacePanel } from './FindReplacePanel'
 import { SpellingDialog } from './SpellingDialog'
@@ -570,6 +565,7 @@ import { installNumberFormatFix } from './numfmt-fix'
 import { installDateFunctions } from './date-functions'
 import { installDefinedNameCacheFix } from './defined-name-cache'
 import { installEmptyArgumentFix } from './empty-arguments'
+import { installEmptyTextFix } from './empty-text'
 import { installIfsEmptySetFix } from './ifs-empty-set'
 import { installRunningTotals } from './running-totals'
 import { installExcel365Aggregators } from './excel-365-aggregators'
@@ -577,13 +573,17 @@ import { installExcel365Functions } from './excel-365-functions'
 import { installEmptyMaxArgumentFix } from './empty-max-argument'
 import { installFailedFormulaFix } from './failed-formula'
 import { installFormulaLocaleCoercion } from './formula-locale-coercion'
+import { installBondFix } from './bond-functions'
 import { installCouponFix } from './coupon-functions'
 import { installCriteriaCompareCacheFix } from './criteria-compare-cache'
 import { installRangeAggregateCache } from './range-aggregate-cache'
 import { installDbFix } from './db-function'
 import { installIrrFix } from './irr-function'
+import { installLargeSamples } from './large-samples'
 import { installRateFallback } from './rate-function'
 import { installYearfracFix } from './yearfrac-function'
+import { installAccrintFix } from './accrint-function'
+import { installOddPeriodFix } from './odd-period-functions'
 import { installLookupArrayVectorFix } from './lookup-vector'
 import { installOffsetFix } from './offset-function'
 import {
@@ -2879,10 +2879,16 @@ export function App({
     const rateFallbackDisposable = installRateFallback(runtime)
     // IRR and XIRR of a loss are above -100%, and XIRR takes a negative guess.
     const irrDisposable = installIrrFix(runtime)
+    // BINOM.DIST and the like also work for 12,000 trials.
+    const largeSamplesDisposable = installLargeSamples(runtime)
     // DB has one more period when the first year isn't a whole one.
     const dbFunctionDisposable = installDbFix(runtime)
     // YEARFRAC basis 1 counts one whole year as 1, not 0.9986.
     const yearfracDisposable = installYearfracFix(runtime)
+    // ACCRINT counts the real days for actual/actual.
+    const accrintDisposable = installAccrintFix(runtime)
+    // ODDFPRICE and the like count every coupon period until the first coupon.
+    const oddPeriodDisposable = installOddPeriodFix(runtime)
     // =MAX(A1,) is at least 0, because the empty argument is 0.
     const emptyMaxArgumentDisposable = installEmptyMaxArgumentFix(runtime)
     // LOOKUP over a 2-D lookup_vector still answers from result_vector, the
@@ -2890,12 +2896,16 @@ export function App({
     const lookupVectorDisposable = installLookupArrayVectorFix(runtime)
     // =VLOOKUP(A1,T,2,) is an exact search, because the empty argument is FALSE.
     const emptyArgumentDisposable = installEmptyArgumentFix(runtime)
+    // COUNTA counts a formula that returns "", because an empty text isn't an empty cell.
+    const emptyTextDisposable = installEmptyTextFix()
     // MINIFS/MAXIFS over zero matching cells return 0, not blank.
     const ifsEmptySetDisposable = installIfsEmptySetFix(runtime)
     // Running totals (=SUM(B$2:B2), filled down) read each cell once.
     const runningTotalsDisposable = installRunningTotals(runtime)
     // TODAY is the local date, and EDATE stays within the month.
     const dateFunctionsDisposable = installDateFunctions(runtime)
+    // PRICE and YIELD use the coupon dates of COUPPCD.
+    const bondDisposable = installBondFix(runtime)
     // The coupons of a bond that matures on 29 February aren't on 1 March.
     const couponDisposable = installCouponFix(runtime)
     // OFFSET(A1,0,0,2.5,1) has two rows.
@@ -4696,14 +4706,19 @@ export function App({
       numberLiteralsDisposable.dispose()
       rateFallbackDisposable.dispose()
       irrDisposable.dispose()
+      largeSamplesDisposable.dispose()
       dbFunctionDisposable.dispose()
       yearfracDisposable.dispose()
+      accrintDisposable.dispose()
+      oddPeriodDisposable.dispose()
       emptyMaxArgumentDisposable.dispose()
       lookupVectorDisposable.dispose()
       ifsEmptySetDisposable.dispose()
       runningTotalsDisposable.dispose()
       emptyArgumentDisposable.dispose()
+      emptyTextDisposable.dispose()
       dateFunctionsDisposable.dispose()
+      bondDisposable.dispose()
       couponDisposable.dispose()
       offsetDisposable.dispose()
       failedFormulaDisposable.dispose()
@@ -6038,6 +6053,7 @@ export function App({
     runtime: UniverRuntime,
     state: LazyWorkbookState,
     sheetId: string,
+    onClosureActive?: () => void,
   ): void {
     const current = () =>
       lazyWorkbookRef.current === state &&
@@ -6049,7 +6065,9 @@ export function App({
       if (formulaClosureStatus(state, sheetId) === 'unavailable') {
         queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
       } else {
-        void activateFormulaClosure(runtime, lazyWorkbookRef, setMessage)
+        void activateFormulaClosure(runtime, lazyWorkbookRef, setMessage).then(() => {
+          if (current() && formulaClosureStatus(state, sheetId) === 'active') onClosureActive?.()
+        })
       }
     }, 1500)
   }
@@ -6079,23 +6097,6 @@ export function App({
       selected.fullCalcOnLoad === true &&
       !recalcOverBudgetAtOpen(selected.fileBytes, cellCounts.gridCells)
     let initialViewportReady = false
-    function scheduleProgressiveFullLoad(): void {
-      if (
-        !initialViewportReady ||
-        !progressiveFullLoadMode(state.file.sheets, state.file.fullCalcOnLoad === true)
-      )
-        return
-      const load = (): void => {
-        const runtime = univerRef.current
-        if (!runtime || lazyWorkbookRef.current !== state || state.flags.preloadComplete) return
-        if (isCellEditing()) {
-          setTimeout(load, AUTO_FULL_LOAD_DELAY_MS)
-          return
-        }
-        void startProgressiveFullLoad(runtime, lazyWorkbookRef, state, setMessage)
-      }
-      setTimeout(load, AUTO_FULL_LOAD_DELAY_MS)
-    }
     setWorkbookFile(selected)
     aiAskDraftRef.current = ''
     // Calculation mode is workbook state: the next file starts automatic,
@@ -6180,7 +6181,7 @@ export function App({
                   ? { ...file, sheets: state.file.sheets }
                   : file,
               )
-              scheduleProgressiveFullLoad()
+              if (initialViewportReady) scheduleProgressiveFullLoad()
               const runtime = univerRef.current
               if (initialViewportReady && recalcFitsBudget && runtime) {
                 queueFormulaRecalc(runtime, lazyWorkbookRef, setMessage)
@@ -6226,6 +6227,13 @@ export function App({
         lastRunAt: 0,
       },
     }
+    const scheduleProgressiveFullLoad = createProgressiveLoadScheduler(
+      univerRef,
+      lazyWorkbookRef,
+      state,
+      setMessage,
+      isCellEditing,
+    )
     // Column outline levels arrive with the sheet metadata; seed them now.
     for (const sheet of selected.sheets) {
       for (const columnWidth of sheet.columnWidths) {
@@ -6506,7 +6514,12 @@ export function App({
           if (progressive) {
             initialViewportReady = true
             scheduleProgressiveFullLoad()
-            loadProgressiveSheetIndexes(runtime, state, worksheet.getSheetId())
+            loadProgressiveSheetIndexes(
+              runtime,
+              state,
+              worksheet.getSheetId(),
+              scheduleProgressiveFullLoad,
+            )
           }
         }
         void initialRange.then(afterViewport, (error: unknown) => {
