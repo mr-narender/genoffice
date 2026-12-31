@@ -85,6 +85,7 @@ import {
   readLegacyImportSkip,
   writeLegacyImportSkip,
   tileWindows,
+  paintThemeSurfaceWhileLoading,
 } from '@genoffice/electron-utils'
 import { isOpenableLinkSource } from '@genoffice/electron-utils/program-files'
 import {
@@ -176,7 +177,6 @@ import type {
   OpenDocxResult,
   OrganizerFileResult,
   LinkSourceClaim,
-  LinkPictureMime,
   LinkSourceResult,
   PickDocxResult,
   PickLinkFileResult,
@@ -187,6 +187,7 @@ import type {
   TemplateEntry,
   TemplatePreviewRect,
 } from '../shared/ipc'
+import { PICTURE_FILE_MIME, pictureFileMime } from '../shared/picture-files'
 import {
   ATTACHMENT_IMAGE_EXTS,
   MARKDOWN_MEDIA_DIR_TOKEN,
@@ -262,14 +263,15 @@ import { ipcBytes } from './ipc-bytes'
 import { isExternallyModified, type DiskFileState } from './external-change'
 import { copyImageDisplaySize, validCopyImageDataUrl } from './copy-image-guard'
 import {
+  cupsPrintToPdfOptions,
   printJobOptions,
   printPaperOption,
   printScaleOption,
   validPrintGeometry,
-  validPrintPaper,
 } from './print-args'
 import { printPdfViaCups } from '@genoffice/electron-utils/print-cups'
 import { printOutcome } from '@genoffice/electron-utils/print-job'
+import { openPrinterPreferences } from './print-preferences'
 import { addPdfInternalLinks } from './pdf-links'
 import {
   assignStarredGroup,
@@ -8065,22 +8067,6 @@ async function loadDocx(
 
 // ---- IPC ----
 
-const IMAGE_MIME: Record<string, 'image/png' | 'image/jpeg' | 'image/gif'> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-}
-
-/** what a linked picture is read from: the renderer draws the last four again as PNG */
-const LINK_PICTURE_MIME: Record<string, LinkPictureMime> = {
-  ...IMAGE_MIME,
-  bmp: 'image/bmp',
-  webp: 'image/webp',
-  tif: 'image/tiff',
-  tiff: 'image/tiff',
-}
-
 // ---- chat attachments: local files parsed for the agent ----
 
 const ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024
@@ -8533,11 +8519,15 @@ export function registerAiIpc(): void {
   )
 
   ipcMain.handle('ai:search-test', (_event, input: unknown) => {
-    const { provider, apiKey } = (input ?? {}) as { provider?: AiSearchProviderId; apiKey?: string }
+    const { provider, apiKey, baseUrl } = (input ?? {}) as {
+      provider?: AiSearchProviderId
+      apiKey?: string
+      baseUrl?: string
+    }
     if (!provider || provider === 'genspark') {
       return hasGskAuth() ? { ok: true } : { ok: false, error: tm('errGskNotLoggedIn') }
     }
-    return testSearchProvider(provider, String(apiKey ?? ''))
+    return testSearchProvider(provider, String(apiKey ?? ''), String(baseUrl ?? ''))
   })
 
   // settings-UI connection test for the media provider (genspark = the gsk login state)
@@ -9481,16 +9471,15 @@ export function registerDocsIpc(): void {
   ipcMain.handle('docs:pick-image', async (event) => {
     const result = await openDialog(event, {
       title: tm('dlgInsertImage'),
-      filters: [{ name: tm('filterImages'), extensions: ['png', 'jpg', 'jpeg', 'gif'] }],
+      filters: [{ name: tm('filterImages'), extensions: Object.keys(PICTURE_FILE_MIME) }],
       properties: ['openFile'],
     })
     if (result.canceled || result.filePaths.length === 0) return null
     const filePath = result.filePaths[0]
-    const ext = filePath.split('.').pop()?.toLowerCase() ?? ''
-    const mime = IMAGE_MIME[ext]
-    if (!mime) return null
+    const mime = pictureFileMime(filePath)
     return {
-      base64: readFileSync(filePath).toString('base64'),
+      // a file picked past the filter is not read; the renderer says it is no picture
+      base64: mime ? readFileSync(filePath).toString('base64') : '',
       mime,
       name: basename(filePath),
       path: filePath,
@@ -9510,7 +9499,7 @@ export function registerDocsIpc(): void {
         if ((await stat(filePath)).size > MAX_OPEN_BYTES) return { ok: false, reason: 'tooLarge' }
         const name = basename(filePath)
         if (kind === 'picture') {
-          const mime = LINK_PICTURE_MIME[filePath.split('.').pop()?.toLowerCase() ?? '']
+          const mime = pictureFileMime(filePath)
           if (!mime) return { ok: false, reason: 'unsupported' }
           const base64 = (await readFile(filePath)).toString('base64')
           return { ok: true, kind, name, base64, mime }
@@ -9571,7 +9560,7 @@ export function registerDocsIpc(): void {
   ipcMain.handle('docs:pick-link-file', async (event, pictures): Promise<PickLinkFileResult> => {
     const result = await openDialog(event, {
       ...(pictures === true
-        ? { filters: [{ name: tm('filterImages'), extensions: Object.keys(LINK_PICTURE_MIME) }] }
+        ? { filters: [{ name: tm('filterImages'), extensions: Object.keys(PICTURE_FILE_MIME) }] }
         : {}),
       properties: ['openFile'],
     })
@@ -9916,6 +9905,10 @@ export function registerDocsIpc(): void {
     return printers.map((p) => ({ name: p.name, displayName: p.displayName || p.name }))
   })
 
+  ipcMain.handle('docs:print-preferences', (_event, deviceName?: unknown) =>
+    openPrinterPreferences(typeof deviceName === 'string' ? deviceName : undefined),
+  )
+
   ipcMain.handle('docs:print', async (event, scale?: number, job?: unknown, paper?: unknown) => {
     // print the calling tab's own content; zero margins — the docx page padding provides them.
     // Resolves when the system dialog is dismissed (or the silent job is queued); the print
@@ -9935,20 +9928,7 @@ export function registerDocsIpc(): void {
     // bakes the pages at the document's own paper size, and lp spools a
     // real job whose queue state and failures are diagnosable.
     if (process.platform === 'darwin' && printOpts.silent) {
-      const geometry = validPrintPaper(paper)
-      const printed = await event.sender.printToPDF({
-        printBackground: true,
-        margins: { top: 0, bottom: 0, left: 0, right: 0 },
-        ...(geometry
-          ? {
-              pageSize: {
-                width: geometry.widthTwips / TWIPS_PER_INCH,
-                height: geometry.heightTwips / TWIPS_PER_INCH,
-              },
-            }
-          : {}),
-        ...printScaleOption(scale),
-      })
+      const printed = await event.sender.printToPDF(cupsPrintToPdfOptions(paper, scale))
       return printPdfViaCups(printed, printOpts)
     }
     return new Promise<{ ok: boolean; error?: string }>((resolve) => {
@@ -11342,6 +11322,7 @@ export function createDocsView(openPath?: string): WebContentsView {
       backgroundThrottling: false,
     },
   })
+  paintThemeSurfaceWhileLoading(view)
 
   if (openPath) pendingWindowOpens.set(view.webContents.id, openPath)
 

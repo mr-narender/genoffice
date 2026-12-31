@@ -204,6 +204,7 @@ describe('GROUPBY and PIVOTBY', () => {
     const fields = 'HSTACK(B2:B6,A2:A6),C2:C6,SUM'
     const pivot = 'A2:A6,B2:B6,C2:C6,SUM'
     const noNumber = 'A2:A6,IF(C2:C6=30,"x",C2:C6),AVERAGE'
+    const someText = 'A2:A6,IF(C2:C6=30,NA(),"x"),CONCAT'
     expect(
       await spill([
         `GROUPBY(${rows},,,-2)`,
@@ -221,6 +222,11 @@ describe('GROUPBY and PIVOTBY', () => {
         // a total that is an error comes last either way
         `INDEX(GROUPBY(${noNumber},,0,-2),{1;5},1)`,
         `INDEX(GROUPBY(${noNumber},,0,2),{1;5},1)`,
+        // after text totals too
+        `INDEX(GROUPBY(${someText},,0,-2),{1;5},1)`,
+        `INDEX(GROUPBY(${someText},,0,2),{1;5},1)`,
+        // an outer total reads its rows in sheet order: X is 123, not 132
+        'GROUPBY(HSTACK({"Y";"X";"X";"X"},{"c";"a";"b";"a"}),{127;1;2;3},CONCAT,,0,3)',
         // PIVOTBY sorts each axis by its own totals
         `PIVOTBY(${pivot},0,1,-2)`,
         `INDEX(PIVOTBY(${pivot},0,1,1,1,-2),1,0)`,
@@ -238,6 +244,9 @@ describe('GROUPBY and PIVOTBY', () => {
       'Veg|Durian|5|Veg|Carrot|30|Fruit|Ambrosia|7|Fruit|Apple|10|Fruit|Banana|20',
       'Banana|Carrot',
       'Durian|Carrot',
+      'Apple|Carrot',
+      'Apple|Carrot',
+      'X|a|13|X|b|2|Y|c|127',
       '|Fruit|Veg|Total|Carrot||30|30|Banana|20||20|Apple|10||10|Ambrosia|7||7|Durian||5|5|Total|37|35|72',
       '|Fruit|Veg|Total',
       '|Veg|Fruit|Total',
@@ -276,7 +285,7 @@ describe('GROUPBY and PIVOTBY', () => {
         `PIVOTBY(${quarters},,,,,,{TRUE;FALSE;FALSE;TRUE;FALSE;FALSE})`,
         // a combination without rows stays blank
         `PIVOTBY(${gap},,,,,,,1)`,
-        // the sort goes by size also where every total is 1
+        // every column total is 100% of itself: the columns keep their order
         `INDEX(PIVOTBY(${gap},,,,,-2,,0),1,0)`,
         `INDEX(PIVOTBY(${gap},,,,,2,,0),1,0)`,
         'PIVOTBY({"a";"b"},{"Q1";"Q1"},{1;3},PERCENTOF,,,-2,,,,1)',
@@ -304,11 +313,52 @@ describe('GROUPBY and PIVOTBY', () => {
       '|Q1|Total|N|0.75|0.75|S|0.25|0.25|Total|1|1',
       '|Q1|Q2|Total|N|1||1|S|0.5|0.5|1|Total|0.75|0.25|1',
       '|Q1|Q2|Total',
-      '|Q2|Q1|Total',
-      '|Q1|Total|b|1|1|a|1|1|Total|1|1',
+      '|Q1|Q2|Total',
+      '|Q1|Total|a|1|1|b|1|1|Total|1|1',
       ...Array(5).fill('error'),
       '|Q1|Q2|Total|N|4||4|S||2|2|Total|4|2|6',
       'East|150|West|50|Total|200',
+    ])
+    // PIVOTBY with several values columns: each has its own cell under every
+    // column key and in the totals, side by side as Excel lays them out
+    const two = '{"East";"East";"West";"West"},{"Q1";"Q2";"Q1";"Q2"},{100,1;50,2;30,3;20,4},SUM'
+    const named =
+      '{"Region";"East";"East";"West"},{"Quarter";"Q1";"Q2";"Q1"},{"Sales","Deals";100,1;50,2;30,3},SUM'
+    expect(
+      await spill([
+        `PIVOTBY(${two},0)`,
+        `PIVOTBY(${two},0,0,,0)`,
+        // shown headers name the values columns under the column keys
+        `PIVOTBY(${named},3)`,
+        `PIVOTBY(${named},3,0,,0)`,
+        // hidden ones do not, and a combination without rows is blank in both
+        `PIVOTBY(${named},1)`,
+        `PIVOTBY(${two},2,0,,0)`,
+        // sorted by the first (East 150, Q1 130) and the second (West 7, Q2 6)
+        `INDEX(PIVOTBY(${two},0,0,-2),{2;3},1)`,
+        `INDEX(PIVOTBY(${two},0,0,-3),{2;3},1)`,
+        `INDEX(PIVOTBY(${two},0,0,,1,-2),1,0)`,
+        `INDEX(PIVOTBY(${two},0,0,,1,-3),1,0)`,
+        // each values column is a share of its own total: 4 and 8
+        'PIVOTBY({"a";"b"},{"Q1";"Q1"},{3,2;1,6},PERCENTOF,0,1,,0)',
+        'PIVOTBY({"a";"a"},{"Q1";"Q2"},{3,2;1,6},PERCENTOF,0,0,,1,,,1)',
+      ]),
+    ).toEqual([
+      '|Q1|Q1|Q2|Q2|Total|Total|East|100|1|50|2|150|3|West|30|3|20|4|50|7|Total|130|4|70|6|200|10',
+      '|Q1|Q1|Q2|Q2|East|100|1|50|2|West|30|3|20|4',
+      '|Quarter||||||' +
+        '|Q1|Q1|Q2|Q2|Total|Total|Region|Sales|Deals|Sales|Deals|Sales|Deals' +
+        '|East|100|1|50|2|150|3|West|30|3|||30|3|Total|130|4|50|2|180|6',
+      '|Quarter|||||Q1|Q1|Q2|Q2|Region|Sales|Deals|Sales|Deals|East|100|1|50|2|West|30|3||',
+      '|Q1|Q1|Q2|Q2|Total|Total|East|100|1|50|2|150|3|West|30|3|||30|3|Total|130|4|50|2|180|6',
+      '|Field 2|||||Q1|Q1|Q2|Q2|Field 1|Value 1|Value 2|Value 1|Value 2' +
+        '|East|100|1|50|2|West|30|3|20|4',
+      'East|West',
+      'West|East',
+      '|Q1|Q1|Q2|Q2|Total|Total',
+      '|Q2|Q2|Q1|Q1|Total|Total',
+      '|Q1|Q1|a|0.75|0.25|b|0.25|0.75|Total|1|1',
+      '|Q1|Q1|Q2|Q2|Total|Total|a|0.75|0.25|0.25|0.75|1|1',
     ])
     // the workbook still calculates plainly afterwards
     expect(await calc('=SUM(C2:C4)')).toBe(60)

@@ -5,7 +5,7 @@
  * would otherwise insert a drawing this app never journals or saves, so the
  * window-capture listener claims image-only transfers before it runs.
  */
-import { isGridKeyTarget } from './clear-selection-keyboard'
+import { isFormulaBarKeyTarget, isGridKeyTarget } from './clear-selection-keyboard'
 import { isModalOpen } from './global-shortcuts'
 export const PICTURE_MAX_BYTES = 20 * 1024 * 1024
 const PICTURE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif'])
@@ -79,6 +79,14 @@ export function pickTransferImage(data: TransferLike): File | null {
   return null
 }
 
+/// Whether the transfer is text that merely comes with a bitmap of itself: it
+/// has plain text and markup without a picture in it. A copied image file or a
+/// browser's "Copy image" has a name or an <img>, not text of its own.
+export function transferIsTextWithBitmap(data: Pick<TransferLike, 'getData'>): boolean {
+  const html = data.getData('text/html')
+  return data.getData('text/plain').trim() !== '' && html !== '' && !/<img\b/i.test(html)
+}
+
 export function pictureMediaType(fileType: string): string {
   return fileType === 'image/jpg' ? 'image/jpeg' : fileType
 }
@@ -118,15 +126,90 @@ export interface PictureTransferHost {
   insert(file: File, anchor: PictureAnchor | null): void
 }
 
+export interface EngineFilePaste {
+  _pasteFiles(files: File[], pasteType: unknown): Promise<boolean>
+}
+
+/// The ribbon's and the right-click menu's Paste read the clipboard themselves
+/// and never fire a paste event, so the engine's own picture paste is the one
+/// place every route passes: it inserts the app's picture instead.
+export function installEnginePicturePaste(
+  service: EngineFilePaste,
+  insert: (file: File) => void,
+): () => void {
+  const engine = service._pasteFiles
+  service._pasteFiles = async function (files, pasteType) {
+    const images = files.filter((file) => file.type.startsWith('image/'))
+    if (images.length === 0) return engine.call(service, files, pasteType)
+    for (const image of images) insert(image)
+    return true
+  }
+  return () => {
+    service._pasteFiles = engine
+  }
+}
+
+interface EditorPaste {
+  readonly html: string
+  readonly text: string
+  readonly files: readonly File[]
+}
+
+export interface EngineCellPaste {
+  paste(items: readonly ClipboardItem[]): Promise<boolean>
+  legacyPaste(data: EditorPaste): Promise<boolean>
+}
+
+const PICTURE_MARKUP = /<img\b/i
+
+/// A cell open for editing has a clipboard of its own: `legacyPaste` takes the
+/// paste event, `paste` the ribbon's button, which reads the clipboard itself.
+/// Both would keep a picture in the cell's rich text, which the save writes as
+/// "_x0008_", and the button does the same to the marks of a table.
+export function installOpenCellPaste(
+  service: EngineCellPaste,
+  insert: (file: File) => void,
+): () => void {
+  const { paste, legacyPaste } = service
+  service.legacyPaste = async function (data) {
+    const html = PICTURE_MARKUP.test(data.html) ? '' : data.html
+    return legacyPaste.call(service, { ...data, html, files: [] })
+  }
+  service.paste = async function (items) {
+    const read = async (type: string): Promise<Blob | undefined> =>
+      items.find((item) => item.types.includes(type))?.getType(type)
+    const html = (await (await read('text/html'))?.text()) ?? ''
+    const text = (await (await read('text/plain'))?.text()) ?? ''
+    const hasPicture = PICTURE_MARKUP.test(html)
+    // copied cells bring a bitmap of themselves; what else marks them as Excel's
+    // or Word's is gone from the markup by the time the browser hands it over
+    const hasTable = /<table\b/i.test(html)
+    const isText = hasTable || (text.trim() !== '' && !hasPicture)
+    const image = isText ? undefined : await read('image/png')
+    if (image) insert(new File([image], 'clipboard-image.png', { type: 'image/png' }))
+    else if (hasTable || hasPicture) await service.legacyPaste({ html: '', text, files: [] })
+    else await paste.call(service, items)
+    // "nothing pasted" would hand the clipboard on to the grid behind the cell
+    return true
+  }
+  return () => {
+    service.paste = paste
+    service.legacyPaste = legacyPaste
+  }
+}
+
 export function installPictureTransfer(
   gridHost: HTMLElement,
   host: PictureTransferHost,
 ): () => void {
   const onPaste = (event: ClipboardEvent): void => {
     if (event.defaultPrevented || !event.clipboardData) return
-    if (host.isCellEditing() || !isGridKeyTarget(event.target)) return
+    // an open cell would keep the picture in its rich text, which no save writes
+    const inFormulaBar = host.isCellEditing() && isFormulaBarKeyTarget(event.target)
+    if (!isGridKeyTarget(event.target) && !inFormulaBar) return
     const file = pickTransferImage(event.clipboardData)
     if (!file) return
+    if (host.isCellEditing() && transferIsTextWithBitmap(event.clipboardData)) return
     event.preventDefault()
     event.stopImmediatePropagation()
     // a press beside an open dialog leaves the focus on the page
