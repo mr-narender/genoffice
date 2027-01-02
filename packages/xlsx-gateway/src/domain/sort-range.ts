@@ -1,4 +1,6 @@
 import { columnIndex, formatAddress, parseRange } from './cell-address'
+import { visibleCellValue } from './cell-picture'
+import { compareSortTextAsc } from './text-compare'
 import type { CellScalar, CellState } from './workbook.types'
 
 /**
@@ -48,7 +50,7 @@ function compareScalars(a: CellScalar, b: CellScalar): number {
     return 0
   }
   if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b)
-  return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' })
+  return compareSortTextAsc(String(a), String(b))
 }
 
 /// Stable data-row order for a sort: returns source-row indexes in their
@@ -105,7 +107,8 @@ export function computeSortChanges(
   }
 
   const order = computeSortedRowOrder(
-    rows.map((row) => row.cells),
+    // Pictures tie, like the placeholder they show: their number is no order.
+    rows.map((row) => row.cells.map(visibleCellValue)),
     keyColumn - bounds.startColumn,
     spec.ascending,
   )

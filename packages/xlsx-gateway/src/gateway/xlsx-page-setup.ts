@@ -3,8 +3,10 @@
 /// attributes), and maintains the sheet-scoped `_xlnm.Print_Area` defined
 /// name in workbook.xml. Untouched attributes and elements stay verbatim.
 
-import { parseRange } from '../domain/cell-address'
+import { columnIndex, parseRange } from '../domain/cell-address'
+import { MAX_PAGE_MARGIN_INCHES, type PageMarginsSetting } from '../shared/edit-schemas'
 import { parseSheetElements } from './xlsx-sheets'
+import { formulaOnGrid } from './xlsx-structure'
 
 export class PageSetupError extends Error {}
 
@@ -25,7 +27,7 @@ export interface SheetPageSetupState {
   readonly fitToWidth?: number | undefined
   readonly fitToHeight?: number | undefined
   readonly fitToPage?: boolean | undefined
-  readonly margins?: 'normal' | 'wide' | 'narrow' | undefined
+  readonly margins?: PageMarginsSetting | undefined
   readonly printGridlines?: boolean | undefined
   readonly printHeadings?: boolean | undefined
   readonly showGridlines?: boolean | undefined
@@ -33,10 +35,18 @@ export interface SheetPageSetupState {
   readonly zoomScale?: number | undefined
   readonly showFormulas?: boolean | undefined
   readonly showHeadings?: boolean | undefined
+  /// Mirrored grid (column A at the right edge of the sheet).
+  readonly rightToLeft?: boolean | undefined
   readonly printArea?: string | null | undefined
   readonly printTitles?: string | null | undefined
   readonly frozenRows?: number | undefined
   readonly frozenColumns?: number | undefined
+  /// Where the sheet is left: the cell at the top left of the area that
+  /// scrolls (below and right of frozen panes), the selection, and whether
+  /// this is the tab the workbook opens on.
+  readonly topLeftCell?: string | undefined
+  readonly selection?: { readonly activeCell: string; readonly sqref: string } | undefined
+  readonly tabSelected?: boolean | undefined
   /// Printed header/footer; null clears that half, undefined keeps it.
   readonly header?: HeaderFooterParts | null | undefined
   readonly footer?: HeaderFooterParts | null | undefined
@@ -132,13 +142,15 @@ function setFitToPage(xml: string, enabled: boolean): string {
     return xml.replace(pageSetUpPr[0], updated)
   }
   if (!enabled) return xml
-  const sheetPr = /<sheetPr\b[^>]*(\/?)>/.exec(xml)
+  const sheetPr = /<sheetPr\b[^>]*?(\/?)>/.exec(xml)
   if (sheetPr) {
     if (sheetPr[1] === '/') {
       const expanded = `${sheetPr[0].slice(0, -2)}><pageSetUpPr fitToPage="1"/></sheetPr>`
       return xml.replace(sheetPr[0], expanded)
     }
-    const at = sheetPr.index + sheetPr[0].length
+    // CT_SheetPr order: tabColor, outlinePr, pageSetUpPr.
+    const at = xml.indexOf('</sheetPr', sheetPr.index)
+    if (at === -1) throw new PageSetupError('Worksheet has an unclosed sheetPr element.')
     return `${xml.slice(0, at)}<pageSetUpPr fitToPage="1"/>${xml.slice(at)}`
   }
   const worksheetOpen = /<worksheet\b[^>]*>/.exec(xml)
@@ -216,6 +228,149 @@ function setFrozenPane(xml: string, rows: number, columns: number): string {
   return result.slice(0, at) + pane + result.slice(at)
 }
 
+function withAttr(tag: string, name: string, value: string | null): string {
+  const present = new RegExp(`\\s${name}="[^"]*"`)
+  if (value === null) return tag.replace(present, '')
+  if (present.test(tag)) return tag.replace(present, ` ${name}="${value}"`)
+  return tag.replace(/^<[\w:]+/, (opening) => `${opening} ${name}="${value}"`)
+}
+
+const PANE = /<pane\b[^>]*?(?:\/>|>\s*<\/pane>)/
+const A1_CELL = /^([A-Z]{1,3})([1-9][0-9]{0,6})$/
+const SQREF =
+  /^[A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?(?: [A-Z]{1,3}[1-9][0-9]{0,6}(?::[A-Z]{1,3}[1-9][0-9]{0,6})?)*$/
+
+function cellOf(reference: string): { row: number; column: number } {
+  const match = A1_CELL.exec(reference)
+  if (!match) throw new PageSetupError(`"${reference}" is not a cell reference.`)
+  return { row: Number(match[2]) - 1, column: columnIndex(match[1] ?? '') }
+}
+
+/// The pane of a frozen sheet a cell is in, as `<pane activePane>` names it.
+function frozenPaneOf(cell: { row: number; column: number }, rows: number, columns: number) {
+  const below = rows > 0 && cell.row >= rows
+  const right = columns > 0 && cell.column >= columns
+  return below ? (right ? 'bottomRight' : 'bottomLeft') : right ? 'topRight' : 'topLeft'
+}
+
+/// A frozen sheet scrolls from its pane's own top-left cell; a split that is
+/// not frozen keeps its scroll positions and only gets the selection.
+function setViewPosition(xml: string, state: SheetPageSetupState): string {
+  const { topLeftCell, selection, tabSelected } = state
+  if (topLeftCell === undefined && selection === undefined && tabSelected === undefined) return xml
+  if (selection && !SQREF.test(selection.sqref)) {
+    throw new PageSetupError(`"${selection.sqref}" is not a selection reference.`)
+  }
+  let source = xml
+  if (!/<sheetView\b/.test(source)) {
+    const anchor = /<sheetFormatPr\b|<cols\b|<sheetData\b/.exec(source)
+    if (!anchor) throw new PageSetupError('Worksheet has no sheetData element.')
+    source =
+      source.slice(0, anchor.index) +
+      '<sheetViews><sheetView workbookViewId="0"/></sheetViews>' +
+      source.slice(anchor.index)
+  }
+  const found = /<sheetView\b[^>]*?(\/?)>/.exec(source)
+  if (!found) return xml
+  const selfClosing = found[1] === '/'
+  const innerStart = found.index + found[0].length
+  const close = selfClosing ? innerStart : source.indexOf('</sheetView>', innerStart)
+  if (close < 0) throw new PageSetupError('Worksheet has an unclosed sheetView element.')
+  let open = selfClosing ? `${found[0].slice(0, -2)}>` : found[0]
+  let inner = source.slice(innerStart, close)
+
+  if (tabSelected !== undefined) open = withAttr(open, 'tabSelected', tabSelected ? '1' : null)
+
+  let pane = PANE.exec(inner)?.[0] ?? null
+  const frozen = pane !== null && /\sstate="frozen(?:Split)?"/.test(pane)
+  const split = (name: string): number =>
+    Math.trunc(Number(new RegExp(`\\s${name}="([^"]*)"`).exec(pane ?? '')?.[1] ?? 0)) || 0
+  const frozenRows = frozen ? split('ySplit') : 0
+  const frozenColumns = frozen ? split('xSplit') : 0
+
+  if (topLeftCell !== undefined) {
+    const cell = cellOf(topLeftCell)
+    if (pane !== null && frozen) {
+      const row = Math.max(cell.row, frozenRows)
+      const column = Math.max(cell.column, frozenColumns)
+      pane = withAttr(pane, 'topLeftCell', `${paneColumnLabel(column)}${row + 1}`)
+    } else if (pane === null) {
+      open = withAttr(open, 'topLeftCell', topLeftCell === 'A1' ? null : topLeftCell)
+    }
+  }
+
+  let selectionXml = ''
+  if (selection) {
+    const active = cellOf(selection.activeCell)
+    let paneName: string | null = null
+    if (pane !== null && frozen) {
+      paneName = frozenPaneOf(active, frozenRows, frozenColumns)
+      pane = withAttr(pane, 'activePane', paneName)
+    } else if (pane !== null) {
+      paneName = /\sactivePane="([^"]*)"/.exec(pane)?.[1] ?? 'topLeft'
+    }
+    inner = inner.replace(/<selection\b[^>]*?(?:\/>|>\s*<\/selection>)/g, (element) => {
+      if (paneName === null) return ''
+      return (/\spane="([^"]*)"/.exec(element)?.[1] ?? 'topLeft') === paneName ? '' : element
+    })
+    const atOrigin = selection.activeCell === 'A1' && selection.sqref === 'A1'
+    if (paneName !== null || !atOrigin) {
+      selectionXml =
+        '<selection' +
+        (paneName === null || paneName === 'topLeft' ? '' : ` pane="${paneName}"`) +
+        ` activeCell="${selection.activeCell}" sqref="${selection.sqref}"/>`
+    }
+  }
+
+  inner = pane === null ? selectionXml + inner : inner.replace(PANE, () => pane + selectionXml)
+  const element = inner === '' ? `${open.slice(0, -1)}/>` : `${open}${inner}</sheetView>`
+  const end = selfClosing ? innerStart : close + '</sheetView>'.length
+  return source.slice(0, found.index) + element + source.slice(end)
+}
+
+const VIEW_POSITION_KEYS = new Set(['sheetName', 'topLeftCell', 'selection', 'tabSelected'])
+
+export function isViewPositionOnly(state: SheetPageSetupState): boolean {
+  return Object.keys(state).every((key) => VIEW_POSITION_KEYS.has(key))
+}
+
+/// A chart sheet has no cells to scroll or select: only the open-tab flag applies.
+export function applyOpenTabFlag(sheetXml: string, tabSelected: boolean | undefined): string {
+  const view = /<sheetView\b[^>]*?\/?>/.exec(sheetXml)
+  if (!view || tabSelected === undefined) return sheetXml
+  const element = withAttr(view[0], 'tabSelected', tabSelected ? '1' : null)
+  return sheetXml.slice(0, view.index) + element + sheetXml.slice(view.index + view[0].length)
+}
+
+/// Points the workbook at the tab it opens on. A hidden sheet is never that tab.
+export function applyActiveTab(workbookXml: string, sheetName: string): string {
+  const sheets = parseSheetElements(workbookXml)
+  const index = sheets.findIndex((sheet) => sheet.name === sheetName)
+  if (index < 0 || sheets[index]?.hidden) return workbookXml
+  const view = /<workbookView\b[^>]*?\/?>/.exec(workbookXml)
+  if (view) {
+    const element = withAttr(view[0], 'activeTab', index === 0 ? null : String(index))
+    return (
+      workbookXml.slice(0, view.index) + element + workbookXml.slice(view.index + view[0].length)
+    )
+  }
+  if (index === 0) return workbookXml
+  const anchor = /<sheets\b/.exec(workbookXml)
+  if (!anchor) return workbookXml
+  return (
+    workbookXml.slice(0, anchor.index) +
+    `<bookViews><workbookView activeTab="${index}"/></bookViews>` +
+    workbookXml.slice(anchor.index)
+  )
+}
+
+/// A lone `&` that does not start an Excel code (`&&` literal, section,
+/// field, formatting, font size, font spec, `&[Page]` named code) is written
+/// as `&&`, the way Excel's own dialog does; anything else stays verbatim.
+function escapeStrayAmpersands(text: string): string {
+  return text.replace(/&&|&(?![LCRPNDTFAGBIUSEXYZOHK0-9"[])/gi, '&&')
+}
+
 /// Left/center/right → Excel's `&L..&C..&R..` code string, empty sections
 /// omitted; the caller XML-escapes the result.
 function encodeHeaderFooterSections(parts: HeaderFooterParts): string {
@@ -226,7 +381,7 @@ function encodeHeaderFooterSections(parts: HeaderFooterParts): string {
   ]
   return sections
     .filter(([, text]) => text !== undefined && text !== '')
-    .map(([marker, text]) => marker + (text ?? ''))
+    .map(([marker, text]) => marker + escapeStrayAmpersands(text ?? ''))
     .join('')
 }
 
@@ -342,6 +497,7 @@ export function applyPageSetupState(worksheetXml: string, state: SheetPageSetupS
   if (state.frozenRows !== undefined || state.frozenColumns !== undefined) {
     xml = setFrozenPane(xml, state.frozenRows ?? 0, state.frozenColumns ?? 0)
   }
+  xml = setViewPosition(xml, state)
 
   if (state.showGridlines !== undefined) {
     // showGridLines defaults to true; write "0" to hide, drop the attribute
@@ -365,6 +521,10 @@ export function applyPageSetupState(worksheetXml: string, state: SheetPageSetupS
     // showRowColHeaders defaults to true; write "0" to hide.
     xml = setSheetViewAttr(xml, 'showRowColHeaders', state.showHeadings ? null : '0')
   }
+  if (state.rightToLeft !== undefined) {
+    // rightToLeft defaults to false; drop the attribute to restore it.
+    xml = setSheetViewAttr(xml, 'rightToLeft', state.rightToLeft ? '1' : null)
+  }
 
   const printOptions: Record<string, string | null> = {}
   if (state.printGridlines !== undefined) {
@@ -383,17 +543,25 @@ export function applyPageSetupState(worksheetXml: string, state: SheetPageSetupS
   }
 
   if (state.margins !== undefined) {
-    const preset = MARGIN_PRESETS[state.margins]
+    const margins =
+      typeof state.margins === 'string' ? MARGIN_PRESETS[state.margins] : state.margins
+    const inches = (edge: keyof typeof margins): string => {
+      const value = margins[edge]
+      if (!Number.isFinite(value) || value < 0 || value > MAX_PAGE_MARGIN_INCHES) {
+        throw new PageSetupError(`Invalid ${edge} page margin.`)
+      }
+      return String(value)
+    }
     xml = mergeElementAttrs(
       xml,
       'pageMargins',
       {
-        left: String(preset.left),
-        right: String(preset.right),
-        top: String(preset.top),
-        bottom: String(preset.bottom),
-        header: String(preset.header),
-        footer: String(preset.footer),
+        left: inches('left'),
+        right: inches('right'),
+        top: inches('top'),
+        bottom: inches('bottom'),
+        header: inches('header'),
+        footer: inches('footer'),
       },
       /<pageSetup\b|<headerFooter\b|<rowBreaks\b|<colBreaks\b|<drawing\b|<legacyDrawing\b|<picture\b|<oleObjects\b|<tableParts\b|<extLst\b/,
     )
@@ -455,7 +623,7 @@ export function applyPrintAreas(
         xml,
         '_xlnm.Print_Area',
         sheetIndex,
-        printArea === null ? null : `${quoted}!${toAbsoluteRange(printArea)}`,
+        printArea === null ? null : `${quoted}!${formulaOnGrid(toAbsoluteRange(printArea))}`,
       )
     }
     if (printTitles !== undefined) {
@@ -463,7 +631,7 @@ export function applyPrintAreas(
         xml,
         '_xlnm.Print_Titles',
         sheetIndex,
-        printTitles === null ? null : `${quoted}!${toAbsoluteRowSpan(printTitles)}`,
+        printTitles === null ? null : titleReference(xml, quoted, sheetIndex, printTitles),
       )
     }
   }
@@ -513,13 +681,91 @@ function setSheetScopedName(
   return `${xml.slice(0, at)}<definedNames>${element}</definedNames>${xml.slice(at)}`
 }
 
-/// "1:3" → "$1:$3" (title rows repeated at the top of each page).
-function toAbsoluteRowSpan(rows: string): string {
-  const match = /^\$?(\d{1,7}):\$?(\d{1,7})$/.exec(rows)
-  if (!match || Number(match[1]) > Number(match[2])) {
-    throw new PageSetupError(`Invalid print titles "${rows}".`)
+/// "1:3" → "$1:$3" (title rows), "A:B" → "$A:$B" (title columns), or both
+/// comma-separated. Setting one axis keeps the other axis already stored.
+function titleReference(
+  workbookXml: string,
+  quoted: string,
+  sheetIndex: number,
+  titles: string,
+): string {
+  const incoming = parseTitleSpans(titles)
+  const kept = existingTitleSpans(workbookXml, sheetIndex)
+  const rows = incoming.rows ?? kept.rows
+  const cols = incoming.cols ?? kept.cols
+  const spans: string[] = []
+  if (cols !== undefined) spans.push(`${quoted}!${cols}`)
+  if (rows !== undefined) spans.push(`${quoted}!${rows}`)
+  if (spans.length === 0) throw new PageSetupError(`Invalid print titles "${titles}".`)
+  return spans.join(',')
+}
+
+function parseTitleSpans(titles: string): { rows?: string; cols?: string } {
+  const out: { rows?: string; cols?: string } = {}
+  for (const raw of titles.split(',')) {
+    const span = raw.trim()
+    const rows = /^\$?(\d{1,7}):\$?(\d{1,7})$/.exec(span)
+    if (rows) {
+      if (Number(rows[1]) > Number(rows[2]) || out.rows !== undefined) {
+        throw new PageSetupError(`Invalid print titles "${titles}".`)
+      }
+      out.rows = `$${rows[1]}:$${rows[2]}`
+      continue
+    }
+    const cols = /^\$?([A-Za-z]{1,3}):\$?([A-Za-z]{1,3})$/.exec(span)
+    if (cols) {
+      const first = cols[1]!.toUpperCase()
+      const second = cols[2]!.toUpperCase()
+      let ordered: boolean
+      try {
+        ordered = columnIndex(first) <= columnIndex(second)
+      } catch {
+        ordered = false
+      }
+      if (!ordered || out.cols !== undefined) {
+        throw new PageSetupError(`Invalid print titles "${titles}".`)
+      }
+      out.cols = `$${first}:$${second}`
+      continue
+    }
+    throw new PageSetupError(`Invalid print titles "${titles}".`)
   }
-  return `$${match[1]}:$${match[2]}`
+  return out
+}
+
+function existingTitleSpans(
+  workbookXml: string,
+  sheetIndex: number,
+): { rows?: string; cols?: string } {
+  const pattern = new RegExp(
+    `<definedName[^>]*name="_xlnm\\.Print_Titles"[^>]*localSheetId="${sheetIndex}"[^>]*>([\\s\\S]*?)</definedName>` +
+      `|<definedName[^>]*localSheetId="${sheetIndex}"[^>]*name="_xlnm\\.Print_Titles"[^>]*>([\\s\\S]*?)</definedName>`,
+  )
+  const match = pattern.exec(workbookXml)
+  if (!match) return {}
+  const out: { rows?: string; cols?: string } = {}
+  for (const part of unescapeXml(match[1] ?? match[2] ?? '').split(',')) {
+    const ref = part
+      .slice(part.lastIndexOf('!') + 1)
+      .replace(/\$/g, '')
+      .trim()
+    const rows = /^(\d{1,7}):(\d{1,7})$/.exec(ref)
+    if (rows && Number(rows[1]) <= Number(rows[2]) && out.rows === undefined) {
+      out.rows = `$${rows[1]}:$${rows[2]}`
+      continue
+    }
+    const cols = /^([A-Za-z]{1,3}):([A-Za-z]{1,3})$/.exec(ref)
+    if (cols && out.cols === undefined) {
+      try {
+        if (columnIndex(cols[1]!.toUpperCase()) <= columnIndex(cols[2]!.toUpperCase())) {
+          out.cols = `$${cols[1]!.toUpperCase()}:$${cols[2]!.toUpperCase()}`
+        }
+      } catch {
+        continue
+      }
+    }
+  }
+  return out
 }
 
 /// "A1:C10" → "$A$1:$C$10" (already-absolute refs pass through).
@@ -551,4 +797,12 @@ function escapeXml(value: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
 }

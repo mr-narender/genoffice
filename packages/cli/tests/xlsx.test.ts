@@ -141,6 +141,40 @@ describe('genoffice create --type xlsx / sheet', () => {
     })
   })
 
+  it('keeps CSV dates before 1900 as text and writes 1900-01-01 as serial 1', async () => {
+    const dir = tempDir()
+    const csv = join(dir, 'history.csv')
+    const out = join(dir, 'history.xlsx')
+    writeFileSync(csv, 'date\n1879-03-14\n1899-12-31\n1899-12-31T23:59:59\n1900-01-01\n')
+    const r = await run(['create', '--type', 'xlsx', '--from', csv, '--out', out])
+    expect(r.code).toBe(0)
+    const sheet = await part(out, 'xl/worksheets/sheet1.xml')
+    expect(sheet).toContain('>1879-03-14</t>')
+    expect(sheet).toContain('>1899-12-31</t>')
+    expect(sheet).toContain('>1899-12-31T23:59:59</t>')
+    expect(sheet).toMatch(/<c r="A5" s="\d+"><v>1<\/v><\/c>/)
+  })
+
+  // Excel's 1900 date system counts a phantom 1900-02-29 (serial 60): serials
+  // before 1900-03-01 are days since 1899-12-31, after it days since 1899-12-30
+  describe('isoDateSerial around the phantom 1900-02-29', () => {
+    it('writes pre-March-1900 dates at the serial Excel stores', () => {
+      expect(isoDateSerial('1900-01-01')!.serial).toBe(1)
+      expect(isoDateSerial('1900-01-15')!.serial).toBe(15)
+      expect(isoDateSerial('1900-02-28')!.serial).toBe(59)
+      expect(isoDateSerial('1900-03-01')!.serial).toBe(61)
+    })
+
+    it('keeps the shift consistent for date-times in that window', () => {
+      expect(isoDateSerial('1900-02-28 23:30')!.serial).toBeCloseTo(59.979167, 5)
+      expect(isoDateSerial('1900-03-01 00:00')!.serial).toBe(61)
+    })
+
+    it('rejects the phantom day itself', () => {
+      expect(isoDateSerial('1900-02-29')).toBeUndefined()
+    })
+  })
+
   it.skipIf(!sidecar)(
     'sheet apply writes values, formulas and styles into an existing workbook',
     async () => {
@@ -626,16 +660,23 @@ describe('formula cache policy', () => {
         JSON.stringify([
           [1, 2, 3],
           ['=FILTER(A1:C1,A1:C1>1)', '=1/0', '=SUM(A1:C1)', '="#N/A"'],
+          ['=FOOBAR(A1)'],
         ]),
       )
       const out = join(dir, 't.xlsx')
       const r = await run(['create', '--type', 'xlsx', '--from', table, '--out', out, '--json'])
       expect(r.code).toBe(0)
-      expect(r.json().warnings[0].message).toContain('A2')
+      // the engine evaluates FILTER: blocked by its occupied neighbours, the
+      // anchor caches the typed error instead of an uncached #NAME?, so the
+      // only warning is about the genuinely unknown function
+      const warnings = r.json().warnings ?? []
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0].message).toContain('A3')
       const sheet = await part(out, 'xl/worksheets/sheet1.xml')
       expect(sheet).toMatch(
         /<c r="A2"[^>]*\bcm="1"[^>]*><f t="array" ref="A2">_xlfn\._xlws\.FILTER\(/,
       )
+      expect(sheet).toMatch(/<c r="A2"[^>]*\bt="e"[^>]*>.*?<v>#SPILL!<\/v>/)
       expect(sheet).not.toContain('#NAME?')
       expect(sheet).toMatch(/<c r="B2"[^>]*\bt="e"[^>]*>.*?<v>#DIV\/0!<\/v>/)
       // text that spells an error is still text

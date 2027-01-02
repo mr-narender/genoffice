@@ -8,12 +8,13 @@ function textWsp(opts: {
   cx: number
   cy: number
   text: string
+  offX?: number
   offY?: number
   autoFit?: boolean
 }): string {
   return (
     `<wps:wsp ${WPS_NS}><wps:cNvSpPr txBox="1"/><wps:spPr>` +
-    `<a:xfrm><a:off x="0" y="${opts.offY ?? 0}"/><a:ext cx="${opts.cx}" cy="${opts.cy}"/></a:xfrm>` +
+    `<a:xfrm><a:off x="${opts.offX ?? 0}" y="${opts.offY ?? 0}"/><a:ext cx="${opts.cx}" cy="${opts.cy}"/></a:xfrm>` +
     `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/>` +
     `</wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>${opts.text}</w:t></w:r></w:p></w:txbxContent></wps:txbx>` +
     `<wps:bodyPr>${opts.autoFit ? '<a:spAutoFit/>' : ''}</wps:bodyPr></wps:wsp>`
@@ -29,12 +30,17 @@ function drawing(opts: {
   wrap: string
   relH?: string
   relV?: string
+  alignH?: string
   inner?: string
 }): string {
   return (
     `<w:drawing><wp:anchor behindDoc="0" simplePos="0" locked="0" layoutInCell="1" allowOverlap="1">` +
     `<wp:simplePos x="0" y="0"/>` +
-    `<wp:positionH relativeFrom="${opts.relH ?? 'column'}"><wp:posOffset>${opts.offXEmu}</wp:posOffset></wp:positionH>` +
+    `<wp:positionH relativeFrom="${opts.relH ?? 'column'}">` +
+    (opts.alignH
+      ? `<wp:align>${opts.alignH}</wp:align>`
+      : `<wp:posOffset>${opts.offXEmu}</wp:posOffset>`) +
+    `</wp:positionH>` +
     `<wp:positionV relativeFrom="${opts.relV ?? 'paragraph'}"><wp:posOffset>${opts.offYEmu}</wp:posOffset></wp:positionV>` +
     `<wp:extent cx="${opts.cx}" cy="${opts.cy}"/>${opts.wrap}` +
     `<wp:docPr id="1" name="Box"/>` +
@@ -147,7 +153,10 @@ describe('wrapTopAndBottom band reservation', () => {
     expect(box.bandBottomPx).toBe(40)
   })
 
-  it('leaves page-relative topAndBottom anchors on their previous path', async () => {
+  // IeumOffice divergence (genoffice#2331): the box floats at its page
+  // position; a 1in page offset is the body top under 1in margins, so the band
+  // starts at the anchor and following text resumes below the box
+  it('floats a page-relative topAndBottom box and bands it from the body top', async () => {
     const para =
       `<w:p><w:r>` +
       drawing({
@@ -156,6 +165,29 @@ describe('wrapTopAndBottom band reservation', () => {
         cx: 1905000,
         cy: 476250,
         text: 'pagebox',
+        wrap: '<wp:wrapTopAndBottom/>',
+        relV: 'page',
+      }) +
+      `</w:r></w:p>`
+    const doc = await parseDocx(await buildDocx({ bodyXml: para }))
+    const [box] = doc.blocks[0].textboxes!
+    expect(box.floating).toBe(true)
+    expect(box.offsetYEmu).toBe(0)
+    expect(box.pageRelV).toBe(true)
+    expect(box.bandTopPx).toBe(0)
+    expect(box.bandBottomPx).toBe(50)
+  })
+
+  // no exact band at an unknown anchor: floating would lay text over the box
+  it('keeps a narrow page-relative topAndBottom box low on the page in the flow', async () => {
+    const para =
+      `<w:p><w:r>` +
+      drawing({
+        offXEmu: 0,
+        offYEmu: 914400 * 8,
+        cx: 1905000,
+        cy: 476250,
+        text: 'low',
         wrap: '<wp:wrapTopAndBottom/>',
         relV: 'page',
       }) +
@@ -337,6 +369,89 @@ describe('wrapTopAndBottom band reservation', () => {
     const doc = await parseDocx(await buildDocx({ bodyXml: para }))
     const [box] = doc.blocks[0].textboxes!
     expect(box.bandOverflow).toBe(true)
+  })
+
+  const pairGroup = (cx: number, cy: number): string =>
+    `<wpg:wgp xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup">` +
+    `<wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/>` +
+    `<a:chOff x="0" y="0"/><a:chExt cx="${cx}" cy="${cy}"/></a:xfrm></wpg:grpSpPr>` +
+    textWsp({ cx: cx / 2, cy, text: 'left table' }) +
+    textWsp({ cx: cx / 2, cy: cy - 9525, text: 'right table', offX: cx / 2 }) +
+    `</wpg:wgp>`
+
+  it('bands the shapes of a wrapSquare group whose extent covers the column', async () => {
+    // 6096000 EMU on a 5731510 EMU column, centred: 19 px past either margin
+    const para =
+      `<w:p><w:r>` +
+      drawing({
+        offXEmu: 0,
+        offYEmu: 1428750, // 150 px
+        cx: 6096000,
+        cy: 1343025, // 141 px
+        text: '',
+        wrap: '<wp:wrapSquare wrapText="bothSides"/>',
+        relH: 'margin',
+        alignH: 'center',
+        inner: pairGroup(6096000, 1343025),
+      }) +
+      `<w:t>anchor text</w:t></w:r></w:p>`
+    const doc = await parseDocx(await buildDocx({ bodyXml: para }))
+    const [left, right] = doc.blocks[0].textboxes!
+    for (const box of [left, right]) {
+      expect(box.floating).toBe(true)
+      expect(box.bandTopPx).toBe(150)
+      expect(box.bandOverflow).toBe(true)
+    }
+    expect(left.bandBottomPx).toBe(291)
+    expect(right.bandBottomPx).toBe(290)
+    expect(left.offsetXEmu).toBe(-182245)
+    expect(right.offsetXEmu).toBe(-182245 + 3048000)
+  })
+
+  it('leaves a narrow wrapSquare group to the side-wrap route', async () => {
+    const para =
+      `<w:p><w:r>` +
+      drawing({
+        offXEmu: 0,
+        offYEmu: 190500,
+        cx: 2857500,
+        cy: 952500,
+        text: '',
+        wrap: '<wp:wrapSquare wrapText="bothSides"/>',
+        inner: pairGroup(2857500, 952500),
+      }) +
+      `</w:r></w:p>`
+    const doc = await parseDocx(await buildDocx({ bodyXml: para }))
+    const boxes = doc.blocks[0].textboxes!
+    expect(boxes).toHaveLength(2)
+    for (const box of boxes) {
+      expect(box.floating).toBe(true)
+      expect(box.wrapSides).toBe(true)
+      expect(box.bandBottomPx).toBeUndefined()
+    }
+  })
+
+  it('measures a group in a side margin from where that margin puts it', async () => {
+    // column-wide group starting 60000 EMU into the left margin strip: most
+    // of the right half of the column stays free
+    const para =
+      `<w:p><w:r>` +
+      drawing({
+        offXEmu: 60000,
+        offYEmu: 190500,
+        cx: 5731510,
+        cy: 952500,
+        text: '',
+        wrap: '<wp:wrapSquare wrapText="bothSides"/>',
+        relH: 'leftMargin',
+        inner: pairGroup(5731510, 952500),
+      }) +
+      `</w:r></w:p>`
+    const doc = await parseDocx(await buildDocx({ bodyXml: para }))
+    for (const box of doc.blocks[0].textboxes!) {
+      expect(box.bandBottomPx).toBeUndefined()
+      expect(box.bandOverflow).toBeUndefined()
+    }
   })
 
   it('keeps a lone narrow wrapSquare box on the flow path', async () => {

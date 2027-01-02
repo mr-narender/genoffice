@@ -12,7 +12,8 @@ export interface RelInfo {
 
 /** hex color value tolerance: Word/LO accept a leading '#' (tdf#57589) */
 export function stripHash(v: string): string {
-  return v.startsWith('#') ? v.slice(1) : v
+  const t = (v ?? '').trim()
+  return t.startsWith('#') ? t.slice(1) : t
 }
 
 /** Word reads a fractional w:line (Google Docs exports) and truncates it; garbage stays NaN */
@@ -74,10 +75,12 @@ export function onOffTagIn(xml: string, name: string): boolean | undefined {
   return !['0', 'false', 'none', 'off'].includes(raw.toLowerCase())
 }
 
+const HYPHEN_CHARS = { noBreakHyphen: '\u2011', softHyphen: '\u00ad' } as const
+
 export function plainText(xml: string): string {
   const texts: string[] = []
   // a space at cell boundaries keeps table text from gluing together
-  const re = /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<\/w:tc>/g
+  const re = /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(noBreakHyphen|softHyphen)\s*\/>|<\/w:tc>/g
   let m: RegExpExecArray | null
   let pendingGap = false
   while ((m = re.exec(xml)) !== null) {
@@ -89,7 +92,65 @@ export function plainText(xml: string): string {
       texts.push(' ')
       pendingGap = false
     }
-    texts.push(m[1])
+    texts.push(m[1] ?? HYPHEN_CHARS[m[2] as keyof typeof HYPHEN_CHARS])
+  }
+  return decodeEntities(texts.join(''))
+}
+
+/**
+ * Like `plainText`, but for display previews only (passthrough block
+ * previews, outline listings, block search text): it also keeps the
+ * characters Word actually shows for `<w:tab/>`/`<w:ptab/>` (tab) and
+ * `<w:br/>`/`<w:cr/>` (newline, except a page/column break, which is layout
+ * only). Hyphens stay as in `plainText` (U+2011 / U+00AD).
+ *
+ * This is a separate function rather than a change to `plainText` itself,
+ * because `plainText` also backs structural, non-preview computations whose
+ * own correctness depends on it staying exactly as narrow as it has always
+ * been: the flattened `headerText`/`footerText` string, an inline content
+ * control's reported inner text, an inline picture's leading-whitespace
+ * measurement, and several `.trim() === ''`/`!== ''` visibility checks where
+ * a stray tab with no real text would flip "empty" to "non-empty".
+ */
+export function previewText(xml: string): string {
+  const texts: string[] = []
+  // tab-stop *definitions* (w:tabs) and tracked-deletion content (w:del,
+  // which can itself hold a deleted <w:tab/>/<w:br/>/...) must not become
+  // characters here, same as plainText already keeps w:delText out by only
+  // ever matching w:t
+  const source = xml
+    .replace(/<w:tabs\b[^>]*>[\s\S]*?<\/w:tabs>/gi, '')
+    .replace(/<w:del\b[^>]*>[\s\S]*?<\/w:del>/gi, '')
+  const re =
+    /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(noBreakHyphen|softHyphen)\s*\/>|<\/w:tc>|<w:ptab\b[^>]*\/?>|<w:tab\b[^>]*\/?>|<w:br\b[^>]*\/?>|<w:cr\b[^>]*\/?>/g
+  let m: RegExpExecArray | null
+  let pendingGap = false
+  const flushGap = () => {
+    if (pendingGap) {
+      texts.push(' ')
+      pendingGap = false
+    }
+  }
+  while ((m = re.exec(source)) !== null) {
+    if (m[0] === '</w:tc>') {
+      pendingGap = texts.length > 0
+      continue
+    }
+    if (/^<w:br\b/i.test(m[0]) && /w:type="(?:page|column)"/i.test(m[0])) {
+      continue
+    }
+    if (/^<w:(?:tab|ptab)\b/i.test(m[0])) {
+      flushGap()
+      texts.push('\t')
+      continue
+    }
+    if (/^<w:(?:br|cr)\b/i.test(m[0])) {
+      flushGap()
+      texts.push('\n')
+      continue
+    }
+    flushGap()
+    texts.push(m[1] ?? HYPHEN_CHARS[m[2] as keyof typeof HYPHEN_CHARS])
   }
   return decodeEntities(texts.join(''))
 }
@@ -97,7 +158,7 @@ export function plainText(xml: string): string {
 /** Visible OMML leaf tokens; editing these preserves the surrounding formula tree. */
 export function mathTokens(xml: string): string[] {
   const tokens: string[] = []
-  const re = /<m:t(?:\s[^>]*)?>([\s\S]*?)<\/m:t>/g
+  const re = /<m:t(?![^>]*\/>)(?:\s[^>]*)?>([\s\S]*?)<\/m:t>/g
   let m: RegExpExecArray | null
   while ((m = re.exec(xml)) !== null) tokens.push(decodeEntities(m[1]))
   return tokens

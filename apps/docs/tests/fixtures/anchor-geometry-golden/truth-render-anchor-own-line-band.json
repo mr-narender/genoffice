@@ -1,0 +1,16 @@
+{
+  "source": "packages/docx-engine/tests/fixtures/truths/render-anchor-own-line-band/probe.docx",
+  "editor": [
+    "368515f91e1710ff",
+    "ccdd000d7f5cfbe6",
+    "383691e0ba878394",
+    "e4e770e1ec3c918b",
+    "a522cf2e5a37f163",
+    "85bb4bafeeb473cf",
+    "8543ad33952388b0",
+    "03d527a468348ea7",
+    "c3cc4bb6225af63f"
+  ],
+  "nested": [],
+  "hf": []
+}

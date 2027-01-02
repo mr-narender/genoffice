@@ -2,10 +2,12 @@
  * Find/replace floating panel (⌘F) — modeled on PowerPoint "Home → Find/Replace".
  * Find works on render-tree text (element-granularity hits, page jump + select); replace goes
  * through the main-process model layer (in-run matching, byte-faithful patches), and on success
- * the whole RenderSlide set refreshes.
+ * changed slides refresh.
  */
-import React, { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { fieldLabel } from '@genoffice/ui'
 import { useI18n } from '../i18n/locale'
+import type { SlideUpdate } from '../../shared/ipc'
 import type {
   GroupRenderNode,
   RenderNode,
@@ -28,15 +30,22 @@ function layoutText(text?: RenderTextLayout): string {
   text.lines.forEach((l, i) => {
     if (i > 0 && l.paraStart !== false) out += '\n'
     out += l.runs
-      .filter((r) => !r.isBullet)
-      .map((r) => r.text)
+      // an equation is not text to find: a break in the line, as replace sees it
+      .map((r) => (r.isBullet ? '' : r.equation ? '\n' : r.text))
       .join('')
     if (l.trailingSpace) out += l.trailingText ?? ' '
   })
   return out
 }
 
-/** Searchable text aggregated from a node (including group children/table cells). */
+/**
+ * Searchable text aggregated from a node (including group children/table cells).
+ *
+ * Deliberately the **raw** view, unlike the model's read path: a span withheld
+ * from a model is the reader's own text, and their find-and-replace has to
+ * reach it. This is the reader acting as the owner, not the model being handed
+ * something it was not shown.
+ */
 function nodeText(n: RenderNode): string {
   if (n.type === 'text' || n.type === 'shape') return layoutText((n as ShapeRenderNode).text)
   if (n.type === 'table')
@@ -79,7 +88,7 @@ export function FindReplaceDialog({
 }: {
   slides: RenderSlide[]
   onNavigate: (slideIndex: number, sourceId: string) => void
-  onReplaced: (slides: RenderSlide[]) => void
+  onReplaced: (update: SlideUpdate) => void
   onClose: () => void
 }) {
   const { t } = useI18n()
@@ -89,6 +98,7 @@ export function FindReplaceDialog({
   const [cursor, setCursor] = useState(-1)
   const [status, setStatus] = useState('')
   const findRef = useRef<HTMLInputElement>(null)
+  const titleId = useId()
 
   useEffect(() => findRef.current?.focus(), [])
 
@@ -121,78 +131,100 @@ export function FindReplaceDialog({
       matchCase,
       ...(all ? {} : { firstOnly: true, slideIndex: cur!.slideIndex, elementId: cur!.sourceId }),
     })
-    if (!r || !r.count || !r.slides) {
+    if (!r || !r.count || !r.update) {
       setStatus(t('paneFrNotFound'))
       return
     }
-    onReplaced(r.slides)
+    onReplaced(r.update)
     setStatus(t('paneFrReplaced', { n: String(r.count) }))
     if (!all) setCursor(cursor - 1) // The current item is consumed; the next findNext lands on the following one
   }
 
+  // no backdrop and no focus trap: the slide stays editable beside it
   return (
-    <div className="find-panel" onKeyDown={(e) => e.key === 'Escape' && onClose()}>
-      <div className="find-panel-head">
-        <span>{t('paneFrTitle')}</span>
-        <button
-          className="find-panel-close"
-          onClick={onClose}
-          data-tip="Esc"
-          aria-label={t('paneCsdClose')}
-        >
-          ×
-        </button>
+    <div
+      className="modal dlg dialog-floating find-panel"
+      role="dialog"
+      aria-labelledby={titleId}
+      onKeyDown={(e) => e.key === 'Escape' && onClose()}
+    >
+      <h2 id={titleId}>{t('paneFrTitle')}</h2>
+      <button
+        type="button"
+        className="find-panel-close"
+        onClick={onClose}
+        data-tip="Esc"
+        aria-label={t('paneCsdClose')}
+      >
+        ×
+      </button>
+      <div
+        className="dlg-body"
+        onKeyDown={(e) => {
+          if (
+            e.key === 'Enter' &&
+            !e.nativeEvent.isComposing &&
+            e.target instanceof HTMLInputElement
+          )
+            findNext()
+        }}
+      >
+        <div className="dlg-panel">
+          <section className="dlg-group">
+            <div className="dlg-grid">
+              <label className="dlg-field">
+                <span className="dlg-label">{fieldLabel(t('paneFrFind'))}</span>
+                <input
+                  ref={findRef}
+                  type="text"
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value)
+                    setCursor(-1)
+                    setStatus('')
+                  }}
+                />
+              </label>
+              <div className="find-panel-opts">
+                <label className="dlg-check">
+                  <input
+                    type="checkbox"
+                    checked={matchCase}
+                    onChange={(e) => setMatchCase(e.target.checked)}
+                  />
+                  {t('paneFrMatchCase')}
+                </label>
+                <span className="find-panel-status">
+                  {status ||
+                    (query
+                      ? t('paneFrMatchPos', {
+                          i: String(Math.max(cursor + 1, 0)),
+                          n: String(matches.length),
+                        })
+                      : '')}
+                </span>
+              </div>
+              <label className="dlg-field">
+                <span className="dlg-label">{fieldLabel(t('paneFrReplaceWith'))}</span>
+                <input
+                  type="text"
+                  value={replaceText}
+                  onChange={(e) => setReplaceText(e.target.value)}
+                />
+              </label>
+            </div>
+          </section>
+        </div>
       </div>
-      <div className="find-panel-row">
-        <input
-          ref={findRef}
-          placeholder={t('paneFrFind')}
-          aria-label={t('paneFrFind')}
-          value={query}
-          onChange={(e) => {
-            setQuery(e.target.value)
-            setCursor(-1)
-            setStatus('')
-          }}
-          onKeyDown={(e) => e.key === 'Enter' && findNext()}
-        />
-      </div>
-      <div className="find-panel-row">
-        <input
-          placeholder={t('paneFrReplaceWith')}
-          aria-label={t('paneFrReplaceWith')}
-          value={replaceText}
-          onChange={(e) => setReplaceText(e.target.value)}
-        />
-      </div>
-      <div className="find-panel-row find-panel-opts">
-        <label>
-          <input
-            type="checkbox"
-            checked={matchCase}
-            onChange={(e) => setMatchCase(e.target.checked)}
-          />
-          {t('paneFrMatchCase')}
-        </label>
-        <span className="find-panel-status">
-          {status ||
-            (query
-              ? t('paneFrMatchPos', {
-                  i: String(Math.max(cursor + 1, 0)),
-                  n: String(matches.length),
-                })
-              : '')}
-        </span>
-      </div>
-      <div className="find-panel-row find-panel-actions">
-        <button onClick={findNext} disabled={!query}>
-          {t('paneFrFindNext')}
-        </button>
+      <div className="modal-actions">
         <button onClick={() => void doReplace(false)} disabled={!query}>
           {t('paneFrReplace')}
         </button>
         <button onClick={() => void doReplace(true)} disabled={!query || !total}>
           {t('paneFrReplaceAll')}
+        </button>
+        <button className="primary" onClick={findNext} disabled={!query}>
+          {t('paneFrFindNext')}
         </button>
       </div>
     </div>

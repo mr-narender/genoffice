@@ -8,6 +8,12 @@ describe('mapDocFont', () => {
     expect(f.weight).toBe(700)
   })
 
+  it('names the face for the font menu: family words split, style kept whole', () => {
+    expect(mapDocFont('NDEECS+Inter-SemiBold').name).toBe('Inter SemiBold')
+    expect(mapDocFont('TimesNewRomanPSMT').name).toBe('Times New Roman PSMT')
+    expect(mapDocFont('ArialMT').name).toBe('Arial MT')
+  })
+
   it('classifies CJK serif names onto local serif faces', () => {
     for (const name of ['NotoSerifCJKsc-Regular', 'SourceHanSerifCN-Heavy', 'SimSun', 'STSong']) {
       expect(mapDocFont(name).css).toContain('Songti SC')
@@ -45,6 +51,15 @@ describe('mapDocFont', () => {
     const f = mapDocFont('ABCDEF+SourceHanSerifCN-Bold')
     expect(f.css).toContain('"Source Han Serif CN"')
     expect(f.css).not.toMatch(/"[^"]*Bold[^"]*"/)
+  })
+
+  it('does not read sc/tc/gb out of ITC/RGB-classified names', () => {
+    for (const name of ['ZapfinoITC', 'BookmanITC', 'GaramondITC', 'ColorRGB']) {
+      expect(mapDocFont(name).css).not.toMatch(/PingFang|Songti|SimHei|YaHei|Kaiti|FangSong/)
+      expect(mapDocFont(name).css).toMatch(/serif/)
+    }
+    expect(mapDocFont('Noto Sans SC').css).toContain('PingFang SC')
+    expect(mapDocFont('HiraginoSansGB').css).toContain('PingFang SC')
   })
 
   it('unknown names still yield a usable stack', () => {

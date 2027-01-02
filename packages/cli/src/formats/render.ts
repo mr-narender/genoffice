@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, extname, isAbsolute, join, resolve } from 'node:path'
 import { assertAllowed, readInput, type PathContext } from '../fs'
 import { CliError, EXIT } from '../result'
 import { exportViaApp } from './app-export'
-import { rasterizePdf } from './slide-spec'
+import { forEachRasterizedPage } from './slide-spec'
 
 /** Documents the app can print to PDF, plus PDF itself (rasterized directly). */
 export const RENDERABLE = [
@@ -19,6 +19,8 @@ export const RENDERABLE = [
   'markdown',
   'html',
   'htm',
+  'board',
+  'whiteboard',
 ]
 
 export interface RenderOptions {
@@ -47,9 +49,9 @@ export function parseScale(raw: string | undefined): number {
   return scale
 }
 
-export function outputDirectory(spec: string | undefined, ctx: PathContext): string {
+export function outputDirectory(spec: string | undefined, ctx: PathContext, flag = 'out'): string {
   if (!spec)
-    throw new CliError(EXIT.usage, 'missing --out <directory>', undefined, {
+    throw new CliError(EXIT.usage, `missing --${flag} <directory>`, undefined, {
       reason: 'missing_argument',
     })
   const dir = isAbsolute(spec) ? spec : resolve(ctx.cwd, spec)
@@ -78,14 +80,34 @@ export async function renderToPngs(
   const tmpPdf = ext === 'pdf' ? null : join(tmpdir(), `genoffice-render-${randomUUID()}.pdf`)
   try {
     if (tmpPdf) await exportViaApp(path, 'pdf', tmpPdf, { env: ctx.env, log: opts.log })
-    const pages = await rasterizePdf(readInput(tmpPdf ?? path), opts.scale, opts.only, opts.range)
-    mkdirSync(opts.outDir, { recursive: true })
     const stem = basename(path, extname(path))
-    return pages.map((p) => {
-      const out = join(opts.outDir, `${stem}-${String(p.index + 1).padStart(2, '0')}.png`)
-      writeFileSync(out, p.png)
-      return { page: p.index, path: out, width: p.width, height: p.height }
-    })
+    const files: RenderedFile[] = []
+    // each page is written as soon as it is rendered, so only one PNG is held
+    // at a time (genoffice#2788). Pages land under a partial name and take
+    // their own once every page is done: a failed run leaves the folder's
+    // earlier files as they were
+    const run = randomUUID()
+    const partial = (f: RenderedFile) => `${f.path}.${run}.part`
+    try {
+      await forEachRasterizedPage(
+        readInput(tmpPdf ?? path),
+        opts.scale,
+        (p) => {
+          if (files.length === 0) mkdirSync(opts.outDir, { recursive: true })
+          const out = join(opts.outDir, `${stem}-${String(p.index + 1).padStart(2, '0')}.png`)
+          const file = { page: p.index, path: out, width: p.width, height: p.height }
+          writeFileSync(partial(file), p.png)
+          files.push(file)
+        },
+        opts.only,
+        opts.range,
+      )
+    } catch (err) {
+      for (const f of files) rmSync(partial(f), { force: true })
+      throw err
+    }
+    for (const f of files) renameSync(partial(f), f.path)
+    return files
   } finally {
     if (tmpPdf) rmSync(tmpPdf, { force: true })
   }

@@ -4,6 +4,7 @@ import { AllSelection, TextSelection, type Selection } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
 import { CellSelection } from '@tiptap/pm/tables'
 import { getActiveSubEditor } from './active-editor'
+import { dragAutoscroll, type DragAutoscroll } from './drag-autoscroll'
 
 /**
  * Word's selection bar: the left page margin beside the text column. A click
@@ -153,7 +154,13 @@ function select(view: EditorView, sel: Selection): void {
 export function installSelectionBar(editor: Editor): () => void {
   const view = editor.view
   const dom = view.dom as HTMLElement
-  let drag: { band: Band; unit: Unit; anchor: Range } | null = null
+  let drag: {
+    band: Band
+    unit: Unit
+    anchor: Range
+    scroll: DragAutoscroll | null
+    clientY: number
+  } | null = null
 
   const enabled = () => !getActiveSubEditor() && !dom.closest('.page-wrap.hf-editing')
 
@@ -193,28 +200,42 @@ export function installSelectionBar(editor: Editor): () => void {
       view,
       (unit === 'line' && rowSelectionFor(view, range)) || between(view, range.from, range.to),
     )
-    drag = { band, unit, anchor: range }
+    // In the Multiple Pages grid the other slots are display-only clones.
+    const pane = dom.closest('.doc-zoom.multipage')
+      ? null
+      : dom.closest<HTMLElement>('.editor-scroll')
+    // Preventing native selection also disables its autoscroll.
+    const scroll = pane && dragAutoscroll(pane, updateDrag)
+    drag = { band, unit, anchor: range, scroll, clientY: e.clientY }
     window.addEventListener('mousemove', onDragMove, true)
     window.addEventListener('mouseup', onDragEnd, true)
+    window.addEventListener('blur', onDragEnd)
   }
 
-  const onDragMove = (e: MouseEvent) => {
+  const updateDrag = () => {
     if (!drag) return
+    const { anchor, clientY } = drag
     const root = bandOf(dom) ?? drag.band
-    const y = Math.min(Math.max(e.clientY, root.top), root.bottom)
+    const y = Math.min(Math.max(clientY, root.top), root.bottom)
     const cur = unitRangeAt(view, bandAt(view, root, y), y, drag.unit)
     if (!cur) return
-    const { anchor } = drag
     const sel =
       cur.from >= anchor.from
         ? between(view, anchor.from, Math.max(cur.to, anchor.to))
         : between(view, anchor.to, cur.from)
     if (!sel.eq(view.state.selection)) view.dispatch(view.state.tr.setSelection(sel))
   }
+  const onDragMove = (e: MouseEvent) => {
+    if (!drag || !(e.buttons & 1)) return onDragEnd()
+    drag.clientY = drag.scroll ? drag.scroll.track(e.clientY) : e.clientY
+    updateDrag()
+  }
   const onDragEnd = () => {
+    drag?.scroll?.stop()
     drag = null
     window.removeEventListener('mousemove', onDragMove, true)
     window.removeEventListener('mouseup', onDragEnd, true)
+    window.removeEventListener('blur', onDragEnd)
   }
 
   dom.addEventListener('mousedown', onDown, true)

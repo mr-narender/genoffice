@@ -6,6 +6,7 @@ export const de = {
   aiEmptyBuildBody:
     'Beschreibe die gewünschte Tabelle, Daten oder Diagramme — die KI erstellt sie direkt.',
   aiGskLoginBtn: 'Bei Genspark anmelden',
+  aiGskLoginOk: 'Bei Genspark angemeldet',
   aiUndelivered: 'Nicht gesendet',
   aiRetry: 'Erneut versuchen',
   aiOpenAssistant: 'KI-Assistenten öffnen',
@@ -20,17 +21,29 @@ export const de = {
   aiSetUp: 'KI einrichten',
   aiNewChat: 'Neue Unterhaltung',
   aiCollapsePanel: 'KI-Bereich einklappen',
-  aiHistorySep: '—— Frühere Unterhaltung ——',
+  aiHistorySep: 'Frühere Unterhaltung',
   aiEmptyTitle: 'KI zu dieser Arbeitsmappe befragen',
   aiEmptyBodyLine1: 'Beschreiben Sie eine Änderung oder stellen Sie eine Frage zu den Daten.',
+  aiStarterBudget: 'Ein Monatsbudget erstellen',
+  aiStarterTracker: 'Eine Projektübersicht erstellen',
+  aiStarterSalesReport: 'Einen Umsatzbericht mit Diagramm erstellen',
+  aiStarterSummarizeLabel: 'Dieses Blatt zusammenfassen',
+  aiStarterSummarizePrompt:
+    'Lies die Daten des aktiven Blatts und fasse zusammen, was sie enthalten.',
+  aiStarterTotalsLabel: 'Ergebniszeile hinzufügen',
+  aiStarterTotalsPrompt:
+    'Füge unter den vorhandenen Daten eine Summenzeile hinzu und verwende SUM-Formeln für jede numerische Spalte.',
+  aiStarterFormulasLabel: 'Formeln prüfen',
+  aiStarterFormulasPrompt:
+    'Lies die Formeln des aktiven Blatts und weise auf alles hin, was fehlerhaft oder fragil aussieht.',
   aiThinkingAria: 'Denkt nach',
   aiThinking: 'Denkt nach…',
   aiWorkedSteps: 'Erledigt · {n} Schritte',
   aiGroupWorking: 'In Arbeit…',
   aiWorking: 'Wird ausgeführt…',
-  aiAutoApplied: '{count} Änderungen angewendet',
-  aiUndoTitle: 'Diese KI-Änderung rückgängig machen (entspricht ⌘Z)',
-  aiUndo: 'Rückgängig',
+  aiRollback: 'Zurücksetzen',
+  aiRolledBack: 'Änderungen zurückgesetzt',
+  aiRollbackUndo: 'Erneut anwenden',
   aiPreviewAria: 'Änderungsvorschau',
   aiProposedChanges: 'Vorgeschlagene Änderungen',
   aiChangeStructure: 'Struktur',
@@ -63,6 +76,8 @@ export const de = {
   aiUnknownError: 'Unbekannter Fehler',
   aiTimeoutError:
     'Zeitüberschreitung der KI-Anfrage: keine Antwort vom Netzwerk, der Vorgang wurde abgebrochen. Prüfe deine Verbindung und versuche es erneut',
+  aiRegionError:
+    'Der Anbieter dieses Modells bedient Ihre aktuelle Region nicht — wählen Sie ein anderes Modell oder wechseln Sie das Netzwerk',
   aiOverloadedError: 'Der KI-Dienst ist derzeit überlastet — bitte gleich erneut versuchen',
   aiNetworkError:
     'Netzwerkproblem: Der KI-Dienst ist nicht erreichbar. Prüfe deine Verbindung und versuche es erneut',

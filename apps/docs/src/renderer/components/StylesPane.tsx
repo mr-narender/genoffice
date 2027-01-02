@@ -1,104 +1,86 @@
-import { useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react'
 import type { Editor } from '@tiptap/core'
-import {
-  pendingHeadingLevel,
-  type DocDefaults,
-  type StyleInfo,
-  type StyleUpsert,
-} from '@genoffice/docx-engine'
+import type { DocDefaults, StyleInfo, StyleUpsert } from '@genoffice/docx-engine'
 import { useI18n } from '../i18n/locale'
 import {
   activeStyleKey,
   allStyleEntries,
+  collectAllUsedStyleIds,
   collectUsedStyleIds,
-  defaultParagraphStyleId,
-  quickStyleEntries,
+  offeredQuickStyles,
   styleKeyOf,
   styleLabel,
   stylePreviewCss,
   type StyleMap,
 } from '../style-gallery'
-import { IconClose } from './icons'
+import { directFormatting } from '../editor/direct-format'
+import { PaneDropdown, PaneHead } from './format-pane-parts'
 import type { RibbonFormatState } from './ribbon-format-state'
-import { activeParaAttrs, applyGalleryStyle, applyParagraphStyleId } from './ribbon-tabs'
-import { StyleDialog, formValuesOf, upsertFromForm, type StyleFormValues } from './StyleDialog'
+import { clearAllFormatting } from './ribbon-tabs'
+import { StyleGuides, guideColour, styleGuideNumbers } from './StyleGuides'
+import { useStyleMenu } from './style-menu'
 
-type Show = 'recommended' | 'all'
+type Show = 'recommended' | 'all' | 'inUse'
 
-const FORMAT_FIELDS = new Set<keyof StyleFormValues>([
-  'font',
-  'sizePt',
-  'bold',
-  'italic',
-  'color',
-  'align',
-  'spaceBeforePt',
-  'spaceAfterPt',
-  'lineSpacing',
-])
+/**
+ * Word for Mac's Styles pane: body text at the pane's 13px, a heading only a
+ * step or two larger (Heading 1 at 16pt reads ~16px), never past 17px.
+ */
+const panePx = (pt: number) => Math.min(17, Math.max(12, Math.round(13 + (pt - 11) * 0.6)))
 
-/** what the selection looks like (direct formatting over its styles), as dialog values */
-function selectionFormValues(
-  editor: Editor,
-  fs: RibbonFormatState,
-  styles: StyleMap,
-  type: StyleFormValues['type'],
-): StyleFormValues {
-  const para = activeParaAttrs(fs.sub ?? editor)
-  const paraStyle = styles.get(
-    typeof para.styleId === 'string' ? para.styleId : (defaultParagraphStyleId(styles) ?? ''),
-  )
-  const charStyle = fs.charStyleId ? styles.get(fs.charStyleId) : undefined
-  const pd = paraStyle?.display ?? {}
-  const cd = charStyle?.display ?? {}
-  const twips = (v: unknown, fallback: number | undefined): number | null => {
-    const n = typeof v === 'number' ? v : fallback
-    return n === undefined ? null : Math.round((n / 20) * 10) / 10
-  }
-  const color = fs.textColor ?? cd.color ?? pd.color
-  const direct = para.align
-  const align =
-    (direct === 'left' || direct === 'center' || direct === 'right' || direct === 'justify'
-      ? direct
-      : pd.align) ?? null
-  return {
-    name: '',
-    type,
-    basedOn: type === 'paragraph' ? (paraStyle?.styleId ?? null) : null,
-    font: fs.fontLatin ?? '',
-    sizePt: fs.fontSizePt,
-    bold: fs.bold || !!(cd.bold ?? pd.bold),
-    italic: fs.italic || !!(cd.italic ?? pd.italic),
-    color: color && color !== 'auto' ? color.toUpperCase() : '',
-    align: align === 'distribute' ? 'justify' : align,
-    spaceBeforePt: twips(para.spaceBefore, pd.spaceBeforeTwips),
-    spaceAfterPt: twips(para.spaceAfter, pd.spaceAfterTwips),
-    lineSpacing: typeof para.lineSpacing === 'number' ? para.lineSpacing : (pd.lineSpacing ?? null),
-  }
+/** Show styles guides, as left when the pane was last closed */
+let guidesWereOn = false
+
+/** the direct formatting at the caret, kept up as the caret moves within one style */
+function useDirectFormatting(editor: Editor, styles: StyleMap, defaults: DocDefaults | undefined) {
+  const { t } = useI18n()
+  const [text, setText] = useState('')
+  useEffect(() => {
+    const read = () => {
+      if (!editor.isDestroyed)
+        setText(directFormatting(editor.state, styles, defaults, t).join(', '))
+    }
+    read()
+    editor.on('transaction', read)
+    return () => void editor.off('transaction', read)
+  }, [editor, styles, defaults, t])
+  return text
 }
 
 interface Props {
   editor: Editor
   styles: StyleMap | undefined
+  /** Word's own styles the document does not define: listed all the same */
+  builtIns: StyleMap
   docDefaults?: DocDefaults
   fs: RibbonFormatState
   canEdit: boolean
   /** definitions already queued for the save (the live map catches up asynchronously) */
   pending: Readonly<Record<string, StyleUpsert>>
+  /** the document's zoom: the styles guides follow the text it moves */
+  zoom: number
+  onApply: (info: StyleInfo) => void
   /** pending style definition, written to styles.xml on save; returns an error message or null */
   onUpsert: (up: StyleUpsert) => string | null
   onNotice: (message: string) => void
   onClose: () => void
 }
 
-/** Word for Mac's Styles pane: every style as a card, search, Recommended / All, right-click to modify */
+/**
+ * Word for Mac's Styles pane: the current style, New Style / Select All, the
+ * style list (Clear Formatting first) filtered by Recommended / All / In use,
+ * right-click to modify, update from the selection or select every instance.
+ */
 export function StylesPane({
   editor,
   styles,
+  builtIns,
   docDefaults,
   fs,
   canEdit,
   pending,
+  zoom,
+  onApply,
   onUpsert,
   onNotice,
   onClose,
@@ -106,17 +88,24 @@ export function StylesPane({
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [show, setShow] = useState<Show>('recommended')
-  const [menu, setMenu] = useState<{ x: number; y: number; info: StyleInfo } | null>(null)
-  const [dialog, setDialog] = useState<{
-    target: StyleInfo | null
-    initial: StyleFormValues
-  } | null>(null)
-  const map = useMemo<StyleMap>(() => styles ?? new Map(), [styles])
+  const { map, known, menu, offers, showMenu, selectInstances, newStyle, overlay } = useStyleMenu({
+    editor,
+    styles,
+    builtIns,
+    fs,
+    canEdit,
+    pending,
+    onUpsert,
+    onNotice,
+  })
   const used = useMemo(() => collectUsedStyleIds(fs.doc, map), [fs.doc, map])
-  const entries = useMemo(
-    () => (show === 'all' ? allStyleEntries(map) : quickStyleEntries(map, used)),
-    [map, show, used],
-  )
+  const entries = useMemo(() => {
+    if (show === 'recommended') return offeredQuickStyles(map, builtIns, used)
+    const all = allStyleEntries(known)
+    if (show === 'all') return all
+    const inUse = collectAllUsedStyleIds(fs.doc, known)
+    return all.filter((s) => inUse.has(s.styleId))
+  }, [map, builtIns, known, show, used, fs.doc])
   const needle = query.trim().toLowerCase()
   const shown = needle
     ? entries.filter(
@@ -127,61 +116,105 @@ export function StylesPane({
       )
     : entries
   const active = activeStyleKey(fs, styles)
+  const current = useMemo(
+    () => [...known.values()].find((s) => styleKeyOf(s) === active) ?? null,
+    [known, active],
+  )
+  const direct = useDirectFormatting(fs.sub ?? editor, known, docDefaults)
+  const currentName = current ? styleLabel(current, t) : active.slice(active.indexOf(':') + 1)
+  const currentText = direct ? `${currentName} + ${direct}` : currentName
+
+  const [guides, setGuides] = useState(guidesWereOn)
+  const numbers = useMemo(
+    () => (guides ? styleGuideNumbers(fs.doc, known) : null),
+    [guides, fs.doc, known],
+  )
+  const guideTag = (info: StyleInfo | null) => {
+    if (!numbers) return null
+    const n = info && info.type !== 'character' ? numbers.get(info.styleId) : undefined
+    return (
+      <span
+        className="style-guide-tag"
+        style={n ? { background: guideColour(n) } : undefined}
+        aria-hidden="true"
+      >
+        {n}
+      </span>
+    )
+  }
+
+  const clearFormatting = () => clearAllFormatting(editor, fs.sub, map)
 
   const openMenu = (e: ReactMouseEvent, info: StyleInfo) => {
     e.preventDefault()
-    // a textbox has no paragraph styles: its selection can only feed character styles
-    if (!canEdit || (fs.sub && info.type !== 'character')) return
-    setMenu({ x: e.clientX, y: e.clientY, info })
-  }
-  const updateFromSelection = (info: StyleInfo) => {
-    const values = selectionFormValues(
-      editor,
-      fs,
-      map,
-      info.type === 'character' ? 'character' : 'paragraph',
-    )
-    const err = onUpsert(upsertFromForm(info.styleId, values, FORMAT_FIELDS, false))
-    if (!err) onNotice(t('appStyleUpdated', { name: styleLabel(info, t) }))
-  }
-  const submitDialog = (up: StyleUpsert) => {
-    const target = dialog?.target ?? null
-    setDialog(null)
-    const err = onUpsert(up)
-    if (err) return
-    if (target) {
-      onNotice(t('appStyleUpdated', { name: up.name ?? styleLabel(target, t) }))
-      return
-    }
-    if (up.type === 'character')
-      (fs.sub ?? editor).chain().focus().setMark('docTextStyle', { styleId: up.styleId }).run()
-    else if (!fs.sub) {
-      // a style based on a heading is a heading (inherited outline level), as after save/reopen
-      const level = pendingHeadingLevel(
-        up.styleId,
-        (id) => (id === up.styleId ? up : pending[id]),
-        (id) => map.get(id),
-      )
-      applyParagraphStyleId(editor, up.styleId, level ?? null)
-    }
-    onNotice(t('appStyleCreated', { name: up.name ?? up.styleId }))
+    showMenu({ x: e.clientX, y: e.clientY, info })
   }
 
-  return (
-    <aside className="styles-pane">
-      <div className="nav-pane-head">
-        <span className="nav-pane-title">{t('appStylesTitle')}</span>
+  /** as in Word for Mac: an arrow at the right edge of the hovered or current style drops its menu */
+  const menuButton = (info: StyleInfo, from: 'current' | 'list') => {
+    if (!offers(info)) return null
+    const open = menu?.from === from && menu.info === info
+    return (
+      <button
+        type="button"
+        className={`style-pane-drop${open ? ' open' : ''}`}
+        aria-label={styleLabel(info, t)}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={(e) => {
+          const row = e.currentTarget.parentElement!.getBoundingClientRect()
+          showMenu({ x: row.left, y: row.bottom + 2, info, from })
+        }}
+      >
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M5.5 9.25 12 15.75l6.5-6.5"
+            stroke="currentColor"
+            strokeWidth="2.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </button>
+    )
+  }
+
+  const pane = (
+    <aside className="styles-pane gs-controls gs-controls-side">
+      <PaneHead title={t('appStylesTitle')} onClose={onClose} />
+      <div className="styles-pane-section">{t('ribbonStylesCurrent')}</div>
+      <div
+        className="style-pane-item styles-pane-current"
+        onContextMenu={(e) => current && openMenu(e, current)}
+      >
+        <div className="style-card style-pane-row" aria-live="polite">
+          {guideTag(current)}
+          <span className="style-card-preview" title={direct && currentText}>
+            {currentText}
+          </span>
+        </div>
+        {current && menuButton(current, 'current')}
+      </div>
+      <div className="styles-pane-actions">
         <button
-          className="nav-pane-close"
-          aria-label={t('appClose')}
-          data-tip={t('appClose')}
-          onClick={onClose}
+          className="gs-btn styles-pane-new"
+          disabled={!canEdit || !!fs.sub}
+          onClick={() => newStyle('paragraph')}
         >
-          <IconClose size={14} />
+          {t('ribbonStyleNew')}
+        </button>
+        <button
+          className="gs-btn styles-pane-new"
+          disabled={!canEdit || !!fs.sub || !current}
+          onClick={() => current && selectInstances(current)}
+        >
+          {t('ribbonSelectAll')}
         </button>
       </div>
+      <div className="styles-pane-section">{t('ribbonStylesApply')}</div>
       <input
-        className="styles-pane-search"
+        className="dlg-input styles-pane-search"
         type="search"
         placeholder={t('ribbonStylesSearch')}
         aria-label={t('ribbonStylesSearch')}
@@ -189,112 +222,83 @@ export function StylesPane({
         onChange={(e) => setQuery(e.target.value)}
       />
       <div className="styles-pane-list" role="listbox" aria-label={t('appStylesTitle')}>
+        {!needle && (
+          <button
+            role="option"
+            aria-selected={false}
+            className="style-card style-pane-row styles-pane-clear"
+            disabled={!canEdit}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={clearFormatting}
+          >
+            <span className="style-card-preview">{t('ribbonClearFormatting')}</span>
+          </button>
+        )}
         {shown.map((info) => {
           const key = styleKeyOf(info)
           const label = styleLabel(info, t)
           return (
-            <button
-              key={key}
-              role="option"
-              aria-selected={active === key}
-              className={`style-card style-pane-card${active === key ? ' active' : ''}`}
-              disabled={!canEdit || (info.type !== 'character' && !!fs.sub)}
-              data-style-id={info.styleId}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => applyGalleryStyle(editor, fs.sub, info, styles, fs.charStyleId)}
-              onContextMenu={(e) => openMenu(e, info)}
-            >
-              <span className="style-card-preview" style={stylePreviewCss(info, docDefaults)}>
-                {label}
-              </span>
-              <span className="style-pane-kind" aria-hidden="true">
-                {info.type === 'character' ? 'a' : '¶'}
-              </span>
-            </button>
+            <div key={key} className="style-pane-item">
+              <button
+                role="option"
+                aria-selected={active === key}
+                className={`style-card style-pane-card${active === key ? ' active' : ''}`}
+                disabled={!canEdit || (info.type !== 'character' && !!fs.sub)}
+                data-style-id={info.styleId}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onApply(info)}
+                onContextMenu={(e) => openMenu(e, info)}
+              >
+                {guideTag(info)}
+                <span
+                  className="style-card-preview"
+                  style={stylePreviewCss(info, docDefaults, panePx, label)}
+                >
+                  {label}
+                </span>
+              </button>
+              {menuButton(info, 'list')}
+            </div>
           )
         })}
-        {shown.length === 0 && <div className="nav-empty">{t('ribbonStylesNoMatch')}</div>}
+        {shown.length === 0 && (
+          <div className="styles-pane-empty">
+            {t(needle ? 'ribbonStylesNoMatch' : 'ribbonStylesNone')}
+          </div>
+        )}
       </div>
       <div className="styles-pane-foot">
-        <label>
-          {t('ribbonStylesShow')}
-          <select value={show} onChange={(e) => setShow(e.target.value as Show)}>
-            <option value="recommended">{t('ribbonStylesShowRecommended')}</option>
-            <option value="all">{t('ribbonStylesShowAll')}</option>
-          </select>
-        </label>
-        <button
-          className="styles-pane-new"
-          disabled={!canEdit || !!fs.sub}
-          onClick={() =>
-            setDialog({ target: null, initial: selectionFormValues(editor, fs, map, 'paragraph') })
-          }
-        >
-          {t('ribbonStyleNew')}
-        </button>
-      </div>
-      {menu && (
-        <div
-          className="styles-pane-menu-backdrop"
-          onMouseDown={() => setMenu(null)}
-          onContextMenu={(e) => {
-            e.preventDefault()
-            setMenu(null)
-          }}
-        >
-          <div
-            className="ctx-menu"
-            style={{ left: Math.min(menu.x, window.innerWidth - 240), top: menu.y }}
-            onMouseDown={(e) => e.stopPropagation()}
-          >
-            <button
-              className="ctx-item"
-              onClick={() => {
-                setMenu(null)
-                setDialog({ target: menu.info, initial: formValuesOf(menu.info) })
-              }}
-            >
-              <span className="ctx-label">{t('ribbonStyleModify')}</span>
-            </button>
-            <button
-              className="ctx-item"
-              onClick={() => {
-                setMenu(null)
-                updateFromSelection(menu.info)
-              }}
-            >
-              <span className="ctx-label">{t('ribbonStyleUpdateFromSelection')}</span>
-            </button>
-            <button
-              className="ctx-item"
-              onClick={() => {
-                setMenu(null)
-                setDialog({
-                  target: null,
-                  initial: selectionFormValues(
-                    editor,
-                    fs,
-                    map,
-                    menu.info.type === 'character' ? 'character' : 'paragraph',
-                  ),
-                })
-              }}
-            >
-              <span className="ctx-label">{t('ribbonStyleNew')}</span>
-            </button>
-          </div>
-        </div>
-      )}
-      {dialog && (
-        <StyleDialog
-          target={dialog.target}
-          initial={dialog.initial}
-          styles={map}
-          pending={pending}
-          onSubmit={submitDialog}
-          onClose={() => setDialog(null)}
+        <span>{t('ribbonStylesList')}</span>
+        <PaneDropdown<Show>
+          wide
+          value={show}
+          options={[
+            { value: 'recommended', label: t('ribbonStylesShowRecommended') },
+            { value: 'all', label: t('ribbonStylesShowAll') },
+            { value: 'inUse', label: t('ribbonStylesShowInUse') },
+          ]}
+          ariaLabel={t('ribbonStylesList')}
+          onPick={setShow}
         />
-      )}
+      </div>
+      <label className="pfp-row pfp-check styles-pane-guides">
+        <input
+          type="checkbox"
+          checked={guides}
+          onChange={(e) => {
+            guidesWereOn = e.target.checked
+            setGuides(e.target.checked)
+          }}
+        />
+        {t('ribbonStylesGuides')}
+      </label>
+      {numbers && <StyleGuides editor={editor} styles={known} numbers={numbers} zoom={zoom} />}
     </aside>
+  )
+  return (
+    <>
+      {pane}
+      {overlay}
+    </>
   )
 }

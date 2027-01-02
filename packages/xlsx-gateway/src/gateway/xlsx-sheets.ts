@@ -1,4 +1,10 @@
-import { FORMULA_REFERENCE_PATTERN, qualifierMatches } from './xlsx-structure'
+import { splitFormulaForRewrite } from '../domain/formula-shift'
+import {
+  FORMULA_REFERENCE_PATTERN,
+  qualifierMatches,
+  rewriteThresholds,
+  sheetNameFromQualifier,
+} from './xlsx-structure'
 import { ensureRelationshipNamespace } from './xlsx-namespace'
 
 /// '>' is legal inside XML attribute values (sheet names can carry it), so
@@ -56,6 +62,39 @@ export function validateSheetName(name: string): void {
   }
 }
 
+/// Every per-sheet state names an existing sheet by its original file name and
+/// an added sheet by its final name, so a new sheet that takes the old name of
+/// a sheet renamed in the same save makes both read as one: cell values, row
+/// and column operations, formats and page setup meant for the renamed sheet
+/// would land on the new one. Refuse instead of guessing — but only when some
+/// state in the save names that sheet; the rename and the addition alone are
+/// unambiguous (the CLI's `sheet apply` draws the same line). A new sheet
+/// that takes a removed sheet's name is fine: a removed sheet carries no
+/// states.
+export function assertAddedSheetsKeepRenamedNames(
+  plan: SheetEditPlan,
+  addressedSheets: ReadonlySet<string>,
+): void {
+  const renamedAway = new Set(
+    plan.renames
+      .filter((rename) => rename.newName !== rename.sheetName)
+      .map((rename) => rename.sheetName),
+  )
+  const addressed = (name: string): boolean =>
+    addressedSheets.has(name) ||
+    (plan.hiddenChanges ?? []).some((change) => change.sheetName === name) ||
+    plan.additions.some((addition) => addition.sourceSheetName === name)
+  const taken = plan.additions.find(
+    (addition) => renamedAway.has(addition.name) && addressed(addition.name),
+  )
+  if (taken !== undefined) {
+    throw new SheetEditError(
+      `Sheet "${taken.name}" is renamed while a new sheet takes its old name in the same save — ` +
+        'save with the new sheet under another name first, then rename it.',
+    )
+  }
+}
+
 /// Quotes a sheet name for use as a formula qualifier when Excel requires it
 /// (non-identifier characters, or a name that parses as a cell reference).
 export function formatSheetQualifier(name: string): string {
@@ -67,29 +106,39 @@ export function formatSheetQualifier(name: string): string {
   return needsQuoting ? `'${name.replaceAll("'", "''")}'` : name
 }
 
-/// Rewrites references qualified with oldName to newName inside one formula.
-/// String literals ("" escaping) are left untouched.
-export function renameSheetInFormula(formula: string, oldName: string, newName: string): string {
-  return formula
-    .split('"')
+/// A single rename (also used for cloned charts), or all final names keyed by
+/// lowercase original name. Each reference is looked up exactly once.
+type RenameArgs = [oldName: string, newName: string] | [byOriginal: ReadonlyMap<string, string>]
+
+function renameTarget(name: string, renames: RenameArgs): string | undefined {
+  if (renames.length === 1) return renames[0].get(name.toLowerCase())
+  return name.toLowerCase() === renames[0].toLowerCase() ? renames[1] : undefined
+}
+
+/// Rewrites qualified references inside one formula.
+/// String literals and table column headers are left untouched.
+export function renameSheetInFormula(formula: string, ...renames: RenameArgs): string {
+  return splitFormulaForRewrite(formula)
     .map((segment, index) =>
       index % 2 === 1
         ? segment
         : segment.replace(
             FORMULA_REFERENCE_PATTERN,
             (full, lead: string, qualifier: string | undefined, token: string) => {
-              if (qualifier === undefined || !qualifierMatches(qualifier, oldName)) return full
+              if (qualifier === undefined) return full
+              const newName = renameTarget(sheetNameFromQualifier(qualifier), renames)
+              if (newName === undefined) return full
               return `${lead}${formatSheetQualifier(newName)}!${token}`
             },
           ),
     )
-    .join('"')
+    .join('')
 }
 
 /// True when the formula contains a reference qualified with sheetName.
 export function formulaReferencesSheet(formula: string, sheetName: string): boolean {
   let found = false
-  formula.split('"').forEach((segment, index) => {
+  splitFormulaForRewrite(formula).forEach((segment, index) => {
     if (index % 2 === 1 || found) return
     segment.replace(
       FORMULA_REFERENCE_PATTERN,
@@ -103,68 +152,61 @@ export function formulaReferencesSheet(formula: string, sheetName: string): bool
 }
 
 /// Rewrites qualified references in a worksheet part: formula bodies, CF/DV
-/// rule formulas, and internal hyperlink anchors.
+/// rule formulas, CF thresholds, and internal hyperlink anchors.
 export function renameSheetReferencesInWorksheet(
   worksheetXml: string,
-  oldName: string,
-  newName: string,
+  ...renames: RenameArgs
 ): string {
   // Self-closing `<f .../>` (shared-formula followers) must not match, or
   // the XML up to the next `</f>` would be swallowed as a formula body.
   let xml = worksheetXml.replace(
     /<f\b([^>]*[^/>])?>([\s\S]*?)<\/f>/g,
     (_full, attributes: string | undefined, body: string) =>
-      `<f${attributes ?? ''}>${escapeXmlText(renameSheetInFormula(decodeEntities(body), oldName, newName))}</f>`,
+      `<f${attributes ?? ''}>${escapeXmlText(renameSheetInFormula(decodeEntities(body), ...renames))}</f>`,
   )
   xml = xml.replace(
     /<(formula[12]?)>([\s\S]*?)<\/\1>/g,
     (_full, tag: string, body: string) =>
-      `<${tag}>${escapeXmlText(renameSheetInFormula(decodeEntities(body), oldName, newName))}</${tag}>`,
+      `<${tag}>${escapeXmlText(renameSheetInFormula(decodeEntities(body), ...renames))}</${tag}>`,
   )
+  xml = rewriteThresholds(xml, (formula) => renameSheetInFormula(formula, ...renames))
   return xml.replace(
     new RegExp(`(<hyperlink\\b${TAG_ATTRIBUTES}\\blocation=")([^"]+)(")`, 'g'),
     (full, prefix: string, location: string, suffix: string) => {
-      const renamed = renameHyperlinkLocation(decodeAttribute(location), oldName, newName)
+      const renamed = renameHyperlinkLocation(decodeAttribute(location), renames)
       if (renamed === null) return full
       return `${prefix}${escapeXmlAttribute(renamed)}${suffix}`
     },
   )
 }
 
-function renameHyperlinkLocation(
-  location: string,
-  oldName: string,
-  newName: string,
-): string | null {
+function renameHyperlinkLocation(location: string, renames: RenameArgs): string | null {
   const match = /^('(?:[^']|'')+'|[^'!]+)!([\s\S]*)$/.exec(location)
   if (!match?.[1] || match[2] === undefined) return null
-  if (!qualifierMatches(match[1], oldName)) return null
+  const newName = renameTarget(sheetNameFromQualifier(match[1]), renames)
+  if (newName === undefined) return null
   return `${formatSheetQualifier(newName)}!${match[2]}`
 }
 
-/// Rewrites qualified references in chart series (`<c:f>` bodies).
-export function renameSheetReferencesInChart(
-  chartXml: string,
-  oldName: string,
-  newName: string,
-): string {
+/// Rewrites qualified references in chart series: `<c:f>` / `<cx:f>` bodies,
+/// whatever prefix the producer bound the chart namespace to.
+export function renameSheetReferencesInChart(chartXml: string, ...renames: RenameArgs): string {
   return chartXml.replace(
-    /(<c:f>)([\s\S]*?)(<\/c:f>)/g,
-    (_full, open: string, body: string, close: string) =>
-      `${open}${escapeXmlText(renameSheetInFormula(decodeEntities(body), oldName, newName))}${close}`,
+    /(<((?:[A-Za-z_][\w.-]*:)?f)(?:\s[^>]*)?>)([\s\S]*?)(<\/\2>)/g,
+    (_full, open: string, _tag: string, body: string, close: string) =>
+      `${open}${escapeXmlText(renameSheetInFormula(decodeEntities(body), ...renames))}${close}`,
   )
 }
 
 /// Rewrites qualified references in workbook definedName bodies.
 export function renameSheetReferencesInDefinedNames(
   workbookXml: string,
-  oldName: string,
-  newName: string,
+  ...renames: RenameArgs
 ): string {
   return workbookXml.replace(
     /(<definedName\b[^>]*>)([\s\S]*?)(<\/definedName>)/g,
     (_full, open: string, body: string, close: string) =>
-      `${open}${escapeXmlText(renameSheetInFormula(decodeEntities(body), oldName, newName))}${close}`,
+      `${open}${escapeXmlText(renameSheetInFormula(decodeEntities(body), ...renames))}${close}`,
   )
 }
 
@@ -172,6 +214,7 @@ export function worksheetReferencesSheet(worksheetXml: string, sheetName: string
   for (const pattern of [
     /<f\b(?:[^>]*[^/>])?>([\s\S]*?)<\/f>/g,
     /<(?:formula[12]?)>([\s\S]*?)<\/(?:formula[12]?)>/g,
+    /<cfvo\b[^>]*?\sval="([^"]*)"/g,
   ]) {
     for (const match of worksheetXml.matchAll(pattern)) {
       if (formulaReferencesSheet(decodeEntities(match[1] ?? ''), sheetName)) return true
@@ -185,36 +228,6 @@ export function chartReferencesSheet(chartXml: string, sheetName: string): boole
     if (formulaReferencesSheet(decodeEntities(match[1] ?? ''), sheetName)) return true
   }
   return false
-}
-
-/// Prepares a source sheet's relationships part for its duplicate. Hyperlink
-/// relationships clone verbatim (ids are part-scoped, targets are external or
-/// workbook-internal anchors). Printer settings reference a part the copy
-/// must not share, so they are dropped — the caller strips the matching
-/// r:id attributes. Anything else (drawings, tables, comments, pivots) would
-/// leave the clone pointing at parts that cannot be shared: fail closed.
-export function prepareClonedSheetRels(
-  relsXml: string,
-  sourceName: string,
-): { relsXml: string | null; droppedPrinterSettings: boolean } {
-  let droppedPrinterSettings = false
-  let result = relsXml
-  for (const match of relsXml.matchAll(/<Relationship\b[^>]*?\bType="([^"]+)"[^>]*?\/>\s*/g)) {
-    if (/\/hyperlink$/.test(match[1] ?? '')) continue
-    if (/\/printerSettings$/.test(match[1] ?? '')) {
-      droppedPrinterSettings = true
-      result = result.replace(match[0], '')
-      continue
-    }
-    throw new SheetEditError(
-      `Sheet "${sourceName}" carries charts, images, tables, or comments — ` +
-        'duplicating it is not supported yet.',
-    )
-  }
-  return {
-    relsXml: /<Relationship\b/.test(result) ? result : null,
-    droppedPrinterSettings,
-  }
 }
 
 /// Drops pageSetup r:id attributes from a cloned worksheet whose
@@ -264,6 +277,7 @@ export interface SheetElement {
   readonly xml: string
   readonly name: string
   readonly hidden: boolean
+  readonly veryHidden: boolean
   readonly relationshipId: string | undefined
 }
 
@@ -280,6 +294,7 @@ export function parseSheetElements(workbookXml: string): SheetElement[] {
       xml,
       name: decodeAttribute(name),
       hidden: state === 'hidden' || state === 'veryHidden',
+      veryHidden: state === 'veryHidden',
       // The relationships namespace is conventionally bound to "r", but any
       // prefix is legal — fall back to whatever prefix the producer chose.
       relationshipId:
@@ -299,18 +314,18 @@ export function maxSheetIdInWorkbook(workbookXml: string): number {
   return max
 }
 
-export function maxRelationshipId(relationshipsXml: string): number {
-  let max = 0
-  for (const match of relationshipsXml.matchAll(/\bId="rId([0-9]+)"/g)) {
-    max = Math.max(max, Number(match[1]))
-  }
-  return max
-}
-
 /// Relationship ids are read quote-agnostically, for the same reason as
 /// pptx-engine's maxRelationshipIdNumber: a .rels part that spells its ids
 /// with single quotes still holds them, so no id may be handed out twice.
-const RELATIONSHIP_ID = /\bId\s*=\s*(["'])rId(\d+)\1/g
+export const RELATIONSHIP_ID = /\bId\s*=\s*(["'])rId(\d+)\1/g
+
+export function maxRelationshipId(relationshipsXml: string): number {
+  let max = 0
+  for (const match of relationshipsXml.matchAll(RELATIONSHIP_ID)) {
+    max = Math.max(max, Number(match[2]))
+  }
+  return max
+}
 
 function relationshipIds(relationshipsXml: string): Set<string> {
   return new Set([...relationshipsXml.matchAll(RELATIONSHIP_ID)].map((match) => `rId${match[2]}`))
@@ -423,9 +438,11 @@ export function applySheetPlanToWorkbookXml(
   return additions.length > 0 ? ensureRelationshipNamespace(result) : result
 }
 
-/// Toggles a `<sheet>` element's state attribute. Unhiding also clears
-/// veryHidden — the only way a user reaches such a sheet is on purpose.
+/// Toggles a `<sheet>` element's state attribute. A veryHidden sheet stays
+/// veryHidden when re-hidden; unhiding clears either state (the renderer
+/// never emits that for veryHidden, so only an explicit op reaches here).
 function setSheetStateAttribute(sheetXml: string, hidden: boolean): string {
+  if (hidden && /\sstate="veryHidden"/.test(sheetXml)) return sheetXml
   const withoutState = sheetXml.replace(/\s+state="[^"]*"/, '')
   if (!hidden) return withoutState
   return withoutState.replace(/^<sheet\b/, '<sheet state="hidden"')
@@ -581,15 +598,12 @@ export function pivotCacheReadsFromSheet(cacheXml: string, sheetName: string): b
 /// Rewrites worksheetSource@sheet in a pivotCacheDefinition part when the
 /// pivot's source sheet is renamed — the attribute holds the plain sheet
 /// name, so the formula-oriented rename helpers never see it.
-export function renameSheetInPivotCacheSource(
-  cacheXml: string,
-  oldName: string,
-  newName: string,
-): string {
-  const target = oldName.toLowerCase()
+export function renameSheetInPivotCacheSource(cacheXml: string, ...renames: RenameArgs): string {
   return cacheXml.replace(new RegExp(`<worksheetSource\\b${TAG_ATTRIBUTES}/?>`, 'g'), (element) => {
     const sheet = readAttribute(element, 'sheet')
-    if (sheet === undefined || decodeAttribute(sheet).toLowerCase() !== target) return element
+    if (sheet === undefined) return element
+    const newName = renameTarget(decodeAttribute(sheet), renames)
+    if (newName === undefined) return element
     return element.replace(/\ssheet="[^"]*"/, () => ` sheet="${escapeXmlAttribute(newName)}"`)
   })
 }
@@ -609,11 +623,11 @@ export function definedNamesReferenceSheet(
   return false
 }
 
-function readAttribute(elementXml: string, name: string): string | undefined {
+export function readAttribute(elementXml: string, name: string): string | undefined {
   return new RegExp(`(?:^|\\s)${escapeRegExp(name)}="([^"]*)"`).exec(elementXml)?.[1]
 }
 
-function escapeRegExp(input: string): string {
+export function escapeRegExp(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
@@ -639,7 +653,7 @@ function decodeEntities(input: string): string {
   )
 }
 
-function decodeAttribute(input: string): string {
+export function decodeAttribute(input: string): string {
   return decodeEntities(input)
 }
 

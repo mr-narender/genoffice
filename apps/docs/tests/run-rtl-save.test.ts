@@ -1,7 +1,7 @@
 import { Editor } from '@tiptap/core'
 import { TextSelection } from '@tiptap/pm/state'
 import { parseDocx, type Run } from '@genoffice/docx-engine'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import { buildDocx } from '../../../packages/docx-engine/tests/helpers/build-docx'
 import { blocksToPmDoc, pmDocToSavePlan, type PmNode } from '../src/renderer/editor/convert'
 import { editorExtensions } from '../src/renderer/editor/extensions'
@@ -13,6 +13,14 @@ const BODY =
   '<w:p><w:r><w:rPr><w:rtl/><w:bCs/></w:rPr><w:t>مرحبا بالعالم</w:t></w:r>' +
   '<w:r><w:t xml:space="preserve"> plain tail</w:t></w:r></w:p>'
 
+/** Editors created during the current test; destroyed in afterEach so ProseMirror's
+ * DOMObserver timers can't fire after the JSDOM environment is torn down. */
+const liveEditors: Editor[] = []
+
+afterEach(() => {
+  for (const editor of liveEditors.splice(0)) editor.destroy()
+})
+
 async function openDoc() {
   const source = await buildDocx({ bodyXml: BODY })
   const parsed = await parseDocx(source)
@@ -21,6 +29,7 @@ async function openDoc() {
     extensions: editorExtensions,
     content: blocksToPmDoc(parsed.blocks) as never,
   })
+  liveEditors.push(editor)
   return { editor, parsed }
 }
 
@@ -39,14 +48,14 @@ describe('run-level w:rtl survives block regeneration', () => {
     })
     expect(at).toBeGreaterThan(-1)
     editor.view.dispatch(
-      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, at)).insertText('X', at),
+      editor.state.tr.setSelection(TextSelection.create(editor.state.doc, at)).insertText('\t', at),
     )
     const plan = pmDocToSavePlan(editor.state.doc.toJSON() as PmNode, parsed.blocks)
     expect(plan.changedCount).toBe(1)
     const generated = plan.saveBlocks.find((b) => b.kind === 'generated')
     expect(generated).toBeTruthy()
     const runs = (generated as { block: { runs: Run[] } }).block.runs
-    expect(runs.map((r) => r.text).join('')).toBe('مرحبا بالعالم plain tailX')
+    expect(runs.map((r) => r.text).join('')).toBe('مرحبا بالعالم plain tail\t')
     const rtlRun = runs.find((r) => r.text.startsWith('مرحبا'))
     expect(rtlRun?.rtl).toBe(true)
     expect(rtlRun?.cs).toBe(true)

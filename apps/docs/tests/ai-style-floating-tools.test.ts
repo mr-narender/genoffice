@@ -3,7 +3,7 @@ import { Editor } from '@tiptap/core'
 import type { PictureWatermarkSpec, StyleUpsert, WatermarkSpec } from '@genoffice/docx-engine'
 import { editorExtensions } from '../src/renderer/editor/extensions'
 import { pmDocToSavePlan, type PmNode } from '../src/renderer/editor/convert'
-import { executeTool, type AiDocExtras } from '../src/renderer/ai/tools'
+import { executeTool, markDocSeen, type AiDocExtras } from '../src/renderer/ai/tools'
 import type { AiStyleInfo } from '../src/renderer/ai/style-ops'
 import { pictureNode, textBoxNode } from '../src/renderer/ai/floating-ops'
 import { MAX_FONT_SIZE_PT, MIN_FONT_SIZE_PT } from '../src/renderer/ai/ops'
@@ -126,6 +126,10 @@ describe('define_style', () => {
           indentLeft: '1in',
           firstLineIndent: -18,
           align: 'justify',
+          tabs: [
+            { pos: '6.5in', align: 'right', leader: 'dot' },
+            { pos: 720, clear: true },
+          ],
         },
         run: { italic: true, color: '#1A73E8', fontSize: 11, fontFamily: 'Georgia' },
       },
@@ -142,6 +146,10 @@ describe('define_style', () => {
         indentLeftTwips: 1440,
         firstLineTwips: -360,
         align: 'justify',
+        tabStops: [
+          { pos: 9360, val: 'right', leader: 'dot' },
+          { pos: 720, val: 'clear' },
+        ],
       },
       rPr: { italic: true, color: '1A73E8', sizeHalfPoints: 22, font: 'Georgia' },
     })
@@ -389,6 +397,37 @@ describe('set_watermark', () => {
   })
 })
 
+describe('insert_picture after a user edit', () => {
+  it('goes to the end with no block named; with one named it waits for a re-read', async () => {
+    const RealImage = globalThis.Image
+    class FakeImage {
+      naturalWidth = 400
+      naturalHeight = 200
+      onload: (() => void) | null = null
+      set src(_v: string) {
+        queueMicrotask(() => this.onload?.())
+      }
+    }
+    globalThis.Image = FakeImage as unknown as typeof Image
+    try {
+      const editor = createEditor([para('a'), para('b')])
+      markDocSeen(editor)
+      editor.view.dispatch(editor.state.tr.insertText('typed ', 1))
+      const url = `data:image/png;base64,${PNG}`
+      const named = await run(editor, 'insert_picture', { url, afterBlockIndex: 0 })
+      expect(named.isError).toBe(true)
+      expect(named.output).toContain('edited by the user')
+      const atEnd = await run(editor, 'insert_picture', { url })
+      expect(atEnd.isError).toBeUndefined()
+      expect(editor.state.doc.childCount).toBe(3)
+      const still = await run(editor, 'insert_picture', { url, afterBlockIndex: 0 })
+      expect(still.isError).toBe(true)
+    } finally {
+      globalThis.Image = RealImage
+    }
+  })
+})
+
 describe('insert_text_box', () => {
   it('anchors a floating wps text box after the block and reports the index shift', async () => {
     const editor = createEditor([para('a'), para('b')])
@@ -483,12 +522,13 @@ describe('pictureNode', () => {
     const sized = pictureNode({ ...base, width: '2in' })
     expect(sized).toMatchObject({ widthPx: 192, heightPx: 144 })
     if ('error' in sized) throw new Error(sized.error)
-    expect(sized.node.attrs).toMatchObject({
-      blockType: 'image',
-      imageWidthPx: 192,
-      imageHeightPx: 144,
+    expect(sized.node.type).toBe('docParagraph')
+    expect(sized.node.content).toHaveLength(1)
+    expect(sized.node.content![0]).toMatchObject({
+      type: 'docInlineImage',
+      attrs: { dataUrl: `data:image/png;base64,${PNG}`, widthPx: 192, heightPx: 144 },
     })
-    expect(sized.node.attrs!.imageWrap).toBeUndefined()
+    expect(sized.node.content![0].attrs!.wrap).toBeUndefined()
     expect(pictureNode({ ...base, width: 'wide' })).toHaveProperty('error')
   })
 

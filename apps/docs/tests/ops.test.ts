@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
 import { editorExtensions } from '../src/renderer/editor/extensions'
+import { moveBlocks } from '../src/renderer/editor/move-block'
+import { acceptAllRevisions, rejectAllRevisions } from '../src/renderer/editor/revisions'
 import { executeOps } from '../src/renderer/ai/ops'
 import { setModuleLang } from '../src/renderer/i18n/locale'
 
@@ -320,6 +322,100 @@ describe('findReplace', () => {
     expect(loose.results[0].detail).toBe('Replaced 2 occurrence(s)')
     expect(editor.state.doc.child(1).textContent).toBe('X intro,X is great')
   })
+
+  it('matches a phrase the document splits across runs', () => {
+    // the issue's shape: font fallback, numbering, comments and local
+    // formatting all split a visually continuous phrase into several runs.
+    // Runs the editor would merge (same marks) are one text node already, so
+    // the split has to come from differing marks to exercise this.
+    const editor = createEditor([
+      para(
+        [
+          text('\u67d0', [{ type: 'bold' }]),
+          text('\u603b\u7ed3\u6a21\u677f'),
+          text('\u7ec6\u5316', [{ type: 'italic' }]),
+        ],
+        { docxIndex: 0 },
+      ),
+    ])
+    const outcome = executeOps(editor, [
+      {
+        op: 'findReplace',
+        find: '\u67d0\u603b\u7ed3\u6a21\u677f\u7ec6\u5316',
+        replace: '\u667a\u80fd\u6280\u672f\u6587\u6863',
+      },
+    ])
+    expect(outcome.ok).toBe(true)
+    expect(outcome.results[0].detail).toBe('Replaced 1 occurrence(s)')
+    expect(editor.state.doc.child(0).textContent).toBe('\u667a\u80fd\u6280\u672f\u6587\u6863')
+  })
+
+  it('a cross-run replacement keeps the formatting of the run the match starts in', () => {
+    const editor = createEditor([
+      para([text('\u67d0', [{ type: 'bold' }]), text('\u603b\u7ed3\u6a21\u677f\u7ec6\u5316')], {
+        docxIndex: 0,
+      }),
+    ])
+    executeOps(editor, [
+      {
+        op: 'findReplace',
+        find: '\u67d0\u603b\u7ed3\u6a21\u677f\u7ec6\u5316',
+        replace: '\u65b0\u6587\u6848',
+      },
+    ])
+    const block = editor.state.doc.child(0)
+    expect(block.textContent).toBe('\u65b0\u6587\u6848')
+    expect(block.child(0).marks.some((m) => m.type.name === 'bold')).toBe(true)
+  })
+
+  it('a match mixing plain text with a pending insertion is skipped', () => {
+    // A replacement straddling an ins boundary would either strip the
+    // insertion's revision (plain -> ins) or pull accepted text into the
+    // pending insertion (ins -> plain) — Reject would then delete words the
+    // edit never wrote. The phrase is left alone until the revision resolves.
+    const editor = createEditor([
+      para(
+        [
+          text('\u67d0\u603b\u7ed3', [{ type: 'bold' }]),
+          text('\u6a21\u677f', [
+            { type: 'ins', attrs: { author: 'Alice', date: '2026-07-01T10:00:00Z' } },
+          ]),
+        ],
+        { docxIndex: 0 },
+      ),
+    ])
+    const outcome = executeOps(editor, [
+      { op: 'findReplace', find: '\u67d0\u603b\u7ed3\u6a21\u677f', replace: 'X' },
+    ])
+    expect(outcome.ok).toBe(true)
+    expect(outcome.results[0].changed).toBe(0)
+    expect(editor.state.doc.child(0).textContent).toBe('\u67d0\u603b\u7ed3\u6a21\u677f')
+  })
+
+  it('matches across runs case-insensitively', () => {
+    const editor = createEditor([
+      para([text('GEN', [{ type: 'bold' }]), text('spark')], { docxIndex: 0 }),
+    ])
+    const outcome = executeOps(editor, [
+      { op: 'findReplace', find: 'genspark', replace: 'X', matchCase: false },
+    ])
+    expect(outcome.ok).toBe(true)
+    expect(editor.state.doc.child(0).textContent).toBe('X')
+  })
+
+  it('a non-text child interrupts the match', () => {
+    const editor = createEditor([
+      para([text('\u67d0\u603b\u7ed3'), { type: 'hardBreak' }, text('\u6a21\u677f')], {
+        docxIndex: 0,
+      }),
+    ])
+    const outcome = executeOps(editor, [
+      { op: 'findReplace', find: '\u67d0\u603b\u7ed3\u6a21\u677f', replace: 'X' },
+    ])
+    expect(outcome.ok).toBe(true)
+    expect(outcome.results[0].changed).toBe(0)
+    expect(editor.state.doc.child(0).textContent).toBe('\u67d0\u603b\u7ed3\u6a21\u677f')
+  })
 })
 
 describe('updateMatchedTextStyle', () => {
@@ -408,6 +504,113 @@ describe('deleteBlocks', () => {
   })
 })
 
+describe('a block that goes while Track Changes is on', () => {
+  const tracked = (content = fixtureDoc()) => {
+    const editor = createEditor(content)
+    editor.storage.trackChanges.enabled = true
+    return editor
+  }
+
+  it.each([0, 1, 2, 3, 4])('deleted, block %i is struck as it was, and it alone', (index) => {
+    const editor = tracked()
+    const before = editor.state.doc
+    executeOps(editor, [{ op: 'deleteBlocks', target: { blockIndexes: [index] } }])
+    before.forEach((node, _, i) => {
+      const { blockRevision, ...attrs } = editor.state.doc.child(i).attrs
+      expect({ ...attrs, blockRevision: null }).toEqual(node.attrs)
+      expect(blockRevision?.kind ?? null).toBe(i === index ? 'del' : null)
+    })
+    acceptAllRevisions(editor)
+    expect(editor.state.doc.childCount).toBe(before.childCount - 1)
+  })
+
+  it('moved past one with another format, it is accepted and rejected as a move', () => {
+    const editor = tracked([
+      para([text('first')], { docxIndex: 0 }),
+      para([text('second')], { docxIndex: 1, align: 'right' }),
+      para([text('third')], { docxIndex: 2 }),
+    ])
+    const shown = () =>
+      editor.state.doc.content.content.map((n) => `${n.textContent}:${n.attrs.align ?? ''}`)
+    const before = shown()
+    editor.commands.setTextSelection(1)
+    moveBlocks(editor, 1)
+    const moved = editor.state
+    acceptAllRevisions(editor)
+    expect(shown()).toEqual(['second:right', 'first:', 'third:'])
+    editor.view.updateState(moved)
+    rejectAllRevisions(editor)
+    expect(shown()).toEqual(before)
+  })
+
+  it('moved in front of a half of a split paragraph, it alone changes', () => {
+    const editor = tracked([
+      para([text('first')], { docxIndex: 0 }),
+      para([text('second')], { docxIndex: 1 }),
+      para([text('second half')], { docxIndex: 1, align: 'right' }),
+      para([text('third')], { docxIndex: 2 }),
+    ])
+    const before = editor.state.doc.toJSON()
+    editor.commands.setTextSelection(editor.state.doc.child(0).nodeSize + 1)
+    moveBlocks(editor, -1)
+    expect(editor.state.doc.content.content.map((n) => n.attrs.pPrChange)).toEqual(
+      Array(editor.state.doc.childCount).fill(null),
+    )
+    rejectAllRevisions(editor)
+    expect(editor.state.doc.toJSON()).toEqual(before)
+  })
+
+  it.each([
+    ['accepted', 0, acceptAllRevisions, ['second', 'third']],
+    ['accepted', 1, acceptAllRevisions, ['first', 'third']],
+    ['rejected', 0, rejectAllRevisions, ['first', 'second', 'third']],
+    ['rejected', 1, rejectAllRevisions, ['first', 'second', 'third']],
+  ])('deleted after a format change of its own, both are %s: block %i', (_, at, decide, left) => {
+    const editor = tracked([
+      para([text('first')], { docxIndex: 0 }),
+      para([text('second')], { docxIndex: 1 }),
+      para([text('third')], { docxIndex: 2 }),
+    ])
+    const pos = at === 0 ? 0 : editor.state.doc.child(0).nodeSize
+    const { attrs } = editor.state.doc.child(at)
+    editor.view.dispatch(
+      editor.state.tr.setNodeMarkup(pos, undefined, { ...attrs, align: 'right' }),
+    )
+    executeOps(editor, [{ op: 'deleteBlocks', target: { blockIndexes: [at] } }])
+    decide(editor)
+    const shown = editor.state.doc.content.content
+    expect(shown.map((n) => n.textContent)).toEqual(left)
+    for (const node of shown)
+      expect([node.attrs.align, node.attrs.blockRevision, node.attrs.pPrChange]).toEqual([
+        null,
+        null,
+        null,
+      ])
+  })
+
+  it('deleted together with a format change further down, each is recorded in its place', () => {
+    const editor = tracked()
+    const before = editor.state.doc
+    const third = before.child(0).nodeSize + before.child(1).nodeSize
+    const { attrs } = before.child(2)
+    editor.view.dispatch(
+      editor.state.tr
+        .setNodeMarkup(third, undefined, { ...attrs, align: 'right' })
+        .delete(0, before.child(0).nodeSize),
+    )
+    const recorded = editor.state.doc.content.content.map((n) => [
+      n.attrs.blockRevision?.kind ?? null,
+      n.attrs.pPrChange ? n.attrs.align : null,
+    ])
+    expect(recorded.slice(0, 4)).toEqual([
+      ['del', null],
+      [null, null],
+      [null, 'right'],
+      [null, null],
+    ])
+  })
+})
+
 describe('moveBlocks', () => {
   it('moves blocks preserving relative order and docxIndex', () => {
     const editor = createEditor(fixtureDoc())
@@ -484,6 +687,31 @@ describe('envelope validation', () => {
     expect(outcome.ok).toBe(false)
     expect(outcome.error).toContain('at least one font field')
     expect(outcome.error).toContain('usage: { op: "setFont"')
+  })
+
+  it('a part scope is refused with the reason, not ignored', () => {
+    const editor = createEditor(fixtureDoc())
+    for (const scope of ['headers', ['document', 'comments']]) {
+      const out = executeOps(editor, [
+        { op: 'findReplace', find: 'GenSpark', replace: 'X', target: { scope, blockIndexes: [0] } },
+      ])
+      expect(out.ok).toBe(false)
+      expect(out.error).toContain('is not available in this editor')
+    }
+  })
+
+  it('scope "document" is a whole-document target', () => {
+    const editor = createEditor(fixtureDoc())
+    const outcome = executeOps(editor, [
+      { op: 'setFont', target: { scope: 'document' }, bold: true },
+    ])
+    expect(outcome.ok, outcome.error).toBe(true)
+    let plain = 0
+    editor.state.doc.descendants((n) => {
+      if (n.isText && n.text?.trim() && !n.marks.some((m) => m.type.name === 'bold')) plain++
+      return true
+    })
+    expect(plain).toBe(0)
   })
 
   it('empty target rejects', () => {
