@@ -3,7 +3,7 @@ import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import type { Rect } from '../src/geometry'
 import type { IrPage, Line, Span, TableBlock, TableCellBlock, TextBlock } from '../src/ir'
-import { parseCellValue } from '../src/rebuild-xlsx/numbers'
+import { detectDecimalMark, parseCellValue } from '../src/rebuild-xlsx/numbers'
 import {
   MAX_XLSX_CELL_TEXT,
   MAX_XLSX_CELL_LINE_FEEDS,
@@ -15,7 +15,8 @@ import {
   normalizeSheetSpec,
   worksheetXml,
 } from '../src/rebuild-xlsx/workbook'
-import { ptToColumnChars, rebuildXlsx } from '../src/rebuild-xlsx/rebuild'
+import { flattenBlockText, ptToColumnChars, rebuildXlsx } from '../src/rebuild-xlsx/rebuild'
+import { splitBandRows } from '../src/rebuild-xlsx/rowsplit'
 
 const span = (text: string, over: Partial<Span> = {}): Span => ({
   text,
@@ -175,6 +176,56 @@ describe('parseCellValue', () => {
   })
 })
 
+describe('detectDecimalMark', () => {
+  /** read cells the way the rebuild does: the document's mark first, then every cell */
+  const read = (cells: string[], prose: string[] = []): Array<number | string> => {
+    const mark = detectDecimalMark(cells, prose)
+    return cells.map((c) => {
+      const v = parseCellValue(c, mark)
+      return v.kind === 'number' ? v.value : v.text
+    })
+  }
+
+  it('reads dot-grouped thousands', () => {
+    expect(read(['$450.000', '$7.200', '250', '$1.491.000'])).toEqual([450000, 7200, 250, 1491000])
+    expect(read(['1.234,56', '12,5', '-3,75%', '1,322'])).toEqual([1234.56, 12.5, -0.0375, 1.322])
+  })
+
+  it('leaves dot-decimal documents and documents without evidence as they were', () => {
+    expect(read(['1,491,000.50', '$7,200', '1.322', '45.3%'])).toEqual([
+      1491000.5, 7200, 1.322, 0.453,
+    ])
+    expect(read(['1.322', '1,322', '$7.200'])).toEqual([1.322, 1322, 7.2])
+  })
+
+  it('takes evidence from prose, but not from section numbers', () => {
+    expect(read(['1.322'], ['The contract is worth $12.500.000.'])).toEqual([1322])
+    expect(read(['1.322'], ['See clauses 1.2 and 4,5.'])).toEqual([1.322])
+  })
+
+  it('keeps ambiguous figures as text when the evidence is contradictory', () => {
+    expect(read(['1.491.000', '1,491,000', '1.322'])).toEqual([1491000, 1491000, '1.322'])
+  })
+
+  it('does not take dates or IP addresses for figures', () => {
+    const cells = ['01.02.2026', '29.12.2026', '1.2.3', '192.168.100.200']
+    expect(read([...cells, '1.322'])).toEqual([...cells, 1.322])
+  })
+
+  it('keeps the decimals and the currency of the source in the format', () => {
+    const fmt = (c: string) => {
+      const v = parseCellValue(c, 'comma')
+      return v.kind === 'number' ? v.numFmt : v.kind
+    }
+    expect(['$1.491.000', '$7.200,50', '31,10', '45,3%'].map(fmt)).toEqual([
+      '"$"#,##0',
+      '"$"#,##0.00',
+      '0.00',
+      '0.0%',
+    ])
+  })
+})
+
 // ── column width conversion ──
 
 describe('ptToColumnChars', () => {
@@ -291,6 +342,17 @@ describe('rebuildXlsx', () => {
     )
     // no slot covers the first (cover) page — sheet 1 stays clean
     expect(parts.get('xl/worksheets/sheet1.xml')).not.toContain('<headerFooter>')
+  })
+
+  it('reads every page with the decimal mark of the whole document', async () => {
+    const at = (text: string) => textBlock(text, { x0: 72, y0: 700, x1: 200, y1: 712 })
+    const { xlsx } = await rebuildXlsx([
+      page({ blocks: [at('$7.200')] }),
+      page({ index: 1, blocks: [at('$1.491.000')] }),
+    ])
+    const xml = [...(await unzip(xlsx)).values()].join('')
+    expect(xml).toContain('<v>7200</v>')
+    expect(xml).toContain('<v>1491000</v>')
   })
 
   it('maps tables to grids with merges, numbers, fills and borders', async () => {
@@ -620,6 +682,27 @@ describe('splitBandRows via rebuildXlsx (P40)', () => {
       ],
     }
   }
+
+  it('split sub-rows keep the list marker and the TOC page number (genoffice#1380)', () => {
+    const table = bandTable(4)
+    const [refCell, descCell] = table.rows[1]! as [TableCellBlock, TableCellBlock]
+    const refBlock = refCell.blocks[0] as TextBlock
+    const descBlock = descCell.blocks[0] as TextBlock
+    refBlock.list = { kind: 'bullet', level: 0, marker: '\u2022' }
+    descBlock.tocEntry = { level: 0, pageNumber: '12' }
+    const split = splitBandRows(table)
+    expect(split.rows.length).toBeGreaterThan(2)
+    const joined = (col: number) =>
+      split.rows
+        .slice(1)
+        .map((r) => r[col]!.blocks.map(flattenBlockText).join('\n'))
+        .filter((t) => t !== '')
+        .join('\n')
+    expect(joined(0)).toBe(flattenBlockText(refBlock))
+    expect(joined(1)).toBe(flattenBlockText(descBlock))
+    expect(joined(0).startsWith('\u2022 R-0\nR-1')).toBe(true)
+    expect(joined(1).endsWith('DETAIL-3\t12')).toBe(true)
+  })
 
   it('splits a glued statement band into one row per transaction', async () => {
     const { sheets } = await rebuildXlsx([page({ blocks: [bandTable(4)] })])

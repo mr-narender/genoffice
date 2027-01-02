@@ -37,6 +37,8 @@ describe('add/delete element', () => {
     expect(slide2.elements.length).toBe(before + 1)
     const el2: any = slide2.elements[slide2.elements.length - 1]
     expect(el2.type).toBe('text')
+    expect(el2.txBox).toBe(true)
+    expect(el2.presetGeometry).toBe('rect')
     expect(el2.transform.offset).toEqual(OFF)
     const text = el2.text.paragraphs
       .flatMap((p: any) => p.runs)
@@ -181,6 +183,20 @@ describe('insert-time shape options (genpptx parity)', () => {
     })
     expect(grow.anchor.originalXml).toContain('anchor="ctr"><a:spAutoFit/></a:bodyPr>')
     expect(grow.text!.autofit).toBe('resize')
+  })
+
+  it('bodyPr anchor reaches the model as well as the XML', async () => {
+    const slide = (await openPptx(fx('01_standard_business.pptx'))).deck.slides[0]!
+    const add = (anchor?: 't' | 'ctr' | 'b') =>
+      addElement(slide, {
+        kind: 'rect',
+        offset: { ...OFF },
+        ...(anchor ? { bodyPr: { anchor } } : {}),
+      })
+    expect(add('ctr').text!.anchor).toBe('middle')
+    expect(add('b').text!.anchor).toBe('bottom')
+    expect(add('t').text!.anchor).toBeUndefined()
+    expect(add().text!.anchor).toBeUndefined()
   })
 
   it('click-to-type text box: wrap="none" + spAutoFit round-trips at the PowerPoint 14.5x29pt size', async () => {

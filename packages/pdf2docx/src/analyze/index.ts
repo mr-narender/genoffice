@@ -37,8 +37,9 @@ import { classifyFloatImages, suppressTextShadowImages } from './floats'
 import { detectFootnotes } from './footnotes'
 import { extractEmptyFrames } from './frames'
 import { detectFormTables } from './form'
+import { detectColumnZones, splitByZones } from './gutters'
 import { clusterCombiningMarks, groupIntoLines } from './lines'
-import { detectListBlocks } from './lists'
+import { detectListBlocks, type ListSeq } from './lists'
 import { mergeSideBySidePanels } from './panels'
 import { encodeRgbaPng } from '../extract/png'
 import { normalizeArabicForms } from './rtl'
@@ -122,7 +123,7 @@ export { detectFootnotes, type DetectedFootnotes } from './footnotes'
 export { extractEmptyFrames, type EmptyFrame } from './frames'
 export { detectFurniture, type FurniturePage, type FurnitureResult } from './furniture'
 export { applyDecorBorders, type DecorResult } from './decor'
-export { detectListBlocks, parseListMarker } from './lists'
+export { detectListBlocks, parseListMarker, type ListSeq } from './lists'
 export { detectTocBlocks, detectTocRows } from './toc'
 export { detectVectorRegions } from './vector'
 export { pageConfidence, PAGE_CONFIDENCE_MIN, type ConfidenceSignals } from './confidence'
@@ -216,6 +217,9 @@ const COL_SEP_MIN_SECTION_COVER = 0.6
  * rows + 0.15 alignment); absolute layout keeps only tables scoring ABOVE it */
 const ABSOLUTE_STREAM_EVIDENCE_FREE_MAX = 0.7
 
+/** an image covering more than this share of the page is a backdrop, not a column obstacle */
+const BACKDROP_IMAGE_SHARE = 0.6
+
 /** images smaller than this in BOTH dimensions are decor fragments, not content */
 const MICRO_IMAGE_MAX_PT = 2.5
 
@@ -304,7 +308,7 @@ function assembleColumn(
   column: LayoutSection['columns'][number],
   singleColumn: boolean,
   pageWidthPt: number,
-  listSeq: { next: number },
+  listSeq: ListSeq,
   landscape: boolean,
   pageBodyLeftX0?: number,
   keepUnitGaps = false,
@@ -483,6 +487,9 @@ export interface AnalyzeOptions {
    * warnings (overlapping blocks) do not lower the page confidence, and weak
    * borderless tables dissolve back into positioned text */
   absoluteLayout?: boolean
+  /** shared across a document's pages so an ordered list split by a page
+   * break keeps its numbering (default: a fresh per-page state) */
+  listSeq?: ListSeq
 }
 
 export function analyzePage(extracted: ExtractedPage, opts: AnalyzeOptions = {}): IrPage {
@@ -664,44 +671,56 @@ export function analyzePage(extracted: ExtractedPage, opts: AnalyzeOptions = {})
 
   // P3 layout passes work on line units (visual lines split at column gaps)
   const prepped = clusterCombiningMarks(normalizeArabicForms(remainingChars))
-  const rawLines = groupIntoLines(prepped)
-  const units = splitIntoUnits(rawLines)
-  // checkbox form rows (P6) — checked before the stream pass: their single
-  // checkbox-led rows are exactly what the stream detector rejects by design
   const latticeBoxes = latticeTables.map((t) => t.box)
-  const { tables: formTables, remainingUnits: unitsAfterForms } = detectFormTables(
-    units,
-    shapes,
-    latticeBoxes,
-  )
-  // leaderless TOC rows (P6) — before the stream pass, whose aligned-columns
-  // heuristics would otherwise read a contents page as a table
-  const { blocks: tocRowBlocks, remainingUnits: unitsAfterToc } = detectTocRows(unitsAfterForms)
-  // rule-separated side-by-side zones (P22 A) — before the stream pass so a
-  // court caption's two stacks never dissolve into interleaved rows
-  const {
-    tables: zoneTables,
-    remainingUnits: unitsAfterZones,
-    consumedStrokes: zoneStrokes,
-  } = detectRuleSeparatedZones(
-    unitsAfterToc,
-    shapes,
-    [...latticeBoxes, ...formTables.map((t) => t.box)],
-    { pageWidthPt: extracted.widthPt, pageHeightPt: extracted.heightPt },
-  )
-  const stream = detectStreamTables(
-    unitsAfterZones,
-    shapes,
-    [...latticeBoxes, ...formTables.map((t) => t.box), ...zoneTables.map((t) => t.box)],
-    // slides place a data table BESIDE prose absolutely — their interleaved
-    // rows need the vast-valley region pass (P16 E)
-    {
-      slideRegions: extracted.widthPt > extracted.heightPt,
-      relaxKeyValue: extracted.cellData === true,
-    },
-  )
-  let streamTables = stream.tables
-  let remainingUnits = stream.remainingUnits
+  // text columns first, so no line or table is built from pieces of two
+  // neighboring columns; slides place content absolutely and stay whole
+  const pageArea = extracted.widthPt * extracted.heightPt
+  const columnZones =
+    extracted.widthPt > extracted.heightPt
+      ? []
+      : detectColumnZones(prepped, [
+          ...latticeBoxes,
+          ...extracted.images
+            .map((img) => img.box)
+            .filter((box) => rectArea(box) < BACKDROP_IMAGE_SHARE * pageArea),
+        ])
+  const regions = splitByZones(prepped, columnZones).map((chars) => {
+    const rawLines = groupIntoLines(chars)
+    // checkbox form rows (P6) — checked before the stream pass: their single
+    // checkbox-led rows are exactly what the stream detector rejects by design
+    const forms = detectFormTables(splitIntoUnits(rawLines), shapes, latticeBoxes)
+    // leaderless TOC rows (P6) — before the stream pass, whose aligned-columns
+    // heuristics would otherwise read a contents page as a table
+    const toc = detectTocRows(forms.remainingUnits)
+    // rule-separated side-by-side zones (P22 A) — before the stream pass so a
+    // court caption's two stacks never dissolve into interleaved rows
+    const zones = detectRuleSeparatedZones(
+      toc.remainingUnits,
+      shapes,
+      [...latticeBoxes, ...forms.tables.map((t) => t.box)],
+      { pageWidthPt: extracted.widthPt, pageHeightPt: extracted.heightPt },
+    )
+    const stream = detectStreamTables(
+      zones.remainingUnits,
+      shapes,
+      [...latticeBoxes, ...forms.tables.map((t) => t.box), ...zones.tables.map((t) => t.box)],
+      // slides place a data table BESIDE prose absolutely — their interleaved
+      // rows need the vast-valley region pass (P16 E)
+      {
+        slideRegions: extracted.widthPt > extracted.heightPt,
+        relaxKeyValue: extracted.cellData === true,
+      },
+    )
+    return { rawLines, forms, toc, zones, stream }
+  })
+  const rawLines = regions.flatMap((r) => r.rawLines)
+  const formTables = regions.flatMap((r) => r.forms.tables)
+  const tocRowBlocks = regions.flatMap((r) => r.toc.blocks)
+  const zoneTables = regions.flatMap((r) => r.zones.tables)
+  const zoneStrokes = new Set(regions.flatMap((r) => [...r.zones.consumedStrokes]))
+  const unitsAfterZones = regions.flatMap((r) => r.zones.remainingUnits)
+  let streamTables = regions.flatMap((r) => r.stream.tables)
+  let remainingUnits = regions.flatMap((r) => r.stream.remainingUnits)
   // absolute layout: a borderless candidate backed by neither rulings nor
   // banding is far likelier a grid of labels than a table. Positioned text
   // boxes reproduce it faithfully; a wrong table grid wrecks the slide — every
@@ -867,8 +886,10 @@ export function analyzePage(extracted: ExtractedPage, opts: AnalyzeOptions = {})
     tocRowBlocks.length === 0 &&
     floats.length === 0
 
-  // page-unique sequence ids for ordered-list runs (rebuild maps them to numIds)
-  const listSeq = { next: 0 }
+  // document-unique sequence ids for ordered-list runs (rebuild maps them to
+  // numIds); a run split by a page break continues on the next page
+  const listSeq: ListSeq = opts.listSeq ?? { next: 0 }
+  const carriedRun = listSeq.lastOrdered
   /** vertical strokes consumed as w:cols separators (P14 C) */
   const sepStrokes = new Set<Stroke>()
   let sections: PageSection[]
@@ -903,8 +924,18 @@ export function analyzePage(extracted: ExtractedPage, opts: AnalyzeOptions = {})
   } else {
     // page-level left edge for the weak-bullet indent evidence (P20): slide
     // layouts pin a dash sub-bullet group into a section of its own, so the
-    // column has no plain neighbours to judge the indent against
-    const pageBodyLeftX0 = median(layout.flatMap((ls) => ls.columns.map((c) => c.box.x0)))
+    // column has no plain neighbours to judge the indent against. Only the
+    // single-column sections define one: in a multi-column section the
+    // median lands BETWEEN two real column edges, so it is neither column's
+    // left edge and measures weak bullets against nothing they are indented
+    // from. Two identical dash-bullet columns then get opposite verdicts, and
+    // the one right of the median becomes a bulleted list however flush it
+    // sits with its own column edge. There each column judges against its
+    // own left edge instead.
+    const singleColumnX0s = layout
+      .filter((ls) => ls.columns.length === 1)
+      .map((ls) => ls.columns[0]!.box.x0)
+    const pageBodyLeftX0 = singleColumnX0s.length > 0 ? median(singleColumnX0s) : undefined
     sections = layout.map((ls) => {
       const orderedColumns = ls.dir === 'rtl' ? [...ls.columns].reverse() : ls.columns
       return {
@@ -916,7 +947,7 @@ export function analyzePage(extracted: ExtractedPage, opts: AnalyzeOptions = {})
             extracted.widthPt,
             listSeq,
             extracted.widthPt > extracted.heightPt,
-            pageBodyLeftX0,
+            ls.columns.length > 1 ? c.box.x0 : (pageBodyLeftX0 ?? c.box.x0),
             opts.absoluteLayout === true,
           ),
         ),
@@ -981,6 +1012,9 @@ export function analyzePage(extracted: ExtractedPage, opts: AnalyzeOptions = {})
   if (warnings.length > 0) base.warnings = warnings
   base.sections = sections
   base.blocks = flattenSections(sections)
+  // a run only carries across the page it ended on; a page without it in
+  // between means a later "N+1." paragraph is a heading again
+  if (listSeq.lastOrdered === carriedRun) listSeq.lastOrdered = undefined
 
   // card regions (P20): portrait flow pages only — landscape/slide pages pin
   // their text absolutely too, so plate and text cannot drift apart there

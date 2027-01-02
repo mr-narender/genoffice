@@ -1,5 +1,6 @@
 import JSZip from 'jszip'
 import { assertZipInflatesWithinLimits, assertZipWithinLimits } from '@genoffice/docx-engine'
+import { ommlToText } from '@genoffice/pptx-engine'
 import { resolveTarget } from './opc'
 import { XMLParser } from 'fast-xml-parser'
 
@@ -9,6 +10,14 @@ import { XMLParser } from 'fast-xml-parser'
 // tag name they lose that position, and a deck's soft breaks and field text land in the wrong place.
 const parser = new XMLParser({
   ignoreAttributes: true,
+  trimValues: false,
+  parseTagValue: false,
+  preserveOrder: true,
+  removeNSPrefix: true,
+})
+
+const notesParser = new XMLParser({
+  ignoreAttributes: false,
   trimValues: false,
   parseTagValue: false,
   preserveOrder: true,
@@ -46,7 +55,25 @@ function slideNumber(path: string): number {
 }
 
 async function presentationSlideEntries(zip: JSZip): Promise<(string | null)[] | null> {
-  const presXml = await zipText(zip, 'ppt/presentation.xml')
+  let presentationPath = 'ppt/presentation.xml'
+  const packageRels = await zipText(zip, '_rels/.rels')
+  if (packageRels) {
+    const root = manifestParser.parse(packageRels)
+    for (const rel of asArray(root.Relationships?.Relationship) as Record<string, string>[]) {
+      if (
+        !String(rel['@_Type'] ?? '').endsWith('/officeDocument') ||
+        String(rel['@_TargetMode'] ?? '').toLowerCase() === 'external'
+      )
+        continue
+      const target = String(rel['@_Target'] ?? '')
+      const resolved = target ? resolveTarget('', target) : ''
+      if (resolved) {
+        presentationPath = resolved
+        break
+      }
+    }
+  }
+  const presXml = await zipText(zip, presentationPath)
   if (presXml === undefined) return null
   const pres = manifestParser.parse(presXml) as {
     presentation?: {
@@ -56,7 +83,7 @@ async function presentationSlideEntries(zip: JSZip): Promise<(string | null)[] |
   const slideIds = asArray(pres.presentation?.sldIdLst?.sldId)
 
   const rels = new Map<string, { target: string; type: string; external: boolean }>()
-  const relsXml = await zipText(zip, 'ppt/_rels/presentation.xml.rels')
+  const relsXml = await zipText(zip, presentationPath.replace(/([^/]+)$/, '_rels/$1.rels'))
   if (relsXml) {
     const doc = manifestParser.parse(relsXml) as {
       Relationships?: { Relationship?: Record<string, string> | Record<string, string>[] }
@@ -77,7 +104,7 @@ async function presentationSlideEntries(zip: JSZip): Promise<(string | null)[] |
     const rel = rels.get(relationshipId(sldId))
     entries.push(
       rel && !rel.external && rel.target && rel.type.endsWith('/slide')
-        ? resolveTarget('ppt/presentation.xml', rel.target)
+        ? resolveTarget(presentationPath, rel.target)
         : null,
     )
   }
@@ -99,15 +126,19 @@ const NOTES_SLIDE_REL =
   'http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide'
 
 async function notesXmlForSlide(zip: JSZip, slidePath: string): Promise<string | undefined> {
-  const slash = slidePath.lastIndexOf('/')
-  const relsPath = `${slidePath.slice(0, slash)}/_rels/${slidePath.slice(slash + 1)}.rels`
+  const relsPath = slidePath.replace(/([^/]+)$/, '_rels/$1.rels')
   const relsXml = await zipText(zip, relsPath)
   if (!relsXml) return undefined
   const doc = manifestParser.parse(relsXml) as {
     Relationships?: { Relationship?: Record<string, string> | Record<string, string>[] }
   }
   for (const rel of asArray(doc.Relationships?.Relationship)) {
-    if (String(rel['@_Type'] ?? '') !== NOTES_SLIDE_REL) continue
+    const type = String(rel['@_Type'] ?? '')
+    if (
+      type !== NOTES_SLIDE_REL &&
+      type !== 'http://purl.oclc.org/ooxml/officeDocument/relationships/notesSlide'
+    )
+      continue
     if (String(rel['@_TargetMode'] ?? '').toLowerCase() === 'external') continue
     const target = String(rel['@_Target'] ?? '')
     return target ? zipText(zip, resolveTarget(slidePath, target)) : undefined
@@ -115,14 +146,71 @@ async function notesXmlForSlide(zip: JSZip, slidePath: string): Promise<string |
   return undefined
 }
 
+const MATH_TAG_RE = /<(\/?)a14:m(?=[\s/>])[^<>]*>/g
+
+/**
+ * Put each equation's one-line reading where its OMML stands, as the slide model does: the m:t
+ * tokens on their own would read a fraction 1/2 as 12. The a14:m element stays, for mcBranch.
+ * One pass over the tags, so markup with unclosed equations stays cheap; an equation with no
+ * reading keeps its markup.
+ */
+function readEquations(xml: string): string {
+  let out = ''
+  let copied = 0
+  let start = -1
+  for (const tag of xml.matchAll(MATH_TAG_RE)) {
+    if (!tag[1]) {
+      if (!tag[0].endsWith('/>')) start = tag.index + tag[0].length
+      continue
+    }
+    if (start < 0) continue
+    const text = ommlToText(xml.slice(start, tag.index))
+    if (text) {
+      const escaped = text.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      out += `${xml.slice(copied, start)}<a:t>${escaped}</a:t>`
+      copied = tag.index
+    }
+    start = -1
+  }
+  return out + xml.slice(copied)
+}
+
 /** body placeholder only: the notes page's slide-number field would read as a stray digit */
 function notesParagraphs(notesXml: string): string[] {
   const out: string[] = []
-  for (const m of notesXml.matchAll(/<p:sp>[\s\S]*?<\/p:sp>/g)) {
-    if (!/<p:ph\b[^>]*type="body"/.test(m[0])) continue
-    collectParagraphs(parser.parse(m[0]), out)
+  type Node = Record<string, unknown>
+  const child = (nodes: Node[], name: string): Node[] =>
+    (nodes.find((node) => Array.isArray(node[name]))?.[name] as Node[] | undefined) ?? []
+  const tree = notesParser.parse(readEquations(notesXml)) as Node[]
+  const shapes = child(child(child(tree, 'notes'), 'cSld'), 'spTree')
+  const walkShapes = (nodes: Node[]): void => {
+    for (const shape of nodes) {
+      if (Array.isArray(shape.grpSp)) walkShapes(shape.grpSp as Node[])
+      if (Array.isArray(shape.AlternateContent))
+        walkShapes(mcBranch(shape.AlternateContent) as Node[])
+      if (!Array.isArray(shape.sp)) continue
+      const children = shape.sp as Node[]
+      const properties = child(child(children, 'nvSpPr'), 'nvPr')
+      const placeholder = properties.find((node) => Array.isArray(node.ph))
+      const attributes = placeholder?.[':@'] as Record<string, string> | undefined
+      if (attributes?.['@_type'] !== 'body') continue
+      collectParagraphs(child(children, 'txBody'), out)
+    }
   }
+  walkShapes(shapes)
   return out
+}
+
+/** whether an a14:m equation (prefix stripped by the parser) sits anywhere below these nodes */
+function hasEquation(nodes: readonly unknown[]): boolean {
+  return nodes.some(
+    (node) =>
+      node != null &&
+      typeof node === 'object' &&
+      Object.entries(node).some(
+        ([key, value]) => Array.isArray(value) && (key === 'm' || hasEquation(value)),
+      ),
+  )
 }
 
 /**
@@ -130,6 +218,9 @@ function notesParagraphs(notesXml: string): string[] {
  * producer wrote one, else the first Choice. Reading both branches would duplicate
  * every run and every picture the element carries. The parser strips namespace
  * prefixes, so the branches arrive as AlternateContent / Choice / Fallback.
+ *
+ * A Choice with an equation wins over its Fallback: PowerPoint wraps the whole shape or
+ * table that holds one, and the Fallback is a picture of it with a blank run for text.
  */
 function mcBranch(value: readonly unknown[]): readonly unknown[] {
   let choice: readonly unknown[] | undefined
@@ -137,7 +228,10 @@ function mcBranch(value: readonly unknown[]): readonly unknown[] {
     if (entry == null || typeof entry !== 'object') continue
     for (const [key, branch] of Object.entries(entry)) {
       if (key === 'Fallback') return Array.isArray(branch) ? branch : []
-      if (key === 'Choice' && !choice && Array.isArray(branch)) choice = branch
+      if (key === 'Choice' && !choice && Array.isArray(branch)) {
+        if (hasEquation(branch)) return branch
+        choice = branch
+      }
     }
   }
   return choice ?? []
@@ -209,7 +303,7 @@ interface SlideSection {
 }
 
 function slideSection(heading: string, xml: string, notesXml?: string): SlideSection {
-  const tree = parser.parse(xml)
+  const tree = parser.parse(readEquations(xml))
   const paras: string[] = []
   collectParagraphs(tree, paras)
   const notes = notesXml ? notesParagraphs(notesXml) : []

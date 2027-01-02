@@ -3,7 +3,9 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
 import { TextSelection } from '@tiptap/pm/state'
+import { generateParagraphXml } from '@genoffice/docx-engine'
 import { editorExtensions } from '../src/renderer/editor/extensions'
+import { pmNodeToGeneratedBlock } from '../src/renderer/editor/convert'
 import {
   activeBidi,
   alignAttrFor,
@@ -14,6 +16,9 @@ import {
   setSelectionAlign,
 } from '../src/renderer/editor/direction'
 import { en } from '../src/renderer/i18n/ribbon/en'
+import { ribbonControl } from '../src/renderer/commands/ribbon-controls'
+
+;(globalThis as { CSS?: unknown }).CSS ??= { escape: (s: string) => s }
 
 interface JsonNode {
   type: string
@@ -193,6 +198,21 @@ describe('AutoDirectionExtension', () => {
     editor.destroy()
   })
 
+  it('a paragraph turned left-to-right under a right-to-left style says so in the file', () => {
+    const editor = createEditor([para('', { bidiInherited: true, bidiInferred: true })])
+    select(editor, 1)
+    editor.commands.insertContent('Hello')
+    expect(attrsOf(editor, 0)).toMatchObject({ bidi: false, bidiInherited: false, bidiOff: true })
+    const xml = generateParagraphXml(pmNodeToGeneratedBlock(editor.state.doc.child(0).toJSON()), {
+      headingStyleIds: new Map<number, string>(),
+      allocateHyperlinkRel: () => 'rId1',
+    })
+    expect(xml).toContain('<w:bidi w:val="0"/>')
+    setParagraphDirection(editor, 'rtl')
+    expect(attrsOf(editor, 0)).toMatchObject({ bidi: true, bidiOff: false })
+    editor.destroy()
+  })
+
   it('does not touch paragraphs that already contain strong text', () => {
     const editor = createEditor([para('Hello ')])
     select(editor, editor.state.doc.child(0).nodeSize - 1)
@@ -355,12 +375,9 @@ describe('ribbon direction buttons carry translated aria-labels', () => {
     expect(en.ribbonDirRtlTip).toMatch(/right.*left/i)
   })
 
-  it('wires both buttons with data-tip and aria-label (no new keys)', () => {
-    const ribbon = readFileSync(join(__dirname, '../src/renderer/components/Ribbon.tsx'), 'utf8')
-    for (const key of ['ribbonDirLtrTip', 'ribbonDirRtlTip']) {
-      expect(ribbon).toContain(`aria-label={t('${key}')}`)
-      expect(ribbon).toContain(`data-tip={t('${key}')}`)
-    }
+  it('names both buttons from those keys (no new keys)', () => {
+    expect(ribbonControl('direction-ltr').tip).toBe('ribbonDirLtrTip')
+    expect(ribbonControl('direction-rtl').tip).toBe('ribbonDirRtlTip')
   })
 })
 

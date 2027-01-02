@@ -15,6 +15,10 @@
 import type { EditParagraph } from '../../shared/ipc'
 import { FONT_SIZE_PT_MIN, FONT_SIZE_PT_MAX } from '@genoffice/pptx-ops/font-size'
 import { interpretLayoutScript } from './layout-script-interpreter'
+import { boundedJsonStringify, truncateString } from './bounded-json'
+// Debug output that flows into the next model request, per script run.
+const LOG_MAX_TOTAL_CHARS = 20_000
+const LOG_MAX_ENTRY_CHARS = 4_000
 
 export interface LayoutScriptElement {
   id: string
@@ -52,6 +56,16 @@ export interface LayoutOp {
   /** Group child: applied via the per-element in-group transform IPC instead of the batch */
   groupId?: string
 }
+
+const STYLE_PATCH_FIELDS: readonly string[] = [
+  'fontSize',
+  'color',
+  'bold',
+  'italic',
+  'underline',
+  'fontFamily',
+  'align',
+]
 
 /** setStyle's style-override fields (pass only what changes; align is set on the paragraph, the rest override per run) */
 export interface SlideStylePatch {
@@ -242,6 +256,14 @@ export function runLayoutScript(
     const key = String(id)
     const el = guard('setStyle', id)
     const p = (patch ?? {}) as Record<string, unknown>
+    // A field that is not a style (`row: 0`) is a part of the element being picked, which this
+    // cannot do: left unsaid, the style meant for one row lands on all the element's text.
+    const unknown = Object.keys(p).filter((k) => !STYLE_PATCH_FIELDS.includes(k))
+    if (unknown.length) {
+      throw new Error(
+        `setStyle("${key}"): unknown field ${unknown.map((k) => `"${k}"`).join(', ')}; the fields are ${STYLE_PATCH_FIELDS.join('/')} and they apply to all the element's text (a table: every cell)`,
+      )
+    }
     const style: SlideStylePatch = {}
     if (p.fontSize !== undefined) {
       const n = reqNum(`setStyle("${key}")`, 'fontSize', p.fontSize)
@@ -311,9 +333,23 @@ export function runLayoutScript(
     edits.push({ kind: 'stroke', id: key, stroke: { color: hex, widthPt }, ...grp })
   }
 
+  // Entries are count-capped AND byte-capped: 50 entries of unbounded size
+  // let a script push 100+ MB of text into the next model request. The
+  // serializer is size-bounded: it stops at the entry cap instead of
+  // materializing the full JSON first (a {x:o, y:o} doubling chain made
+  // JSON.stringify build a ~25 MB string before the slice ran).
+  let logChars = 0
   const log = (...args: unknown[]) => {
-    if (logs.length >= 50) return
-    logs.push(args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '))
+    if (logs.length >= 50 || logChars >= LOG_MAX_TOTAL_CHARS) return
+    const entry = args
+      .map((a) =>
+        typeof a === 'string'
+          ? truncateString(a, LOG_MAX_ENTRY_CHARS)
+          : (boundedJsonStringify(a, LOG_MAX_ENTRY_CHARS) ?? ''),
+      )
+      .join(' ')
+    logs.push(entry)
+    logChars += entry.length
   }
 
   let returned: unknown
@@ -331,14 +367,18 @@ export function runLayoutScript(
       log,
     })
   } catch (err) {
+    // Errors echo back to the model too — keep them inside the same per-entry cap
     const msg = err instanceof Error ? err.message : String(err)
-    return { ops: [], edits: [], logs, error: msg }
+    return { ops: [], edits: [], logs, error: truncateString(msg, LOG_MAX_ENTRY_CHARS) }
   }
 
   let returnedStr: string | undefined
   if (returned !== undefined) {
     try {
-      returnedStr = typeof returned === 'string' ? returned : JSON.stringify(returned)
+      returnedStr =
+        typeof returned === 'string'
+          ? truncateString(returned, LOG_MAX_ENTRY_CHARS)
+          : (boundedJsonStringify(returned, LOG_MAX_ENTRY_CHARS) ?? '')
     } catch {
       returnedStr = String(returned)
     }

@@ -2,22 +2,42 @@ import type { AgentMessage, AgentToolCall, AgentToolDef } from '@genoffice/agent
 import { aiFetch } from '../fetch'
 import { httpBodyDetail } from '../http-error'
 import { gensparkAttributionHeaders, opencodeSessionHeaders } from '../providers'
-import type { AiChatResponse, AiProviderConfig } from '../types'
-import { createStreamWatchdog, type StreamWatchdog } from '../watchdog'
+import type { AiChatResponse, AiProviderConfig, AiTokenUsage } from '../types'
+import { createEndpointWatchdog, type StreamWatchdog } from '../watchdog'
 import { toGeminiSchema } from './gemini-schema'
 import {
   endpointUrl,
   isPlainObject,
   jsonBodyInsteadOfSse,
+  OPENAI_REASONING_SIGNATURE_PREFIX,
   readCappedResponseText,
   sseErrorText,
-  sseLines,
+  sseDataEvents,
   throwIfCreditsNotice,
   throwIfToolCountOverBudget,
+  usageCount,
   type StreamCallbacks,
 } from './shared'
 
 export const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+
+interface GeminiUsage {
+  promptTokenCount?: unknown
+  candidatesTokenCount?: unknown
+  cachedContentTokenCount?: unknown
+}
+
+/** Merge a Gemini usageMetadata object into an accumulator (every stream chunk carries
+ * one; the last chunk's counts are the turn's totals). */
+function mergeGeminiUsage(target: AiTokenUsage, usage: GeminiUsage | undefined): void {
+  if (!usage) return
+  const input = usageCount(usage.promptTokenCount)
+  const output = usageCount(usage.candidatesTokenCount)
+  const cached = usageCount(usage.cachedContentTokenCount)
+  if (input !== undefined) target.inputTokens = input
+  if (output !== undefined) target.outputTokens = output
+  if (cached !== undefined) target.cacheReadTokens = cached
+}
 
 // Gemini 3 rejects a model turn whose first functionCall lacks its thoughtSignature;
 // calls that never had one (other provider's history) go back with Google's bypass sentinel.
@@ -63,7 +83,13 @@ function geminiContents(messages: AgentMessage[]): unknown[] {
       const parts: unknown[] = []
       if (m.text) parts.push({ text: m.text })
       for (const [i, call] of (m.toolCalls ?? []).entries()) {
-        const signature = call.signature ?? (i === 0 ? SKIP_SIGNATURE : undefined)
+        // Ignore signatures tagged by another protocol (e.g. OpenAI Responses
+        // encrypted reasoning): Gemini validates thoughtSignature as base64 bytes.
+        const geminiSignature =
+          call.signature && !call.signature.startsWith(OPENAI_REASONING_SIGNATURE_PREFIX)
+            ? call.signature
+            : undefined
+        const signature = geminiSignature ?? (i === 0 ? SKIP_SIGNATURE : undefined)
         parts.push({
           functionCall: { name: call.name, args: call.input },
           ...(signature ? { thoughtSignature: signature } : {}),
@@ -103,17 +129,20 @@ function emitGeminiJsonMessage(bodyText: string, cb: StreamCallbacks): void {
       finishReason?: string
     }>
     promptFeedback?: { blockReason?: string }
+    usageMetadata?: GeminiUsage
     error?: { message?: string } | string
   }>
   let emitted = false
   let toolCallCount = 0
   let stopReason: string | undefined
   let abnormalFinish: string | undefined
+  const usage: AiTokenUsage = {}
   for (const event of events) {
     if (event.error) throw new Error(sseErrorText(event.error, 'Gemini error'))
     if (event.promptFeedback?.blockReason) {
       throw new Error(`Gemini blocked the prompt (${event.promptFeedback.blockReason})`)
     }
+    mergeGeminiUsage(usage, event.usageMetadata)
     const finishReason = event.candidates?.[0]?.finishReason
     if (finishReason === 'MAX_TOKENS') stopReason = 'max_tokens'
     else if (finishReason && finishReason !== 'STOP') abnormalFinish = finishReason
@@ -139,11 +168,21 @@ function emitGeminiJsonMessage(bodyText: string, cb: StreamCallbacks): void {
     )
   }
   if (stopReason) cb.onStopReason?.(stopReason)
+  if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) cb.onUsage?.(usage)
 }
 
 /** Per-endpoint request shaping resolved from the provider registry. */
 export interface GeminiRequestOptions {
   omitTemperature?: boolean | undefined
+  /** static headers a user-hosted Gemini-shaped endpoint needs (merged last, so they win) */
+  headers?: Record<string, string> | undefined
+  /** stream idle budget override for slow local servers */
+  idleTimeoutMs?: number | undefined
+  /** generationConfig.thinkingConfig.thinkingLevel for the 3/4.x families
+   * (their docs reject the 2.5-era thinkingBudget); absent = the model's
+   * dynamic default. The level only exists nested under thinkingConfig: a
+   * flat generationConfig.thinkingLevel is an unknown field and a 400. */
+  thinkingLevel?: string | undefined
 }
 
 export async function streamGemini(
@@ -156,7 +195,7 @@ export async function streamGemini(
   baseUrl = GEMINI_BASE_URL,
   options: GeminiRequestOptions = {},
 ): Promise<void> {
-  const wd = createStreamWatchdog(cb.signal)
+  const wd = createEndpointWatchdog(cb.signal, options.idleTimeoutMs, cb.onActivity)
   return wd.guard(() =>
     geminiTurn(config, system, messages, tools, maxTokens, cb, baseUrl, wd, options),
   )
@@ -186,6 +225,7 @@ async function geminiTurn(
       'x-goog-api-key': config.apiKey,
       ...gensparkAttributionHeaders(baseUrl),
       ...opencodeSessionHeaders(baseUrl, cb.sessionId),
+      ...options.headers,
     },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: system }] },
@@ -210,6 +250,9 @@ async function geminiTurn(
       // so omit our hard-coded 0.3 for those models via omitTemperature.
       generationConfig: {
         ...(options.omitTemperature ? {} : { temperature: 0.3 }),
+        ...(options.thinkingLevel
+          ? { thinkingConfig: { thinkingLevel: options.thinkingLevel } }
+          : {}),
         maxOutputTokens: maxTokens,
       },
     }),
@@ -231,29 +274,26 @@ async function geminiTurn(
   let sawFinish = false
   let emitted = false
   let toolCallCount = 0
-  for await (const line of sseLines(response.body, onBytes)) {
-    if (!line.startsWith('data:')) continue
-    const payload = line.slice(5).trim()
-    if (!payload) continue
-    // A truncated frame or a non-JSON keep-alive from a proxy should skip
-    // that event, not kill the entire AI turn with a parser error.
-    let event
-    try {
-      event = JSON.parse(payload) as {
-        candidates?: Array<{
-          content?: { parts?: GeminiPart[] }
-          finishReason?: string
-        }>
-        promptFeedback?: { blockReason?: string }
-        error?: { message?: string } | string
-      }
-    } catch {
-      continue
+  const turnUsage: AiTokenUsage = {}
+  for await (const sse of sseDataEvents(response.body, onBytes)) {
+    // A truncated frame or a non-JSON keep-alive from a proxy skips that event
+    // rather than killing the turn.
+    if (sse.json === undefined) continue
+    const event = sse.json as {
+      candidates?: Array<{
+        content?: { parts?: GeminiPart[] }
+        finishReason?: string
+      }>
+      promptFeedback?: { blockReason?: string }
+      usageMetadata?: GeminiUsage
+      error?: { message?: string } | string
     }
     if (event.error) throw new Error(sseErrorText(event.error, 'Gemini stream error'))
     if (event.promptFeedback?.blockReason) {
       throw new Error(`Gemini blocked the prompt (${event.promptFeedback.blockReason})`)
     }
+    // every chunk carries usageMetadata; later chunks supersede earlier ones
+    mergeGeminiUsage(turnUsage, event.usageMetadata)
     const finishReason = event.candidates?.[0]?.finishReason
     if (finishReason) sawFinish = true
     if (finishReason === 'MAX_TOKENS') stopReason = 'max_tokens'
@@ -284,6 +324,8 @@ async function geminiTurn(
     throw new Error('Gemini stream ended before a finishReason')
   }
   if (stopReason) cb.onStopReason?.(stopReason)
+  if (turnUsage.inputTokens !== undefined || turnUsage.outputTokens !== undefined)
+    cb.onUsage?.(turnUsage)
 }
 
 export async function chatGemini(
@@ -303,11 +345,17 @@ export async function chatGemini(
       'x-goog-api-key': config.apiKey,
       ...gensparkAttributionHeaders(baseUrl),
       ...opencodeSessionHeaders(baseUrl),
+      ...options.headers,
     },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: system }] },
       contents: [{ role: 'user', parts: [{ text: user }] }],
-      generationConfig: { ...(options.omitTemperature ? {} : { temperature: 0.3 }) },
+      generationConfig: {
+        ...(options.omitTemperature ? {} : { temperature: 0.3 }),
+        ...(options.thinkingLevel
+          ? { thinkingConfig: { thinkingLevel: options.thinkingLevel } }
+          : {}),
+      },
     }),
   })
   wd.touch()

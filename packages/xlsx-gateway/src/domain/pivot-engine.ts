@@ -8,6 +8,7 @@ import type {
 import { allowedByValueFilter, matchesLabelFilter } from './pivot-filters'
 import { evaluatePivotFormula, parsePivotFormula, type PivotFormulaAst } from './pivot-formula'
 import { groupLabel } from './pivot-grouping'
+import { showDataAsNeedsBaseField, showDataAsReadsEmptyAsZero } from './pivot-value-modes'
 
 /// Recomputes a pivot table's DATA AREA from fresh source values, keeping the
 /// file's recorded layout (rowItems/colItems). Layout drift — new or renamed
@@ -86,13 +87,17 @@ function aggregate(subtotal: string, values: readonly SourceCell[]): number | nu
     .map((value) => (typeof value === 'number' ? value : Number(String(value ?? '').trim())))
     .filter((value, index) => {
       const raw = values[index]
-      return raw !== null && raw !== undefined && raw !== '' && Number.isFinite(value)
+      if (raw === null || raw === undefined) return false
+      // Number('') is 0: whitespace-only text is a string cell, not the number zero.
+      if (typeof raw === 'string' && raw.trim() === '') return false
+      return Number.isFinite(value)
     })
   switch (subtotal) {
     case 'countNums':
       return numbers.length
     case 'sum':
-      return numbers.reduce((total, value) => total + value, 0)
+      // No numbers is a blank cell, not the number zero, as in pivot-layout's bake.
+      return numbers.length === 0 ? null : numbers.reduce((total, value) => total + value, 0)
     case 'average':
       return numbers.length === 0 ? null : numbers.reduce((t, v) => t + v, 0) / numbers.length
     case 'max':
@@ -105,6 +110,24 @@ function aggregate(subtotal: string, values: readonly SourceCell[]): number | nu
         : numbers.reduce((min, value) => Math.min(min, value), Infinity)
     case 'product':
       return numbers.length === 0 ? null : numbers.reduce((t, v) => t * v, 1)
+    case 'var':
+    case 'stdDev': {
+      // STDEV/VAR are sample statistics (n-1); Excel yields #DIV/0! for n<2,
+      // which this engine expresses as a blank cell (null), like every other
+      // empty-bucket case. Keep the arithmetic in sync with pivot-layout's bake.
+      if (numbers.length < 2) return null
+      const mean = numbers.reduce((t, v) => t + v, 0) / numbers.length
+      const variance =
+        numbers.reduce((t, v) => t + (v - mean) * (v - mean), 0) / (numbers.length - 1)
+      return subtotal === 'var' ? variance : Math.sqrt(variance)
+    }
+    case 'varp':
+    case 'stdDevp': {
+      if (numbers.length === 0) return null
+      const mean = numbers.reduce((t, v) => t + v, 0) / numbers.length
+      const variance = numbers.reduce((t, v) => t + (v - mean) * (v - mean), 0) / numbers.length
+      return subtotal === 'varp' ? variance : Math.sqrt(variance)
+    }
     default:
       throw new PivotRefreshError(`Aggregation "${subtotal}" does not support recompute.`)
   }
@@ -165,31 +188,42 @@ export function recomputePivotData(
   // placed into the recorded layout. Growth is a separate step
   // (growPivotDefinition) — recompute itself stays fail-closed; callers grow
   // first, then recompute.
+  // Each member key gets a number, and every row stores that number per axis
+  // field, so the raw values are grouped and keyed only once.
   const axisFieldSet = axisFields(definition)
+  const memberIds = new Map<number, Map<string, number>>()
+  const rowMembers = new Map<number, Int32Array>()
   for (const field of axisFieldSet) {
-    const known = new Set(definition.fields[field]?.sharedItems.map(groupKey) ?? [])
-    for (const row of rows) {
-      if (!known.has(sourceKey(definition, field, row[field]))) {
+    const known = new Map(
+      definition.fields[field]?.sharedItems.map((item, index) => [groupKey(item), index]) ?? [],
+    )
+    const members = new Int32Array(rows.length)
+    memberIds.set(field, known)
+    rowMembers.set(field, members)
+    for (const [rowIndex, row] of rows.entries()) {
+      const member = known.get(sourceKey(definition, field, row[field]))
+      if (member === undefined) {
         throw new PivotRefreshError(
           `The source data column "${definition.fields[field]?.name}" contains a new item not in the cache ` +
             `("${String(row[field])}") — refresh the layout in Excel before it can be recomputed.`,
         )
       }
+      members[rowIndex] = member
     }
   }
 
   // Hidden items filter out their rows everywhere (including totals).
-  const hiddenKeys = new Map<number, Set<string>>()
+  const hiddenMembers = new Map<number, Set<number>>()
   for (const field of axisFieldSet) {
-    const hidden = new Set<string>()
+    const hidden = new Set<number>()
     for (const item of definition.fieldItems[field] ?? []) {
       if (!item.hidden || item.x === null) continue
       const shared = definition.fields[field]?.sharedItems[item.x]
-      if (shared !== undefined) hidden.add(groupKey(shared))
+      if (shared !== undefined) hidden.add(memberIds.get(field)!.get(groupKey(shared))!)
     }
-    if (hidden.size > 0) hiddenKeys.set(field, hidden)
+    if (hidden.size > 0) hiddenMembers.set(field, hidden)
   }
-  const pagePredicates: AxisPredicate[] = []
+  const pageMembers: { field: number; member: number }[] = []
   for (const page of definition.pageFields) {
     if (page.item === null) continue
     const item = definition.fieldItems[page.field]?.[page.item]
@@ -200,28 +234,51 @@ export function recomputePivotData(
     if (shared === undefined) {
       throw new PivotRefreshError('The selected report filter item cannot be resolved.')
     }
-    pagePredicates.push({ field: page.field, key: groupKey(shared) })
+    pageMembers.push({
+      field: page.field,
+      member: memberIds.get(page.field)!.get(groupKey(shared))!,
+    })
   }
 
-  const visibleRows = rows.filter((row) => {
-    for (const [field, hidden] of hiddenKeys) {
-      if (hidden.has(sourceKey(definition, field, row[field]))) return false
+  const visibleRows = [...rows.keys()].filter((row) => {
+    for (const [field, hidden] of hiddenMembers) {
+      if (hidden.has(rowMembers.get(field)![row]!)) return false
     }
-    for (const page of pagePredicates) {
-      if (sourceKey(definition, page.field, row[page.field]) !== page.key) return false
+    for (const page of pageMembers) {
+      if (rowMembers.get(page.field)![row] !== page.member) return false
     }
     return true
   })
 
+  // Row numbers bucketed by member, one lazily built index per combination of
+  // fixed fields, so that a cell visits only its own rows (in source order).
+  const rowIndexes = new Map<string, Map<string, number[]>>()
+  const matchingRows = (predicates: readonly AxisPredicate[]): readonly number[] => {
+    const fixed = new Map<number, number>()
+    for (const { field, key } of predicates) {
+      const member = memberIds.get(field)?.get(key)
+      if (member === undefined || (fixed.get(field) ?? member) !== member) return []
+      fixed.set(field, member)
+    }
+    if (fixed.size === 0) return visibleRows
+    const fields = [...fixed.keys()].sort((a, b) => a - b)
+    const indexKey = fields.join()
+    let index = rowIndexes.get(indexKey)
+    if (!index) {
+      index = new Map()
+      const columns = fields.map((field) => rowMembers.get(field)!)
+      for (const row of visibleRows) {
+        const bucketKey = columns.map((members) => members[row]).join()
+        const bucket = index.get(bucketKey)
+        if (bucket) bucket.push(row)
+        else index.set(bucketKey, [row])
+      }
+      rowIndexes.set(indexKey, index)
+    }
+    return index.get(fields.map((field) => fixed.get(field)).join()) ?? []
+  }
   const matchingValues = (predicates: readonly AxisPredicate[], field: number): SourceCell[] =>
-    visibleRows
-      .filter((row) =>
-        predicates.every(
-          (predicate) =>
-            sourceKey(definition, predicate.field, row[predicate.field]) === predicate.key,
-        ),
-      )
-      .map((row) => row[field])
+    matchingRows(predicates).map((row) => rows[row]![field])
 
   // Calculated fields: source fields referenced by the formula resolve by
   // name; each group first takes the SUM of every referenced field, then
@@ -260,6 +317,15 @@ export function recomputePivotData(
     return aggregate(dataField.subtotal, matchingValues(predicates, dataField.field))
   }
 
+  /// For a cell that aggregates to null: 0 when it holds no numbers, null when
+  /// the result cannot be calculated (one-value sample variance, a formula
+  /// dividing by 0). Keep in sync with pivot-layout's emptyAsZero.
+  const emptyAsZero = (dataFieldIndex: number, predicates: readonly AxisPredicate[]): 0 | null => {
+    if (formulaAsts[dataFieldIndex]) return null
+    const values = matchingValues(predicates, definition.dataFields[dataFieldIndex]!.field)
+    return aggregate('countNums', values) === 0 ? 0 : null
+  }
+
   // Denominator for "show values as" (percentages): re-aggregate by
   // predicates instead of reading grand-total cells — the denominator stays
   // correct even when the layout disables total rows/columns. The same
@@ -276,6 +342,56 @@ export function recomputePivotData(
     }
     return baseCache.get(key)!
   }
+
+  // "Show values as" base fields (dataField@baseField/baseItem): resolved once
+  // per data field — the axis level it sits on, its visible member indexes in
+  // fieldItems (display) order, and the predicate key per member. The parser
+  // already rejects definitions with missing base fields, so an undefined base
+  // here only fails soft (blank cells).
+  const showAsBases = definition.dataFields.map((dataField) => {
+    const mode = dataField.showDataAs
+    if (mode === undefined || !showDataAsNeedsBaseField(mode)) return undefined
+    const baseField = dataField.baseField
+    if (baseField === undefined) return undefined
+    const rowLevel = definition.rowFields.indexOf(baseField)
+    const columnLevel = definition.colFields.indexOf(baseField)
+    if (rowLevel < 0 && columnLevel < 0) return undefined
+    const axis: 'row' | 'column' = rowLevel >= 0 ? 'row' : 'column'
+    const level = rowLevel >= 0 ? rowLevel : columnLevel
+    const visible: number[] = []
+    const keys = new Map<number, string>()
+    const positions = new Map<string, number>()
+    ;(definition.fieldItems[baseField] ?? []).forEach((item, member) => {
+      if (item.x === null || item.hidden) return
+      const shared = definition.fields[baseField]?.sharedItems[item.x]
+      if (shared === undefined) return
+      const key = groupKey(shared)
+      if (!positions.has(key)) positions.set(key, visible.length)
+      visible.push(member)
+      keys.set(member, key)
+    })
+    return {
+      field: baseField,
+      axis,
+      level,
+      visible,
+      /// Index in `visible` of the first member with this key.
+      positions,
+      keyOf: (member: number): string => keys.get(member) ?? '',
+      baseItem: dataField.baseItem,
+    }
+  })
+
+  // Running-total / rank accumulations per (data field × group): the group is
+  // every coordinate except the base-field level, so each new outer member of
+  // the base axis and each other-axis group restarts — Excel's reset rule.
+  const showAsRuns = new Map<
+    string,
+    { cum: number[]; values: Float64Array; sorted?: Float64Array }
+  >()
+  /// Canonical cache key of a predicate set (order preserved, fields+keys).
+  const predicateKey = (predicates: readonly AxisPredicate[]): string =>
+    JSON.stringify(predicates.map((predicate) => [predicate.field, predicate.key]))
 
   const data: (number | null)[][] = []
   definition.rowLines.forEach((rowLine, rowIndex) => {
@@ -294,24 +410,179 @@ export function recomputePivotData(
       const dataFieldIndex = Math.max(rowPart.dataField, colPart.dataField)
       const dataField = definition.dataFields[dataFieldIndex]
       if (!dataField) throw new PivotRefreshError(`Data field ${dataFieldIndex} is missing.`)
-      const raw = aggregateCell(dataFieldIndex, [...rowPart.predicates, ...colPart.predicates])
+      const mode = dataField.showDataAs
+      const cellPredicates = [...rowPart.predicates, ...colPart.predicates]
+      const raw =
+        aggregateCell(dataFieldIndex, cellPredicates) ??
+        (mode !== undefined && showDataAsReadsEmptyAsZero(mode)
+          ? emptyAsZero(dataFieldIndex, cellPredicates)
+          : null)
       if (dataField.showDataAs === undefined || raw === null) {
         line.push(raw)
         return
       }
       // Second-pass normalization: % of row = this row's total (row
       // predicates only); % of column = this column's total (column predicates
-      // only); % of grand total = all visible rows. Also applies to subtotal
-      // and grand-total cells.
-      const base =
-        dataField.showDataAs === 'percentOfTotal'
-          ? aggregateBase('total', dataFieldIndex, [])
-          : dataField.showDataAs === 'percentOfRow'
-            ? aggregateBase(`row${rowIndex}`, dataFieldIndex, rowPart.predicates)
-            : aggregateBase(`col${colIndex}`, dataFieldIndex, colPart.predicates)
+      // only); % of grand total = all visible rows; parent modes drop the
+      // innermost fixed level. Also applies to subtotal and grand-total cells.
       // Leave blank when the denominator is null or 0 (Excel shows #DIV/0!;
       // the recompute engine opts for blank).
-      line.push(base === null || base === 0 ? null : raw / base)
+      const ratio = (base: number | null): number | null =>
+        base === null || base === 0 ? null : raw / base
+      switch (dataField.showDataAs) {
+        case 'percentOfTotal':
+          line.push(ratio(aggregateBase('total', dataFieldIndex, [])))
+          break
+        case 'percentOfRow':
+          line.push(ratio(aggregateBase(`row${rowIndex}`, dataFieldIndex, rowPart.predicates)))
+          break
+        case 'percentOfCol':
+          line.push(ratio(aggregateBase(`col${colIndex}`, dataFieldIndex, colPart.predicates)))
+          break
+        case 'percentOfParentRow': {
+          const parent = [...rowPart.predicates.slice(0, -1), ...colPart.predicates]
+          line.push(ratio(aggregateBase(`parent:${predicateKey(parent)}`, dataFieldIndex, parent)))
+          break
+        }
+        case 'percentOfParentCol': {
+          const parent = [...rowPart.predicates, ...colPart.predicates.slice(0, -1)]
+          line.push(ratio(aggregateBase(`parent:${predicateKey(parent)}`, dataFieldIndex, parent)))
+          break
+        }
+        case 'index': {
+          const grand = aggregateBase('total', dataFieldIndex, [])
+          const rowTotal = aggregateBase(`row${rowIndex}`, dataFieldIndex, rowPart.predicates)
+          const colTotal = aggregateBase(`col${colIndex}`, dataFieldIndex, colPart.predicates)
+          const denominator =
+            rowTotal === null || colTotal === null || grand === null ? null : rowTotal * colTotal
+          line.push(denominator === null || denominator === 0 ? null : (raw * grand!) / denominator)
+          break
+        }
+        case 'difference':
+        case 'percentDiff':
+        case 'percentOf': {
+          // Excel's base-item comparison: swap the base field's coordinate for
+          // the base item, keep every other coordinate. Difference and %
+          // difference are blank on the base item itself; "% Of" shows 100%.
+          // An empty base cell is 0, and dividing by 0 is blank (Excel: #DIV/0!).
+          const base = showAsBases[dataFieldIndex]
+          const ownPart = base?.axis === 'column' ? colPart : rowPart
+          const otherPart = base?.axis === 'column' ? rowPart : colPart
+          if (!base || base.baseItem === undefined || ownPart.predicates.length <= base.level) {
+            line.push(null)
+            break
+          }
+          const baseKey = base.keyOf(base.baseItem)
+          const ownKey = ownPart.predicates[base.level]!.key
+          if (dataField.showDataAs !== 'percentOf' && ownKey === baseKey) {
+            line.push(null)
+            break
+          }
+          const basePredicates = [
+            ...ownPart.predicates.slice(0, base.level),
+            { field: base.field, key: baseKey },
+            ...ownPart.predicates.slice(base.level + 1),
+          ]
+          const baseCell = [...otherPart.predicates, ...basePredicates]
+          let baseValue = aggregateCell(dataFieldIndex, baseCell)
+          // A base item without any rows (filtered out, or never paired with
+          // these outer/inner members) stays blank.
+          if (baseValue === null && matchingValues(basePredicates, base.field).length > 0) {
+            baseValue = emptyAsZero(dataFieldIndex, baseCell)
+          }
+          if (baseValue === null) line.push(null)
+          else if (dataField.showDataAs === 'difference') line.push(raw - baseValue)
+          else if (baseValue === 0) line.push(null)
+          else if (dataField.showDataAs === 'percentOf') line.push(raw / baseValue)
+          else line.push((raw - baseValue) / baseValue)
+          break
+        }
+        case 'percentOfParent': {
+          // Denominator = the base field's parent-level subtotal: the base-axis
+          // predicates truncated above the base level, other axis untouched.
+          const base = showAsBases[dataFieldIndex]
+          if (!base) {
+            line.push(null)
+            break
+          }
+          const ownPart = base.axis === 'column' ? colPart : rowPart
+          const otherPart = base.axis === 'column' ? rowPart : colPart
+          const parent = aggregateBase(
+            `parent:${predicateKey([...otherPart.predicates, ...ownPart.predicates.slice(0, base.level)])}`,
+            dataFieldIndex,
+            [...otherPart.predicates, ...ownPart.predicates.slice(0, base.level)],
+          )
+          line.push(parent === null || parent === 0 ? null : raw / parent)
+          break
+        }
+        case 'runTotal':
+        case 'percentOfRunningTotal':
+        case 'rankAscending':
+        case 'rankDescending': {
+          const base = showAsBases[dataFieldIndex]
+          const ownPart = base?.axis === 'column' ? colPart : rowPart
+          const otherPart = base?.axis === 'column' ? rowPart : colPart
+          if (!base || ownPart.predicates.length <= base.level) {
+            line.push(null)
+            break
+          }
+          const ownKey = ownPart.predicates[base.level]!.key
+          const at = base.positions.get(ownKey)
+          if (at === undefined) {
+            line.push(null)
+            break
+          }
+          const groupPredicates = [
+            ...otherPart.predicates,
+            ...ownPart.predicates.slice(0, base.level),
+            ...ownPart.predicates.slice(base.level + 1),
+          ]
+          const runKey = `${dataFieldIndex}:${predicateKey(groupPredicates)}`
+          let run = showAsRuns.get(runKey)
+          if (run === undefined) {
+            const values = base.visible.map((member) =>
+              aggregateCell(dataFieldIndex, [
+                ...otherPart.predicates,
+                ...ownPart.predicates.slice(0, base.level),
+                { field: base.field, key: base.keyOf(member) },
+                ...ownPart.predicates.slice(base.level + 1),
+              ]),
+            )
+            let sum = 0
+            const cum = values.map((value) => (sum += value ?? 0))
+            // NaN stands for null: neither ever compares as better in a rank.
+            run = { values: Float64Array.from(values, (value) => value ?? NaN), cum }
+            showAsRuns.set(runKey, run)
+          }
+          if (dataField.showDataAs === 'runTotal') {
+            line.push(run.cum[at]!)
+            break
+          }
+          if (dataField.showDataAs === 'percentOfRunningTotal') {
+            const total = aggregateBase(
+              `parent:${predicateKey([...otherPart.predicates, ...ownPart.predicates.slice(0, base.level)])}`,
+              dataFieldIndex,
+              [...otherPart.predicates, ...ownPart.predicates.slice(0, base.level)],
+            )
+            line.push(total === null || total === 0 ? null : run.cum[at]! / total)
+            break
+          }
+          // Sort once per group. Count strictly better values so ties share a rank.
+          const ascending = dataField.showDataAs === 'rankAscending'
+          const better = (value: number): boolean => (ascending ? value < raw : value > raw)
+          const sorted = (run.sorted ??= run.values.filter((v) => !Number.isNaN(v)).sort())
+          let low = 0
+          let high = sorted.length
+          while (low < high) {
+            const mid = (low + high) >>> 1
+            if (better(sorted[mid]!) === ascending) low = mid + 1
+            else high = mid
+          }
+          const count = ascending ? low : sorted.length - low
+          line.push(count + (better(run.values[at]!) ? 0 : 1))
+          break
+        }
+      }
     })
     data.push(line)
   })
@@ -576,18 +847,20 @@ function reapplyPivotFilters(
       )
     const allowed = ensureAllowed(filter.field)
     const keys = ensureMemberKeys(filter.field)
-    const baseRows = rows.filter(rowPassesBase)
+    const rowsByMember = new Map<number, (readonly SourceCell[])[]>()
+    for (const row of rows) {
+      if (!rowPassesBase(row)) continue
+      const member = keys.get(sourceKey(definition, filter.field, row[filter.field]))
+      if (member === undefined) continue
+      const bucket = rowsByMember.get(member)
+      if (bucket) bucket.push(row)
+      else rowsByMember.set(member, [row])
+    }
     const totals = [...allowed]
       .sort((a, b) => a - b)
       .map((member) => ({
         key: member,
-        total: aggregateDataFieldOverRows(
-          definition,
-          dataField,
-          baseRows.filter(
-            (row) => keys.get(sourceKey(definition, filter.field, row[filter.field])) === member,
-          ),
-        ),
+        total: aggregateDataFieldOverRows(definition, dataField, rowsByMember.get(member) ?? []),
       }))
     const kept = allowedByValueFilter(filter, totals)
     for (const member of [...allowed]) {

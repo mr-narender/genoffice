@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
+import { checkResult, type IssueDraft } from '../src/check'
 import { run, tempDir } from './helpers'
 
 async function patchZip(
@@ -14,6 +15,20 @@ async function patchZip(
   }
   writeFileSync(path, await zip.generateAsync({ type: 'nodebuffer' }))
 }
+
+describe('checkResult ids', () => {
+  it('numbers issues per level instead of by global position', () => {
+    const drafts: IssueDraft[] = [
+      { code: 'w1', level: 'warning', path: 'p1', message: 'm1' },
+      { code: 'e1', level: 'error', path: 'p2', message: 'm2' },
+      { code: 'w2', level: 'warning', path: 'p3', message: 'm3' },
+      { code: 'i1', level: 'info', path: 'p4', message: 'm4' },
+    ]
+    const r = checkResult('f.xlsx', drafts, ['c1'])
+    const issues = r.detail!.issues as { id: string }[]
+    expect(issues.map((i) => i.id)).toEqual(['E1', 'W1', 'W2', 'I1'])
+  })
+})
 
 describe('sheet check', () => {
   it('reports nothing on a plain table', async () => {
@@ -34,6 +49,39 @@ describe('sheet check', () => {
     expect(r.json().summary).toContain('no issues found')
   })
 
+  it('reports ### when an earlier format batch added an xf with a child element', async () => {
+    const dir = tempDir()
+    const table = join(dir, 't.json')
+    writeFileSync(
+      table,
+      JSON.stringify([
+        ['a', 'b', 'c'],
+        [1, 2, 14262.5],
+      ]),
+    )
+    const out = join(dir, 'aligned.xlsx')
+    expect((await run(['create', '--type', 'xlsx', '--from', table, '--out', out])).code).toBe(0)
+    // horizontalAlign leaves an <alignment> child on the header xf, so <cellXfs>
+    // mixes self-closing and child-bearing entries before the currency format lands.
+    const formats = join(dir, 'formats.json')
+    writeFileSync(
+      formats,
+      JSON.stringify([
+        { op: 'format_range', range: 'A1:C1', format: { bold: true, horizontalAlign: 'center' } },
+        { op: 'format_range', range: 'C2:C2', format: { numberFormat: '$#,##0.00' } },
+      ]),
+    )
+    expect((await run(['sheet', 'apply', out, '--ops', formats])).code).toBe(0)
+    const widths = join(dir, 'widths.json')
+    writeFileSync(widths, JSON.stringify([{ op: 'set_col_width', column: 'C', widthPx: 40 }]))
+    expect((await run(['sheet', 'apply', out, '--ops', widths])).code).toBe(0)
+    const r = await run(['sheet', 'check', out, '--json'])
+    expect(r.code).toBe(0)
+    const overflow = (r.json().detail.issues as { code: string }[]).find(
+      (i) => i.code === 'number_overflow',
+    )
+    expect(overflow).toBeDefined()
+  })
   it('finds formula errors, missing sheets, broken names, ### columns and placeholders', async () => {
     const dir = tempDir()
     const table = join(dir, 't.json')
@@ -68,6 +116,7 @@ describe('sheet check', () => {
               "<c r=\"D4\"><f>'Also Gone'!A1+[1]Other!A1+'[Book.xlsx]Far Sheet'!B2+'C:\\Data\\[Book.xlsx]Far Sheet'!B3</f><v>3</v></c>" +
               '<c r="E4"><f>SUM(T!A1:A2)</f><v>1</v></c>' +
               '<c r="F4" t="str"><f>IF(A1="","","")</f><v></v></c>' +
+              '<c r="G4"><f>SUM(t:Gone!A1)-SUM(\'t:t\'!A1)</f><v>3</v></c>' +
               '<c r="C4"><f>SUM(A1:A2)</f><v>1</v></c></row>' +
               '<row hidden="1" r="5"><c r="D5"><v>987654321</v></c></row>' +
               '<row r="7"><c r="F7" s="2"><v>44927</v></c></row>' +
@@ -115,8 +164,9 @@ describe('sheet check', () => {
     expect(codes).toContain('number_overflow')
     expect(codes).toContain('placeholder_left')
     const missingSheets = issues.filter((i) => i.code === 'missing_sheet_ref').map((i) => i.message)
-    expect(missingSheets).toHaveLength(3)
+    expect(missingSheets).toHaveLength(4)
     expect(missingSheets.some((m) => m.endsWith("'Also Gone'"))).toBe(true)
+    expect(missingSheets.some((m) => m.endsWith(" 'Gone'"))).toBe(true)
     expect(missingSheets.some((m) => m.includes('Far Sheet') || m.includes('Other'))).toBe(false)
     expect(codes).not.toContain('chart_ref')
     expect(issues.find((i) => i.code === 'formula_error')).toMatchObject({
@@ -134,7 +184,7 @@ describe('sheet check', () => {
     expect(Number(overflow.suggest!.widthPx)).toBeGreaterThan(60)
     expect(issues[0]!.level).toBe('error')
     expect(issues[0]!.id).toBe('E1')
-    expect(r.json().detail.counts.error).toBe(5)
+    expect(r.json().detail.counts.error).toBe(6)
   })
 })
 

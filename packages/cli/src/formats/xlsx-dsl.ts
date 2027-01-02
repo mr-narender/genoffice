@@ -1,3 +1,4 @@
+import { visibleCellValue } from '@genoffice/xlsx-gateway/domain/cell-picture'
 import {
   columnIndex,
   parseAddress,
@@ -6,7 +7,12 @@ import {
   type RangeBounds,
 } from '@genoffice/xlsx-gateway/domain/cell-address'
 import { InMemoryWorkbookAdapter } from '@genoffice/xlsx-gateway/domain/in-memory-workbook'
-import type { ChangePlan, WorkbookSnapshot } from '@genoffice/xlsx-gateway/domain/workbook.types'
+import type {
+  ChangePlan,
+  CellState,
+  WorkbookSnapshot,
+  WorksheetState,
+} from '@genoffice/xlsx-gateway/domain/workbook.types'
 import type {
   CellFormatPatch,
   FillPatch,
@@ -27,6 +33,7 @@ import {
   parseSheetElements,
   type SheetEditPlan,
 } from '@genoffice/xlsx-gateway/gateway/xlsx-sheets'
+import { normalizeOoxmlPartPrefix } from '@genoffice/xlsx-gateway/gateway/xlsx-namespace'
 import type { StructuralOp } from '@genoffice/xlsx-gateway/gateway/xlsx-structure'
 import type { DefinedNameEntry } from '@genoffice/xlsx-gateway/gateway/xlsx-defined-names'
 import type { SheetNote } from '@genoffice/xlsx-gateway/gateway/xlsx-notes'
@@ -40,6 +47,7 @@ import {
   type WorkbookOperation,
 } from '@genoffice/xlsx-gateway/domain/workbook-dsl'
 import JSZip from 'jszip'
+import { loadUserZip } from './gated-zip'
 import type { PathContext } from '../fs'
 import { classifyOpError } from '../op-errors'
 import { CliError, EXIT, type ErrorHints, type ErrorReason } from '../result'
@@ -109,6 +117,7 @@ export const ADAPTER_DSL_OPS = [
   'clear_range',
   'fill_range',
   'copy_range',
+  'move_range',
   'find_replace',
   'sort_range',
   'format_range',
@@ -210,6 +219,59 @@ export async function runWorkbookDsl(
   const fallback = defaultSheet ?? active ?? snapshot.sheets[0]?.name
   const convertWarnings: string[] = []
   const frozen = new Map<string, unknown>()
+  // A chart over formula results: the editable model keeps formulas valueless
+  // (the file's cached <v> is dropped), so the numeric-column check refuses a
+  // Total column — the most common thing to chart. Fill the sidecar's computed
+  // values into the rehearsal snapshot for each add_chart dataRange up front:
+  // value only, the formula stays, no cell change results from it, and a cell
+  // an earlier op rewrites takes that op's state (formula and null value) and
+  // is still rejected, the same batch-order hazard convert_to_values guards.
+  if (opts.sourcePath !== undefined) {
+    const filled = new Set<string>()
+    for (const raw of rawOps) {
+      const op = raw as { op?: unknown; sheet?: unknown; sheetId?: unknown; dataRange?: unknown }
+      if (op.op !== 'add_chart' || typeof op.dataRange !== 'string') continue
+      const wanted =
+        typeof op.sheet === 'string'
+          ? op.sheet
+          : typeof op.sheetId === 'string'
+            ? op.sheetId
+            : fallback
+      if (wanted === undefined) continue
+      const name = idByName.has(wanted) ? wanted : (imported.sheetNamesById[wanted] ?? undefined)
+      const sheetState =
+        name === undefined ? undefined : snapshot.sheets.find((s) => s.name === name)
+      if (sheetState === undefined) continue
+      let bounds: RangeBounds
+      try {
+        bounds = parseRange(op.dataRange)
+      } catch {
+        continue // an invalid range is the rehearsal's rejection to raise
+      }
+      if (filled.has(`${name}!${op.dataRange}`)) continue
+      const pending = rangeAddresses(bounds).filter((address) => {
+        const cell = sheetState.cells[address]
+        return cell?.formula !== undefined && (cell.value ?? null) === null
+      })
+      filled.add(`${name}!${op.dataRange}`)
+      if (pending.length === 0) continue
+      const values = await computedValues(opts.sourcePath, name!, bounds)
+      const cells = { ...sheetState.cells } as Record<string, CellState>
+      let filledAny = false
+      for (const address of pending) {
+        const { row, column } = parseAddress(address)
+        const computed = values.get(`${row}|${column}`)
+        if (computed && !computed.isError && computed.value !== null) {
+          cells[address] = { ...cells[address]!, value: computed.value }
+          filledAny = true
+        }
+      }
+      if (filledAny) {
+        const sheets = snapshot.sheets as WorksheetState[]
+        sheets[sheets.indexOf(sheetState)] = { ...sheetState, cells }
+      }
+    }
+  }
   const adapter = new InMemoryWorkbookAdapter(snapshot)
   const before = adapter.getSnapshot()
   // one plan per op, applied before the next is planned: sort_range / find_replace
@@ -466,7 +528,10 @@ export async function runWorkbookDsl(
           kind: 'set-col-size',
           start,
           end: start + op.count - 1,
-          size: Math.max(Math.round((op.widthPx / PX_PER_CHAR) * 256) / 256, 1 / 256),
+          size: Math.min(
+            Math.max(Math.round((op.widthPx / PX_PER_CHAR) * 256) / 256, 1 / 256),
+            255,
+          ),
         })
         break
       }
@@ -494,8 +559,8 @@ export async function runWorkbookDsl(
           : [],
       ),
     ]),
-    before: snapshot,
-    after,
+    before: withVisibleValues(snapshot),
+    after: withVisibleValues(after),
     file: { ...meta, sheets: payloadFileSheets(meta.sheets, ops, namesById, beforeNames) },
     ctx,
     ...(opts.sourcePath === undefined
@@ -768,15 +833,21 @@ interface WorkbookMeta extends WorkbookFileState {
   merges: Map<string, string[]>
 }
 
+// Read the same element names as readBasicWorkbook and the writer. Each
+// workbook, worksheet and relationship part can choose its own prefix.
+async function readMetaPart(zip: JSZip, path: string): Promise<string> {
+  return normalizeOoxmlPartPrefix((await zip.file(path)?.async('string')) ?? '')
+}
+
 /**
  * What readBasicWorkbook does not surface but the payloads need: the active
  * tab, merged ranges, and the per-sheet state the gateway rewrites as a whole
  * (rules, filter, notes) so existing content is carried or the op refused.
  */
 async function readWorkbookMeta(source: Buffer): Promise<WorkbookMeta> {
-  const zip = await JSZip.loadAsync(source)
-  const workbook = (await zip.file('xl/workbook.xml')?.async('string')) ?? ''
-  const rels = (await zip.file('xl/_rels/workbook.xml.rels')?.async('string')) ?? ''
+  const zip = await loadUserZip(source)
+  const workbook = await readMetaPart(zip, 'xl/workbook.xml')
+  const rels = await readMetaPart(zip, 'xl/_rels/workbook.xml.rels')
   const targets = new Map(
     parseRelationships(rels)
       .filter((r) => r.id !== undefined && !r.external)
@@ -791,7 +862,7 @@ async function readWorkbookMeta(source: Buffer): Promise<WorkbookMeta> {
   const states = new Map<string, SheetFileState>()
   for (const sheet of sheets) {
     if (!sheet.path) continue
-    const xml = await zip.file(sheet.path)?.async('string')
+    const xml = await readMetaPart(zip, sheet.path)
     if (!xml) continue
     const refs = [...xml.matchAll(/<mergeCell\b[^>]*\bref="([^"]+)"/g)].map((m) => m[1]!)
     if (refs.length) merges.set(sheet.name, refs)
@@ -811,7 +882,7 @@ async function readWorkbookMeta(source: Buffer): Promise<WorkbookMeta> {
   }
   const tableNames: string[] = []
   for (const path of Object.keys(zip.files).filter((f) => /^xl\/tables\/[^/]+\.xml$/.test(f))) {
-    const xml = await zip.file(path)!.async('string')
+    const xml = await readMetaPart(zip, path)
     const name = /<table\b[^>]*\b(?:displayName|name)="([^"]+)"/.exec(xml)?.[1]
     if (name) tableNames.push(unescapeXml(name))
   }
@@ -831,14 +902,15 @@ async function readPivots(
   sheetPath: string,
 ): Promise<{ name: string; range: RangeBounds }[]> {
   const relsPath = sheetPath.replace(/([^/]+)$/, '_rels/$1.rels')
-  const rels = await zip.file(relsPath)?.async('string')
+  const rels = await readMetaPart(zip, relsPath)
   if (!rels) return []
   const out: { name: string; range: RangeBounds }[] = []
   for (const rel of parseRelationships(rels)) {
     if (!/\/pivotTable$/.test(rel.type) || rel.external) continue
-    const xml = await zip
-      .file(normalizePath(`${sheetPath.replace(/[^/]+$/, '')}${rel.target}`))
-      ?.async('string')
+    const xml = await readMetaPart(
+      zip,
+      normalizePath(`${sheetPath.replace(/[^/]+$/, '')}${rel.target}`),
+    )
     if (!xml) continue
     const name = /<pivotTableDefinition\b[^>]*\bname="([^"]*)"/.exec(xml)?.[1]
     const ref = /<location\b[^>]*\bref="([^"]+)"/.exec(xml)?.[1]
@@ -850,7 +922,7 @@ async function readPivots(
 /** The comments part of a worksheet as gateway notes (the whole set is rewritten on save). */
 async function readNotes(zip: JSZip, sheetPath: string): Promise<SheetNote[]> {
   const relsPath = sheetPath.replace(/([^/]+)$/, '_rels/$1.rels')
-  const rels = await zip.file(relsPath)?.async('string')
+  const rels = await readMetaPart(zip, relsPath)
   if (!rels) return []
   const rel = parseRelationships(rels).find((r) => /\/comments$/.test(r.type))
   if (!rel) return []
@@ -858,7 +930,7 @@ async function readNotes(zip: JSZip, sheetPath: string): Promise<SheetNote[]> {
   const target = rel.target.startsWith('/')
     ? rel.target.slice(1)
     : normalizePath(`${dir}${rel.target}`)
-  const xml = await zip.file(target)?.async('string')
+  const xml = await readMetaPart(zip, target)
   if (!xml) return []
   const authors = [...xml.matchAll(/<author>([\s\S]*?)<\/author>/g)].map((m) => unescapeXml(m[1]!))
   const notes: SheetNote[] = []
@@ -915,6 +987,22 @@ function partPath(target: string): string {
   const t = target.replace(/^\.\//, '')
   if (t.startsWith('/')) return t.slice(1)
   return t.startsWith('xl/') ? t : `xl/${t}`
+}
+
+/** For what reads cell values as text: chart labels, pivot items, table headers. */
+function withVisibleValues(snapshot: WorkbookSnapshot): WorkbookSnapshot {
+  return {
+    ...snapshot,
+    sheets: snapshot.sheets.map((sheet) => ({
+      ...sheet,
+      cells: Object.fromEntries(
+        Object.entries(sheet.cells).map(([address, cell]) => [
+          address,
+          { ...cell, value: visibleCellValue(cell.value) },
+        ]),
+      ),
+    })),
+  }
 }
 
 function diffCells(

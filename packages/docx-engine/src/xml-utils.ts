@@ -22,7 +22,10 @@ export const xmlParser = new XMLParser(parserOptions)
 export const deepXmlParser = new XMLParser({ ...parserOptions, maxNestedTags: 100_000 })
 
 export function nameOf(node: XNode): string | undefined {
-  return Object.keys(node).find((k) => k !== ':@' && k !== '#text')
+  for (const k in node) {
+    if (Object.prototype.hasOwnProperty.call(node, k) && k !== ':@' && k !== '#text') return k
+  }
+  return undefined
 }
 
 export function childrenOf(node: XNode): XNode[] {
@@ -37,16 +40,34 @@ export function attrsOf(node: XNode): Record<string, string> {
 }
 
 export function textOf(node: XNode): string {
+  // Iterative on purpose: deepXmlParser legitimately builds very deep trees
+  // (POI stress files nest 5000 table levels — see deepXmlParser's note), and
+  // fxp builds those iteratively, so the walk must not re-introduce a
+  // per-level stack frame or hostile depth kills us where the parser held.
   let out = ''
-  for (const child of childrenOf(node)) {
-    if ('#text' in child) out += String(child['#text'])
-    else out += textOf(child)
+  const stack: (string | XNode)[] = [node]
+  while (stack.length > 0) {
+    const item = stack.pop()!
+    if (typeof item === 'string') {
+      out += item
+      continue
+    }
+    const children = childrenOf(item)
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = children[i]!
+      stack.push('#text' in child ? String(child['#text']) : child)
+    }
   }
   return out
 }
 
 export function findChild(node: XNode, name: string): XNode | undefined {
-  return childrenOf(node).find((c) => nameOf(c) === name)
+  const children = childrenOf(node)
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]!
+    if (nameOf(child) === name) return child
+  }
+  return undefined
 }
 
 export function findChildren(node: XNode, name: string): XNode[] {
@@ -54,10 +75,11 @@ export function findChildren(node: XNode, name: string): XNode[] {
 }
 
 /**
- * Direct children with `name`, looking through w:sdt → w:sdtContent wrappers
- * (nested sdt included). Structured document tags may wrap table rows, cells
- * or paragraphs at any level; for display purposes the wrapper is transparent
- * (research-report templates wrap every field in an sdt).
+ * Direct children with `name`, looking through transparent OOXML wrappers:
+ * w:sdt → w:sdtContent and w:customXml (nested wrappers included). Both may
+ * wrap table rows, cells or paragraphs at any level; for display purposes the
+ * wrapper is transparent (research-report templates wrap every field in an
+ * sdt; Word's custom XML markup wraps block/row/cell content directly).
  */
 export function childrenThroughSdt(node: XNode, name: string | readonly string[]): XNode[] {
   const names = Array.isArray(name) ? (name as readonly string[]) : [name as string]
@@ -69,11 +91,36 @@ export function childrenThroughSdt(node: XNode, name: string | readonly string[]
       else if (cn === 'w:sdt') {
         const content = findChild(child, 'w:sdtContent')
         if (content) visit(content)
+      } else if (cn === 'w:customXml') {
+        // CT_CustomXmlBlock holds its block content directly (no sdtContent).
+        visit(child)
       }
     }
   }
   visit(node)
   return out
+}
+
+/**
+ * The first <name> element of an XML slice, whole: '' when there is none. A tracked change of
+ * properties holds the old ones in an element of the same name (w:tcPr > w:tcPrChange > w:tcPr),
+ * so matching up to the first closing tag would cut it in the middle of the record.
+ */
+export function elementXml(xml: string, name: string): string {
+  const tag = new RegExp(`<(/?)${name}(?:\\s[^>]*)?>|<${name}/>`, 'g')
+  let start = -1
+  let depth = 0
+  for (let m = tag.exec(xml); m; m = tag.exec(xml)) {
+    const closing = m[1] === '/'
+    if (start === -1) {
+      if (closing) continue
+      start = m.index
+    }
+    if (closing) depth--
+    else if (!m[0].endsWith('/>')) depth++
+    if (depth === 0) return xml.slice(start, tag.lastIndex)
+  }
+  return ''
 }
 
 /** OOXML boolean property: present => true unless w:val says otherwise */
@@ -114,9 +161,11 @@ export function serializeXNode(node: XNode): string {
   return inner === '' ? `<${name}${attrs}/>` : `<${name}${attrs}>${inner}</${name}>`
 }
 
-// Control characters outside \t \n \r are illegal in XML 1.0 even when escaped
-// eslint-disable-next-line no-control-regex
-const ILLEGAL_XML_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g
+// Control characters outside \t \n \r, noncharacters, and lone surrogates are
+// all illegal in XML 1.0 even when escaped
+const ILLEGAL_XML_CHARS =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
 
 export function escapeXmlText(text: string): string {
   return text

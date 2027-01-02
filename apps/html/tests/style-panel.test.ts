@@ -3,7 +3,10 @@ import { createRoot, type Root } from 'react-dom/client'
 import type { MutableRefObject } from 'react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { StylePanel } from '../src/renderer/components/StylePanel'
+import { strings as catalog } from '../src/renderer/i18n/strings'
 import type { ComputedSnapshot } from '../src/renderer/preview/inspector-protocol'
+
+const strings = catalog.zh
 
 const computed: ComputedSnapshot = {
   color: '#000000',
@@ -106,5 +109,24 @@ describe('StylePanel custom CSS drafts', () => {
     })
     root = null
     expect(onCustomCss).toHaveBeenCalledWith('box-shadow: 0 1px 2px red')
+  })
+})
+
+describe('StylePanel text alignment', () => {
+  it('offers justify and shows it as the selected value for a justified element', async () => {
+    const draftRef: MutableRefObject<(() => void) | null> = { current: null }
+    const onCustomCss = vi.fn()
+    ;(computed as { textAlign: string }).textAlign = 'justify'
+    const host = await renderPanel(draftRef, onCustomCss)
+    const align = [...host.querySelectorAll('label')].find(
+      (l) => l.querySelector('span')?.textContent === strings.align,
+    )!
+    const trigger = align.querySelector<HTMLButtonElement>('.gs-dd-btn')!
+    // a justified element reports justify, not a fallback to left
+    expect(trigger.textContent).toBe(strings.alignJustify)
+    await act(async () => trigger.click())
+    const options = [...document.querySelectorAll('[role="option"]')]
+    expect(options.map((o) => o.textContent)).toContain(strings.alignJustify)
+    ;(computed as { textAlign: string }).textAlign = 'left'
   })
 })

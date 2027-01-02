@@ -6,6 +6,7 @@ export const fr = {
   aiEmptyBuildBody:
     "Décrivez le tableau, les données ou le graphique voulu — l'IA les crée directement.",
   aiGskLoginBtn: 'Se connecter à Genspark',
+  aiGskLoginOk: 'Connecté à Genspark',
   aiUndelivered: 'Non envoyé',
   aiRetry: 'Réessayer',
   aiOpenAssistant: "Ouvrir l'assistant IA",
@@ -20,17 +21,29 @@ export const fr = {
   aiSetUp: "Configurer l'IA",
   aiNewChat: 'Nouvelle conversation',
   aiCollapsePanel: 'Réduire le volet IA',
-  aiHistorySep: '—— Conversation précédente ——',
+  aiHistorySep: 'Conversation précédente',
   aiEmptyTitle: "Interroger l'IA sur ce classeur",
   aiEmptyBodyLine1: 'Décrivez une modification ou posez une question sur les données.',
+  aiStarterBudget: 'Créer un budget mensuel',
+  aiStarterTracker: 'Créer un tableau de suivi de projet',
+  aiStarterSalesReport: 'Créer un rapport de ventes avec graphique',
+  aiStarterSummarizeLabel: 'Résumer cette feuille',
+  aiStarterSummarizePrompt:
+    "Lisez les données de la feuille active et résumez ce qu'elles contiennent.",
+  aiStarterTotalsLabel: 'Ajouter une ligne de totaux',
+  aiStarterTotalsPrompt:
+    'Ajoutez une ligne Total sous les données existantes, avec des formules SUM pour chaque colonne numérique.',
+  aiStarterFormulasLabel: 'Vérifier les formules',
+  aiStarterFormulasPrompt:
+    'Lisez les formules de la feuille active et signalez tout ce qui semble erroné ou fragile.',
   aiThinkingAria: 'Réflexion',
   aiThinking: 'Réflexion…',
   aiWorkedSteps: 'Terminé · {n} étapes',
   aiGroupWorking: 'En cours…',
   aiWorking: 'Exécution…',
-  aiAutoApplied: '{count} modifications appliquées',
-  aiUndoTitle: 'Annuler cette modification IA (équivaut à ⌘Z)',
-  aiUndo: 'Annuler',
+  aiRollback: 'Restaurer',
+  aiRolledBack: 'Modifications annulées',
+  aiRollbackUndo: 'Réappliquer',
   aiPreviewAria: 'Aperçu des modifications',
   aiProposedChanges: 'Modifications proposées',
   aiChangeStructure: 'Structure',
@@ -63,6 +76,8 @@ export const fr = {
   aiUnknownError: 'Erreur inconnue',
   aiTimeoutError:
     "Délai de la requête IA dépassé : aucune réponse du réseau, l'exécution a été interrompue. Vérifiez votre connexion et réessayez",
+  aiRegionError:
+    'Le fournisseur de ce modèle ne dessert pas votre région actuelle — choisissez un autre modèle ou changez de réseau',
   aiOverloadedError: "Le service d'IA est actuellement surchargé — réessayez dans un instant",
   aiNetworkError:
     'Problème réseau : impossible de joindre le service IA. Vérifiez votre connexion et réessayez',

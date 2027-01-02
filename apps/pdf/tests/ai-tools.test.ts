@@ -10,11 +10,20 @@ import {
   isBlockEditOf,
   patchPendingEdits,
   resolveTextEdit,
+  resolvesAs,
   shiftPendingEdit,
 } from '../src/renderer/text-edit-preview'
 import type { LocalTextEdit, LocalTextInsert } from '../src/renderer/text-edit-preview'
 import type { TextBlock } from '../src/renderer/text-block'
 import type { TextEditInput } from '../src/shared/ipc'
+import { extractPageRules } from '../src/renderer/page-rules'
+
+// The editor reads a page's rules from pdf.js; the fake documents here have none,
+// and a test can hand one in for a page
+vi.mock('../src/renderer/page-rules', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../src/renderer/page-rules')>()
+  return { ...real, extractPageRules: vi.fn(async () => []) }
+})
 import { measurePt } from '../src/renderer/text-wrap'
 
 /** Two pages: "Hello World" and "foo bar foo" */
@@ -87,6 +96,8 @@ function makeDeps(over: Partial<PdfAiDeps> = {}): PdfAiDeps {
     deleteNoteThread: vi.fn(),
     outline: () => null,
     searchIndex: () => Promise.resolve(INDEX),
+    redactionCount: () => 0,
+    addRedactions: vi.fn(),
     isDeleted: () => false,
     gotoPage: vi.fn(() => true),
     addMarkup: vi.fn(),
@@ -102,8 +113,13 @@ function makeDeps(over: Partial<PdfAiDeps> = {}): PdfAiDeps {
     editText: vi.fn(async () => null),
     moveTextBlock: vi.fn(async (_idx, _block, d: [number, number]) => ({ moveBy: d })),
     addFormMark: vi.fn(),
+    formWidgets: () => [],
+    pageBoxes: async () => [],
     insertText: vi.fn(() => ({ id: 'i1' })),
     textInserts: () => [],
+    textEdits: () => [],
+    pageEntry: (i) =>
+      (over.searchIndex ?? (() => Promise.resolve(INDEX)))()?.then((x) => x[i]) ?? null,
     updateTextInsert: vi.fn(),
     moveTextInsert: vi.fn(),
     deleteTextInsert: vi.fn(),
@@ -135,7 +151,7 @@ function makeDeps(over: Partial<PdfAiDeps> = {}): PdfAiDeps {
     stamps: () => null,
     setStamps: vi.fn(),
     confirmFileOp: vi.fn(async () => true),
-    insertBlankPage: vi.fn(async () => ({ ok: true, pageCount: 3 })),
+    insertBlankPage: vi.fn(() => ({ ok: true, pageIndex: 2 })),
     setPageSize: vi.fn(async () => ({ ok: true, pageCount: 2 })),
     cropPages: vi.fn(async () => ({ ok: true, pageCount: 2 })),
     replacePages: vi.fn(async () => ({ ok: true, pageCount: 4 })),
@@ -170,6 +186,48 @@ describe('AGENT_TOOLS definitions', () => {
       const result = await executePdfTool(deps, call(tool.name, { page: 1, start: 1 }))
       expect(result.output).not.toContain('Unknown tool')
     }
+  })
+})
+
+describe('find_sensitive_info', () => {
+  const text = 'Mail ada@example.com, card 4111 1111 1111 1111, ref 12345'
+  const index: SearchIndex = [
+    { text, lower: text, items: [{ start: 0, end: text.length, x: 0, y: 700, w: 570, h: 10 }] },
+  ]
+
+  it('lists hits without marking by default', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(index) })
+    const result = await executePdfTool(deps, call('find_sensitive_info', {}))
+    expect(result.isError).toBeFalsy()
+    expect(result.output).toContain('Page 1 [email]: ada@example.com')
+    expect(result.output).toContain('Page 1 [credit-card]: 4111 1111 1111 1111')
+    expect(deps.addRedactions).not.toHaveBeenCalled()
+  })
+
+  it('queues pending redaction marks with mark=true', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(index) })
+    const result = await executePdfTool(
+      deps,
+      call('find_sensitive_info', { patterns: ['email'], mark: true }),
+    )
+    expect(result.output).toContain('Queued 1 hit(s)')
+    const marks = vi.mocked(deps.addRedactions).mock.calls[0]![0]
+    expect(marks).toHaveLength(1)
+    const [x1, y1, x2, y2] = marks[0]!.rect
+    expect(x1).toBeLessThan(50)
+    expect(x2).toBeGreaterThan(200)
+    expect(y1).toBeLessThan(700)
+    expect(y2).toBeGreaterThan(710)
+  })
+
+  it('rejects unknown patterns and refuses to mark a read-only document', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(index) })
+    const bad = await executePdfTool(deps, call('find_sensitive_info', { patterns: ['cn-id'] }))
+    expect(bad.isError).toBe(true)
+    const ro = makeDeps({ searchIndex: () => Promise.resolve(index), readOnly: () => true })
+    const res = await executePdfTool(ro, call('find_sensitive_info', { mark: true }))
+    expect(res.isError).toBe(true)
+    expect(ro.addRedactions).not.toHaveBeenCalled()
   })
 })
 
@@ -439,6 +497,140 @@ describe('edit_text', () => {
 })
 
 describe('edit_block', () => {
+  /** An address set line under line: one box of five one-line paragraphs (the
+      e-mail line sets the measure, so the shorter lines read as hard breaks) */
+  const address = (): SearchIndex => {
+    const lines: [string, number][] = [
+      ['Bill to', 30],
+      ['Fulan', 22],
+      ['Bandung', 36],
+      ['Indonesia', 40],
+      ['mail@example.co.id', 110],
+    ]
+    let text = ''
+    const items = lines.map(([t, w], i) => {
+      const start = text.length
+      text += (i ? ' ' : '') + t
+      return { start: start + (i ? 1 : 0), end: text.length, x: 250, y: 700 - i * 13.5, w, h: 9 }
+    })
+    return [{ text, lower: text.toLowerCase(), items }]
+  }
+
+  it('rewrites only the paragraph the anchor falls in, keeping the rest of its box', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(address()) })
+    const result = await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Bandung', new_text: 'Jakarta' }),
+    )
+    expect(result.isError).toBeUndefined()
+    const input = vi.mocked(deps.editText).mock.calls[0]![0]
+    expect(input.newText).toBe('Bill to\nFulan\nJakarta\nIndonesia\nmail@example.co.id')
+    expect(input.lineBaselines?.[0]).toBe(input.origin?.[1])
+  })
+
+  it('deletes just that paragraph of a stacked box when new_text is empty', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(address()) })
+    await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Fulan', new_text: '' }),
+    )
+    const input = vi.mocked(deps.editText).mock.calls[0]![0]
+    expect(input.newText).toBe('Bill to\nBandung\nIndonesia\nmail@example.co.id')
+  })
+
+  it('rewrites a paragraph of a box it already rewrote, from the box as it stands', async () => {
+    const pending: LocalTextEdit[] = []
+    const deps = makeDeps({
+      searchIndex: () => Promise.resolve(address()),
+      textEdits: () => pending,
+      editText: vi.fn(async (raw) => {
+        const r = resolveTextEdit(pending, raw)
+        if ('reason' in r) return r.reason
+        const gone = new Set(r.replaces.map((e) => e.id))
+        const te = { id: `e${pending.length}`, input: r.input }
+        pending.splice(0, pending.length, ...patchPendingEdits(pending, te, gone))
+        return null
+      }),
+    })
+    await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Bandung', new_text: 'Jakarta' }),
+    )
+    const first = pending[0]!.input
+    const read = await executePdfTool(deps, call('read_pages', { start: 1 }))
+    expect(read.output).toContain('Jakarta')
+    expect(read.output).not.toContain('Bandung')
+    const again = await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Jakarta', new_text: 'Surabaya' }),
+    )
+    expect(again.isError).toBeUndefined()
+    expect(pending).toHaveLength(1)
+    const second = pending[0]!.input
+    expect(second.newText).toBe('Bill to\nFulan\nSurabaya\nIndonesia\nmail@example.co.id')
+    // the same box of the file, its paragraphs where the first rewrite left them
+    expect(second.rect).toEqual(first.rect)
+    expect(second.oldText).toBe(first.oldText)
+    expect(second.lineBaselines).toEqual(first.lineBaselines)
+  })
+
+  it("finds its box with the page's rules, as the editor does", async () => {
+    // A rule between "Fulan" and "Bandung": the box below it starts at "Bandung"
+    vi.mocked(extractPageRules).mockResolvedValueOnce([[240, 683.3, 400, 683.3]])
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(address()) })
+    await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Bandung', new_text: 'Jakarta' }),
+    )
+    const input = vi.mocked(deps.editText).mock.calls[0]![0]
+    // Without the rule the box would reach up to "Bill to"
+    expect(input.oldText.startsWith('Bandung\n')).toBe(true)
+    expect(input.oldText).not.toContain('Fulan')
+    expect(input.newText.startsWith('Jakarta\n')).toBe(true)
+  })
+
+  it("keeps the box's other paragraphs on their own lines and indents", async () => {
+    // Three list items, the wrapped ones with their continuation indented 12pt
+    const rows: [string, number, number, number][] = [
+      ['• First item runs the full measure and', 50, 700, 200],
+      ['wraps here', 62, 686, 60],
+      ['• Second item short', 50, 672, 120],
+      ['• Third item also runs the full measure', 50, 658, 200],
+      ['and wraps', 62, 644, 55],
+    ]
+    let text = ''
+    const items = rows.map(([t, x, y, w], i) => {
+      if (i) text += ' '
+      const start = text.length
+      text += t
+      return { start, end: text.length, x, y, w, h: 10 }
+    })
+    const index: SearchIndex = [{ text, lower: text.toLowerCase(), items }]
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(index) })
+    await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Second item', new_text: '• Second item' }),
+    )
+    const input = vi.mocked(deps.editText).mock.calls[0]![0]
+    expect(input.newText).toBe(
+      '• First item runs the full measure and\nwraps here\n• Second item\n' +
+        '• Third item also runs the full measure\nand wraps',
+    )
+    expect(input.lineXOffsets).toEqual([0, 12, 0, 0, 12])
+    expect(input.lineBaselines).toEqual([700, 686, 672, 658, 644])
+    expect(input.lineBaselines![0]).toBe(input.origin![1])
+  })
+
+  it('asks for a fragment inside one paragraph when the anchor spans two', async () => {
+    const deps = makeDeps({ searchIndex: () => Promise.resolve(address()) })
+    const result = await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Fulan Bandung', new_text: 'x' }),
+    )
+    expect(result.isError).toBe(true)
+    expect(deps.editText).not.toHaveBeenCalled()
+  })
+
   it('deletes the whole paragraph when new_text is empty', async () => {
     const deps = makeDeps()
     const result = await executePdfTool(
@@ -574,6 +766,7 @@ describe('move_text_block', () => {
     // Stateful deps mirroring App: pending edits live in one list the tools mutate in turn
     const pending: LocalTextEdit[] = []
     const deps = makeDeps({
+      textEdits: () => pending,
       moveTextBlock: vi.fn(async (idx, block, d: [number, number]) => {
         pending.push({ id: 'mv', input: blockMoveInput(idx, block, d), moveBy: d })
         return { moveBy: d }
@@ -611,7 +804,7 @@ describe('move_text_block', () => {
 
     const line = await executePdfTool(
       deps,
-      call('edit_text', { page: 1, old_text: 'Hello', new_text: 'Hey' }),
+      call('edit_text', { page: 1, old_text: 'Hi', new_text: 'Hey' }),
     )
     expect(line.isError).toBe(true)
     expect(line.output).toContain('edit_block')
@@ -620,7 +813,7 @@ describe('move_text_block', () => {
     // a second rewrite supersedes the first and keeps the paragraph's displacement
     const again = await executePdfTool(
       deps,
-      call('edit_block', { page: 1, paragraph_text: 'Hello', new_text: 'Hello again' }),
+      call('edit_block', { page: 1, paragraph_text: 'Hi', new_text: 'Hello again' }),
     )
     expect(again.isError).toBeUndefined()
     expect(pending).toHaveLength(1)
@@ -632,6 +825,7 @@ describe('move_text_block', () => {
   it('edit_block supersedes a moved line edit of the same paragraph', async () => {
     const pending: LocalTextEdit[] = []
     const deps = makeDeps({
+      textEdits: () => pending,
       editText: vi.fn(async (raw) => {
         const r = resolveTextEdit(pending, raw)
         if ('reason' in r) return r.reason
@@ -657,7 +851,7 @@ describe('move_text_block', () => {
     }
     const block = await executePdfTool(
       deps,
-      call('edit_block', { page: 1, paragraph_text: 'Hello', new_text: 'Hi' }),
+      call('edit_block', { page: 1, paragraph_text: 'Hey', new_text: 'Hi' }),
     )
     expect(block.isError).toBeUndefined()
     expect(pending).toHaveLength(1)
@@ -874,6 +1068,255 @@ describe('move_text_block', () => {
     expect(result.isError).toBe(true)
     expect(result.output).toContain('cannot be moved as one unit')
     expect(result.mutated).toBeUndefined()
+  })
+})
+
+describe('unsaved text edits', () => {
+  /** Deps mirroring App: an undo or a dropped edit shortens the one list every read follows */
+  const session = (over: Partial<PdfAiDeps> = {}) => {
+    const pending: LocalTextEdit[] = []
+    let n = 0
+    const deps = makeDeps({
+      textEdits: () => pending,
+      editText: vi.fn(async (raw) => {
+        const r = resolveTextEdit(pending, raw)
+        if ('reason' in r) return r.reason
+        const te = { id: `e${++n}`, input: r.input, moveBy: r.moveBy }
+        const gone = new Set(r.replaces.map((e) => e.id))
+        pending.splice(0, pending.length, ...patchPendingEdits(pending, te, gone))
+        return null
+      }),
+      ...over,
+    })
+    const run = (name: string, input: Record<string, unknown>) =>
+      executePdfTool(deps, call(name, input))
+    return { deps, pending, run }
+  }
+
+  it('read_pages shows a replaced run as its new text', async () => {
+    const { run } = session()
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'baz' })
+    const read = await run('read_pages', { start: 2 })
+    expect(read.output).toContain('foo baz foo')
+    expect(read.output).not.toContain('bar')
+  })
+
+  it('search_text finds the new text and no longer the replaced one', async () => {
+    const { run } = session()
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'baz' })
+    expect((await run('search_text', { query: 'baz' })).output).toContain('Page 2: …foo baz foo…')
+    expect((await run('search_text', { query: 'bar' })).output).toBe('No matches found')
+  })
+
+  it('edit_text addresses an edited run by its new text and updates that edit', async () => {
+    const { run, pending } = session()
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'baz', color: '#ff0000' })
+    const first = pending[0]!.input
+    const again = await run('edit_text', { page: 2, old_text: 'baz', new_text: 'qux' })
+    expect(again.isError).toBeUndefined()
+    expect(pending).toHaveLength(1)
+    // still the file's run, with what the first edit set
+    expect(pending[0]!.input).toMatchObject({
+      rect: first.rect,
+      oldText: 'bar',
+      newText: 'qux',
+      newColor: [255, 0, 0],
+    })
+    expect((await run('read_pages', { start: 2 })).output).toContain('foo qux foo')
+  })
+
+  it('edit_text changes part of an edited run and leaves the rest of its new text', async () => {
+    const { run, pending } = session()
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'bazaar' })
+    await run('edit_text', { page: 2, old_text: 'zaa', new_text: 'ke' })
+    expect(pending).toHaveLength(1)
+    expect(pending[0]!.input).toMatchObject({ oldText: 'bar', newText: 'baker' })
+  })
+
+  it('a deleted run is gone from the reads and cannot be addressed', async () => {
+    const { run, pending } = session()
+    const del = await run('edit_text', { page: 2, old_text: 'bar', new_text: '' })
+    expect(del.output).toContain('Deleted')
+    expect((await run('read_pages', { start: 2 })).output).toContain('foo  foo')
+    expect((await run('search_text', { query: 'bar' })).output).toBe('No matches found')
+    const gone = await run('edit_text', { page: 2, old_text: 'bar', new_text: 'x' })
+    expect(gone.isError).toBe(true)
+    expect(pending).toHaveLength(1)
+  })
+
+  it('deleting an edited run turns its pending edit into a deletion', async () => {
+    const { run, pending } = session()
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'baz' })
+    await run('edit_text', { page: 2, old_text: 'baz', new_text: '' })
+    expect(pending).toHaveLength(1)
+    expect(pending[0]!.input).toMatchObject({ oldText: 'bar', newText: '' })
+  })
+
+  it('the reads follow an undo of the edit', async () => {
+    const { run, pending } = session()
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'baz' })
+    pending.length = 0
+    expect((await run('read_pages', { start: 2 })).output).toContain('foo bar foo')
+    expect((await run('search_text', { query: 'baz' })).output).toBe('No matches found')
+    const stale = await run('edit_text', { page: 2, old_text: 'baz', new_text: 'qux' })
+    expect(stale.isError).toBe(true)
+    expect(stale.output).toContain('not found')
+    expect((await run('edit_text', { page: 2, old_text: 'bar', new_text: 'qux' })).isError).toBe(
+      undefined,
+    )
+  })
+
+  it('an edit that reaches past an edited run into file text is refused', async () => {
+    const { run, pending } = session()
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'baz' })
+    const across = await run('edit_text', { page: 2, old_text: 'foo baz', new_text: 'x' })
+    expect(across.isError).toBe(true)
+    expect(across.output).toContain('edit_block')
+    expect(pending).toHaveLength(1)
+  })
+
+  it('markup_text places a mark on the new text where the run sits', async () => {
+    const { run, deps } = session()
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'baz' })
+    const marked = await run('markup_text', { page: 2, type: 'highlight', text: 'baz' })
+    expect(marked.isError).toBeUndefined()
+    const [, , rects] = vi.mocked(deps.addMarkup).mock.calls[0]!
+    // "bar" is chars 4..7 of an 11-char item 110pt wide
+    expect(rects[0]![0]).toBeCloseTo(40)
+    expect(rects[0]![2]).toBeCloseTo(70)
+  })
+
+  it('edit_block finds a rewritten paragraph by its new text and rewrites that', async () => {
+    const { run, pending } = session()
+    await run('edit_block', {
+      page: 1,
+      paragraph_text: 'Hello',
+      new_text: 'Goodbye all',
+      bold: true,
+    })
+    expect((await run('read_pages', { start: 1 })).output).toContain('Goodbye all')
+    const old = await run('edit_block', { page: 1, paragraph_text: 'Hello', new_text: 'x' })
+    expect(old.isError).toBe(true)
+    const again = await run('edit_block', { page: 1, paragraph_text: 'Goodbye', new_text: 'Bye' })
+    expect(again.isError).toBeUndefined()
+    expect(pending).toHaveLength(1)
+    expect(pending[0]!.input).toMatchObject({
+      oldText: 'Hello World',
+      newText: 'Bye',
+      blockSource: 'Bye',
+      newBold: true,
+    })
+    const line = await run('edit_text', { page: 1, old_text: 'Bye', new_text: 'Ciao' })
+    expect(line.isError).toBe(true)
+    expect(line.output).toContain('edit_block')
+  })
+
+  it('edit_block keeps the line edits already made inside the paragraph', async () => {
+    const { run, pending } = session()
+    await run('edit_text', { page: 1, old_text: 'World', new_text: 'There' })
+    await run('edit_block', { page: 1, paragraph_text: 'There', new_text: 'Hello There, again' })
+    expect(pending).toHaveLength(1)
+    expect(pending[0]!.input).toMatchObject({
+      oldText: 'Hello World',
+      newText: 'Hello There, again',
+    })
+  })
+
+  it('a moved paragraph reads the same and is marked where it sits now', async () => {
+    const { run, deps, pending } = session({
+      moveTextBlock: vi.fn(async (idx: number, block: TextBlock, d: [number, number]) => {
+        pending.push({ id: 'mv', input: blockMoveInput(idx, block, d), moveBy: d })
+        return { moveBy: d }
+      }),
+    })
+    await run('move_text_block', { page: 1, paragraph_text: 'Hello', dx: 0, dy: -30 })
+    expect((await run('read_pages', { start: 1 })).output).toContain('Hello World')
+    await run('markup_text', { page: 1, type: 'highlight', text: 'Hello' })
+    const [, , rects] = vi.mocked(deps.addMarkup).mock.calls[0]!
+    expect(rects[0]![1]).toBeCloseTo(730)
+  })
+
+  it('pending inserted text is read with the page and points at its own tool', async () => {
+    const insert: LocalTextInsert = {
+      id: '7',
+      input: { pageIndex: 0, origin: [10, 10], text: 'Stamp here', fontSize: 12, color: [0, 0, 0] },
+    }
+    const { run, pending } = session({ textInserts: () => [insert] })
+    expect((await run('read_pages', { start: 1 })).output).toContain('Hello World\nStamp here')
+    expect((await run('search_text', { query: 'stamp' })).output).toContain('Page 1')
+    const edit = await run('edit_text', { page: 1, old_text: 'Stamp', new_text: 'Seal' })
+    expect(edit.isError).toBe(true)
+    expect(edit.output).toContain('T7')
+    expect(edit.output).toContain('edit_inserted_text')
+    expect(pending).toHaveLength(0)
+  })
+
+  it('find_sensitive_info says that unsaved text was not scanned', async () => {
+    const { run } = session()
+    expect((await run('find_sensitive_info', {})).output).toBe('No matches found')
+    await run('edit_text', { page: 2, old_text: 'bar', new_text: 'a@b.co' })
+    expect((await run('find_sensitive_info', {})).output).toContain('were not scanned')
+  })
+
+  it('says so when the save draws the new characters in a substitute face', async () => {
+    const substitute = { chars: '8', face: 'Arial Unicode MS' }
+    const deps = makeDeps({ editText: vi.fn(async () => ({ substitute })) })
+    const line = await executePdfTool(
+      deps,
+      call('edit_text', { page: 1, old_text: 'Hello', new_text: 'Hell8' }),
+    )
+    expect(line.isError).toBeUndefined()
+    expect(line.output).toContain('no glyphs for "8"')
+    expect(line.output).toContain('substitute face (Arial Unicode MS)')
+    const block = await executePdfTool(
+      deps,
+      call('edit_block', { page: 1, paragraph_text: 'Hello', new_text: 'Hell8' }),
+    )
+    expect(block.output).toContain('substitute face (Arial Unicode MS)')
+  })
+
+  it('an edit resolved before its dry-run no longer lands once what it replaces changed', () => {
+    const base: TextEditInput = {
+      pageIndex: 0,
+      rect: [0, 700, 50, 712],
+      oldText: 'Hello',
+      newText: 'Hey',
+      fontSize: 12,
+    }
+    const first: LocalTextEdit = { id: 'a', input: base }
+    const again = { ...base, newText: 'Hi' }
+    const r = resolveTextEdit([first], again)
+    if ('reason' in r) throw new Error(r.reason)
+    expect(resolvesAs([first], again, r.replaces)).toBe(true)
+    // undone, moved, or a fresh edit of a run that gained one meanwhile
+    expect(resolvesAs([], again, r.replaces)).toBe(false)
+    expect(resolvesAs([{ ...first, moveBy: [0, 20] }], again, r.replaces)).toBe(false)
+    expect(resolvesAs([first], again, [])).toBe(false)
+    // a background dry-run attaching the ink bounds changes nothing the edit builds on
+    expect(resolvesAs([{ ...first, cover: [0, 698, 50, 714] }], again, r.replaces)).toBe(true)
+    const other: LocalTextEdit = { id: 'b', input: { ...base, pageIndex: 1 } }
+    expect(resolvesAs([first, other], again, r.replaces)).toBe(true)
+  })
+
+  it('a line edit of a run that already has one replaces it and keeps its move', () => {
+    const base: TextEditInput = {
+      pageIndex: 0,
+      rect: [0, 700, 50, 712],
+      oldText: 'Hello',
+      newText: 'Hey',
+      fontSize: 12,
+    }
+    const moved: LocalTextEdit = {
+      id: 'a',
+      input: { ...base, origin: [0, 720], lineLeading: 14.4 },
+      moveBy: [0, 20],
+    }
+    const r = resolveTextEdit([moved], { ...base, newText: 'Hi' })
+    if ('reason' in r) throw new Error(r.reason)
+    expect(r.replaces).toEqual([moved])
+    expect(r.prior).toBe(moved)
+    expect(r.moveBy).toEqual([0, 20])
+    expect(r.input).toMatchObject({ newText: 'Hi', origin: [0, 720], lineLeading: 14.4 })
   })
 })
 
@@ -2272,9 +2715,41 @@ describe('add_form_mark', () => {
     expect(result.isError).toBeUndefined()
     expect(result.mutated).toBe(true)
     expect(result.output).toContain('unsaved')
-    // anchor box is [0,700,110,712]: mark (22 pt) starts 4 pt right of it, centered on its middle
-    expect(deps.addFormMark).toHaveBeenCalledWith(0, 'check', [114, 695, 136, 717])
+    // anchor box is [0,700,110,712]: mark (12 pt) starts 4 pt right of it, centered on its middle
+    expect(deps.addFormMark).toHaveBeenCalledWith(0, 'check', [114, 700, 126, 712])
     expect(deps.gotoPage).toHaveBeenCalledWith(1)
+  })
+
+  it('ticks the interactive check box under the mark instead of drawing', async () => {
+    const deps = makeDeps()
+    deps.formWidgets = () => [
+      {
+        kind: 'checkbox',
+        fieldName: 'agree',
+        readOnly: false,
+        rect: [116, 702, 124, 710],
+      } as never,
+    ]
+    const result = await executePdfTool(
+      deps,
+      call('add_form_mark', { page: 1, kind: 'check', anchor_text: 'Hello World' }),
+    )
+    expect(result.isError).toBeUndefined()
+    expect(deps.addFormMark).not.toHaveBeenCalled()
+    expect(deps.applyOps).toHaveBeenCalledWith([
+      { op: 'setFormValue', value: { name: 'agree', kind: 'checkbox', checked: true } },
+    ])
+    expect(result.output).toContain('agree')
+  })
+
+  it('fits the mark to a printed box under it', async () => {
+    const deps = makeDeps()
+    deps.pageBoxes = async () => [[117, 701, 125, 709]]
+    await executePdfTool(
+      deps,
+      call('add_form_mark', { page: 1, kind: 'cross', anchor_text: 'Hello World' }),
+    )
+    expect(deps.addFormMark).toHaveBeenCalledWith(0, 'cross', [117, 701, 125, 709])
   })
 
   it('places a cross at explicit top-left coordinates with a custom size', async () => {
@@ -2612,32 +3087,30 @@ describe('file-level page operations', () => {
   const fourPages = (over: Partial<PdfAiDeps> = {}) =>
     makeDeps({ pageCount: () => 4, pageOrder: () => [0, 1, 2, 3], ...over })
 
-  it('insert_blank_page runs after the user confirms and tells the model to re-read', async () => {
-    const deps = fourPages({ insertBlankPage: vi.fn(async () => ({ ok: true, pageCount: 5 })) })
+  it('insert_blank_page is a pending edit: no confirmation card, undoable', async () => {
+    const deps = fourPages({ insertBlankPage: vi.fn(() => ({ ok: true, pageIndex: 4 })) })
     const result = await executePdfTool(deps, call('insert_blank_page', { after_page: 2 }))
-    expect(deps.confirmFileOp).toHaveBeenCalledTimes(1)
+    expect(deps.confirmFileOp).not.toHaveBeenCalled()
     expect(deps.insertBlankPage).toHaveBeenCalledWith(1)
     expect(result.isError).toBeUndefined()
     expect(result.mutated).toBe(true)
     expect(result.output).toContain('page 3')
-    expect(result.output).toContain('5 pages')
-    expect(result.output).toContain('re-read')
+    expect(result.output).toContain('undoable')
+    expect(result.output).toContain('original page number, 5')
   })
 
   it('insert_blank_page 0 inserts at the front', async () => {
     const deps = fourPages()
     const result = await executePdfTool(deps, call('insert_blank_page', { after_page: 0 }))
-    expect(deps.insertBlankPage).toHaveBeenCalledWith(-1)
+    expect(deps.insertBlankPage).toHaveBeenCalledWith(null)
     expect(result.output).toContain('page 1')
   })
 
-  it('a declined card is a plain non-error output and nothing runs', async () => {
-    const deps = fourPages({ confirmFileOp: vi.fn(async () => false) })
+  it('insert_blank_page surfaces a rejected op as an error', async () => {
+    const deps = fourPages({ insertBlankPage: vi.fn(() => ({ ok: false, error: 'read-only' })) })
     const result = await executePdfTool(deps, call('insert_blank_page', { after_page: 1 }))
-    expect(result.isError).toBeUndefined()
-    expect(result.mutated).toBeUndefined()
-    expect(result.output).toContain('declined')
-    expect(deps.insertBlankPage).not.toHaveBeenCalled()
+    expect(result.isError).toBe(true)
+    expect(result.output).toContain('read-only')
   })
 
   it('stopping the run while the card is open reports the stop', async () => {
@@ -2664,7 +3137,6 @@ describe('file-level page operations', () => {
       }),
     })
     for (const c of [
-      call('insert_blank_page', { after_page: 2 }),
       call('crop_pages', { pages: '2', left: 0.1, top: 0, right: 0.9, bottom: 1 }),
       call('extract_pages', { pages: '2-3' }),
       call('replace_pages', { pages: '2' }),
@@ -2698,8 +3170,10 @@ describe('file-level page operations', () => {
 
   it('translates original page numbers through the visible order', async () => {
     const deps = fourPages({ pageOrder: () => [2, 0, 1, 3] })
-    await executePdfTool(deps, call('insert_blank_page', { after_page: 1 }))
-    expect(deps.insertBlankPage).toHaveBeenCalledWith(1)
+    // Pending edit: the op addresses the original page index (page 1 on screen is original page 2)
+    const inserted = await executePdfTool(deps, call('insert_blank_page', { after_page: 1 }))
+    expect(deps.insertBlankPage).toHaveBeenCalledWith(0)
+    expect(inserted.output).toContain('page 3')
     await executePdfTool(
       deps,
       call('crop_pages', { pages: '1,3', left: 0.1, top: 0, right: 0.9, bottom: 1 }),

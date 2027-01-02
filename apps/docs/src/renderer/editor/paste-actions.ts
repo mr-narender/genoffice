@@ -7,6 +7,12 @@
 import type { Editor } from '@tiptap/core'
 import { insertImageFromDataUrl } from '../components/ribbon-tabs'
 import {
+  imageFileUrl,
+  REDRAWN_PICTURE_MIMES,
+  storablePicture,
+  type StorablePicture,
+} from './picture-decode'
+import {
   beginForeignPaste,
   defaultPasteMode,
   forceNextPasteMode,
@@ -14,6 +20,7 @@ import {
   type PasteMode,
 } from './paste-options'
 import { isForeignPasteHtml } from './paste-web-html'
+import { clipboardPicture } from './paste-picture'
 
 export type ClipboardPayload = { html: string; text: string; image: Blob | null }
 
@@ -43,6 +50,38 @@ export async function readClipboardPayload(): Promise<ClipboardPayload> {
   return payload
 }
 
+// what Change Picture can put in a picture's place: the bitmaps the save writes as they
+// are, then those drawn again as PNG
+const PICTURE_TYPES = ['image/png', 'image/jpeg', 'image/gif', ...REDRAWN_PICTURE_MIMES]
+
+async function clipboardPictureBlob(): Promise<Blob | null> {
+  try {
+    for (const item of await navigator.clipboard.read()) {
+      const type = PICTURE_TYPES.find((candidate) => item.types.includes(candidate))
+      if (type) return await item.getType(type)
+    }
+  } catch {
+    /* clipboard unavailable or denied */
+  }
+  return null
+}
+
+export async function clipboardHasPicture(): Promise<boolean> {
+  try {
+    const items = await navigator.clipboard.read()
+    return items.some((item) => PICTURE_TYPES.some((type) => item.types.includes(type)))
+  } catch {
+    return false
+  }
+}
+
+/** the picture on the clipboard in a form the save can write; null when it holds none */
+export async function readClipboardPicture(): Promise<StorablePicture | null> {
+  const image = await clipboardPictureBlob()
+  const url = image && (await imageFileUrl(image))
+  return url ? storablePicture(url) : null
+}
+
 function clipboardEvent(html: string | null, text: string): ClipboardEvent {
   const data = new DataTransfer()
   if (html) data.setData('text/html', html)
@@ -63,13 +102,7 @@ function htmlText(html: string): string {
 }
 
 function insertBlobImage(editor: Editor, blob: Blob): void {
-  const reader = new FileReader()
-  reader.onload = () => {
-    if (typeof reader.result === 'string') {
-      void insertImageFromDataUrl(editor, reader.result, 'Image (pasted)')
-    }
-  }
-  reader.readAsDataURL(blob)
+  void imageFileUrl(blob).then((url) => insertImageFromDataUrl(editor, url ?? '', 'Image (pasted)'))
 }
 
 /**
@@ -84,15 +117,26 @@ export function pastePayload(
 ): boolean {
   const { html, text, image } = payload
   if (mode === 'picture') {
-    if (!image) return false
-    insertBlobImage(editor, image)
+    if (image) {
+      insertBlobImage(editor, image)
+      return true
+    }
+    // Word's Paste as Picture: copied text or a table is drawn as one picture
+    if (!html.trim() && !text.trim()) return false
+    void clipboardPicture(html, text).then((picture) => {
+      if (!picture) return
+      void insertImageFromDataUrl(editor, picture.dataUrl, 'Picture (pasted)', undefined, {
+        width: picture.widthPx,
+        height: picture.heightPx,
+      })
+    })
     return true
   }
   if (html) {
     // Only the document editor installs the transformPasted / handlePaste
     // lanes that consume the mode handshake; text-box and header/footer
     // sub-editors must not arm it (the mode would leak into the next paste)
-    const consumes = Boolean(editor.view.someProp('transformPasted'))
+    const consumes = Boolean(editor.view.props.transformPasted)
     if (consumes) {
       if (mode) forceNextPasteMode(mode)
       if (beginForeignPaste(html)) {
@@ -132,6 +176,6 @@ export function pastePayload(
   return true
 }
 
-export async function pasteFromClipboard(editor: Editor, mode?: PasteMode): Promise<boolean> {
+export async function pasteFromClipboard(editor: Editor, mode?: PasteChoice): Promise<boolean> {
   return pastePayload(editor, await readClipboardPayload(), mode)
 }

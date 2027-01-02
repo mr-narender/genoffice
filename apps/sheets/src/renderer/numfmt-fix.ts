@@ -26,9 +26,23 @@ import {
 import { ERROR_TYPE_SET, type ErrorType } from '@univerjs/engine-formula'
 import { FontCache, getFontStyleString } from '@univerjs/engine-render'
 import { ConditionalFormattingService } from '@univerjs/preset-sheets-conditional-formatting'
-import { INTERCEPTOR_POINT, SheetInterceptorService } from '@univerjs/sheets'
+import {
+  BEFORE_CELL_EDIT,
+  INTERCEPTOR_POINT,
+  INumfmtService,
+  SheetInterceptorService,
+} from '@univerjs/sheets'
 
 import { getWorkbookMdw } from './app-constants'
+import {
+  getNumberSeparators,
+  hasLocalDateNames,
+  hasRegionalDisplay,
+  isCanonicalDisplay,
+  numfmtDisplayLocale,
+  onNumberSeparatorsChange,
+} from './number-separators'
+import { regionalDisplayPattern } from './regional-format'
 import { isSubstitutedCellFamily } from './cell-font-fallback'
 import type { UniverRuntime } from './univer-state'
 
@@ -36,6 +50,12 @@ import type { UniverRuntime } from './univer-state'
 /// plus the 1px blur offset. Every width-vs-text rule here (General digit
 /// budget, #### overflow, `*x` fill) measures against `width - CELL_INSET_PX`.
 export const CELL_INSET_PX = 5
+
+/// Excel lets a number spill into the cell margins before hashing — only the
+/// gridline is off limits (Calibri 11 "123456789", 63px, shows in the 64px
+/// default column; an Aptos Narrow "2026/8/10", 66px GDI, shows in
+/// the 69px default column).
+export const HASH_INSET_PX = 1
 
 /// Shares the per-workbook max-digit-width with characterWidthToPixels
 /// (univer-sync.ts), so a column imported as N chars yields a budget of
@@ -57,7 +77,9 @@ function toScientific(value: number, decimals: number): string {
  */
 export function formatGeneral(value: number, budget: number): string {
   if (!Number.isFinite(value)) return String(value)
-  const base = numfmt.format('General', value)
+  const decimal = getNumberSeparators().decimal
+  const local = (text: string): string => (decimal === '.' ? text : text.replace('.', decimal))
+  const base = local(numfmt.format('General', value))
   if (base.length <= budget) return base
   const abs = Math.abs(value)
   const intLen = (abs < 1 ? 1 : Math.floor(Math.log10(abs)) + 1) + (value < 0 ? 1 : 0)
@@ -67,11 +89,11 @@ export function formatGeneral(value: number, budget: number): string {
     let t = value.toFixed(dec)
     if (t.includes('.')) t = t.replace(/0+$/, '').replace(/\.$/, '')
     if (Number(t) === 0 && value !== 0) break
-    if (t.length <= budget) return t
+    if (t.length <= budget) return local(t)
   }
   for (let dec = 5; dec > 0; dec -= 1) {
     const t = toScientific(value, dec)
-    if (t.length <= budget) return t
+    if (t.length <= budget) return local(t)
   }
   return toScientific(value, 0)
 }
@@ -102,12 +124,85 @@ export function hostLocalePattern(pattern: string): string {
   return stripped
 }
 
-function safeFormat(pattern: string, value: number | string): string | null {
+const displayPattern = (pattern: string): string =>
+  regionalDisplayPattern(hostLocalePattern(pattern))
+
+/**
+ * The edit text for a cell whose display is the #### overflow fill: its raw
+ * number re-formatted with no width limit; null for anything else (a literal
+ * hash STRING the user typed, or an unhashed display) keeps the incoming text.
+ */
+export function unhashedEditorText(
+  display: unknown,
+  rawValue: unknown,
+  pattern: string | undefined,
+): string | null {
+  if (typeof display !== 'string' || !/^#+$/.test(display)) return null
+  if (typeof rawValue !== 'number') return null
+  return safeFormat(pattern ?? 'General', rawValue)
+}
+
+/**
+ * The edit text for a date or time whose display the editor cannot read back:
+ * Univer hands the editor the display text and parses the commit with English
+ * names only, so a Korean long date committed unchanged would become text.
+ * The English text of the stored code parses back to the same serial.
+ */
+export function canonicalDateEditorText(
+  rawValue: unknown,
+  pattern: string | undefined,
+  date1904 = false,
+): string | null {
+  if (typeof rawValue !== 'number' || typeof pattern !== 'string') return null
+  if (!hasLocalDateNames() && regionalDisplayPattern(pattern) === pattern) return null
+  const type = patternType(pattern)
+  if (type !== 'date' && type !== 'datetime' && type !== 'time') return null
+  const value = date1904 && isCalendarDatePattern(pattern) ? rawValue + DATE_1904_OFFSET : rawValue
+  if (value < 0) return null
   try {
-    return numfmt.format(hostLocalePattern(pattern), value, { nbsp: true, throws: false })
+    return String(numfmt.format(hostLocalePattern(pattern), value, { throws: false }))
   } catch {
     return null
   }
+}
+
+/**
+ * What Univer's NUMFMT pass leaves in a numeric cell under `en`. Its
+ * controller keeps the display locale during a canonical read, so the grid's
+ * render cache is never dropped; the text is re-derived here instead.
+ */
+export function canonicalNumfmtText(pattern: unknown, raw: unknown, shown: unknown): string | null {
+  if (typeof pattern !== 'string' || isDefaultFormat(pattern)) return null
+  if (typeof raw !== 'number' || typeof shown !== 'string') return null
+  try {
+    const text = numfmt.format(pattern, raw, { locale: 'en', throws: false })
+    return text ? String(text) : null
+  } catch {
+    return null
+  }
+}
+
+function safeFormat(pattern: string, value: number | string): string | null {
+  try {
+    return numfmt.format(displayPattern(pattern), value, {
+      nbsp: true,
+      throws: false,
+      locale: numfmtDisplayLocale(),
+    })
+  } catch {
+    return null
+  }
+}
+
+/// A formatted number shown beside the grid (chart labels, the copied picture
+/// of a range): the region's separators, like the cells.
+export function formatNumberForDisplay(pattern: string, value: number): string {
+  return String(
+    numfmt.format(displayPattern(pattern), value, {
+      throws: false,
+      locale: numfmtDisplayLocale(),
+    }),
+  )
 }
 
 /// Marker on `cell.custom` for a numeric cell whose shrinkToFit was baked
@@ -340,11 +435,14 @@ export function exponentialDecimalRepair(pattern: string, value: number): string
   const percent = pattern.endsWith('%')
   const scaled = percent ? value * 100 : value
   if (!Number.isFinite(scaled)) return null
-  const text = scaled.toLocaleString('en-US', {
+  const en = scaled.toLocaleString('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
     useGrouping: pattern.includes(','),
   })
+  const sep = getNumberSeparators()
+  const text =
+    sep.decimal === '.' ? en : en.replace(/[.,]/g, (ch) => (ch === '.' ? sep.decimal : sep.group))
   return percent ? `${text}%` : text
 }
 
@@ -375,7 +473,7 @@ export function isCalendarDatePattern(pattern: string): boolean {
 
 const patternTypeCache = new Map<string, string>()
 
-function patternType(pattern: string): string {
+export function patternType(pattern: string): string {
   let type = patternTypeCache.get(pattern)
   if (type === undefined) {
     try {
@@ -405,27 +503,31 @@ export function overflowHashes(
   calibrated = scale !== 1,
 ): string | null {
   if (display === '') return null
-  const available = columnWidthPx - CELL_INSET_PX
-  // A calibrated (GDI-normalized) measurement follows Excel's real rule — a
-  // digit width of slack before hashing (prod refs pin it in both
-  // directions: 36.3px content hashes in a 42px cell, 75.5px shows in 98px).
-  // A genuine local face measuring at its GDI width counts as calibrated:
-  // its scale clamps to exactly 1 but the numbers are true. Uncalibrated
-  // measurements keep a 5% noise band instead: macOS glyph advances run a
-  // few percent wide of Excel's GDI metrics (Arial bold "2026/8/30"
-  // measures 65.2px here vs ≤63px in Excel), and a borderline spurious ####
-  // loses the whole value while a clip loses a few pixels.
-  const limit = calibrated ? available - measure('0') * scale : available * 1.05
-  if (measure(display) * scale <= limit) return null
+  const available = columnWidthPx - HASH_INSET_PX
+  // Calibrated measurements follow Excel's rule exactly, with GDI's
+  // whole-pixel advances. Uncalibrated ones keep a 5% noise band: macOS
+  // advances run a few percent wide of GDI, and a spurious #### loses the
+  // whole value while a clip loses a few pixels.
+  const fits = calibrated
+    ? gdiWidth(display, measure, scale) <= available
+    : measure(display) * scale <= available * 1.05
+  if (fits) return null
   return hashFill(columnWidthPx, measure)
+}
+
+/// Excel's width of a numeric display: GDI advances per glyph, each rounded
+/// to whole pixels (numbers do not kern, so the sum equals the run width).
+export function gdiWidth(display: string, measure: (text: string) => number, scale = 1): number {
+  let total = 0
+  for (const glyph of display) total += Math.round(measure(glyph) * scale)
+  return total
 }
 
 /// True for the faces whose GDI digit width is pinned em-exactly: when
 /// the genuine face is installed the scale clamps to exactly 1, but the
-/// measurement still matches Excel, so the digit-slack rule (not the noise
-/// band) applies. Deliberately NOT the wider MDW table — extending Excel's
-/// digit-slack semantics to every Calibri cell needs more calibration
-/// samples than the one Yu Gothic ref that pinned it.
+/// measurement still matches Excel, so the exact GDI rule (not the noise
+/// band) applies. Deliberately NOT the wider MDW table — extending the
+/// exact rule to every Calibri cell needs more calibration samples.
 export function hasGdiDigitCalibration(family: string | undefined): boolean {
   return family !== undefined && SUBSTITUTED_DIGIT_PER_PT[family] !== undefined
 }
@@ -648,8 +750,9 @@ export function fixFormattedValue(
   ) {
     return text
   }
-  // Univer formatted with the LCID's separators (or rejected `[$]`); ours follow the host locale.
-  if (hostLocalePattern(rawPattern) !== rawPattern && text !== String(displayed ?? '')) return text
+  // Univer formatted with the LCID's separators, the stored long date or
+  // rejected `[$]`; ours follow the host locale.
+  if (displayPattern(rawPattern) !== rawPattern && text !== String(displayed ?? '')) return text
   return null
 }
 
@@ -703,7 +806,9 @@ export function installNumberFormatFix(
   const injector = runtime.univer.__getInjector()
   const interceptorService = injector.get(SheetInterceptorService)
   const cfService = injector.get(ConditionalFormattingService)
-  const cache = new Map<string, string | null>()
+  const displayCache = new Map<string, string | null>()
+  const canonicalCache = new Map<string, string | null>()
+  const stopSeparatorWatch = onNumberSeparatorsChange(() => displayCache.clear())
   // Below the value fixes (9.5) so it sees the final displayed text.
   const yenFix = interceptorService.intercept(INTERCEPTOR_POINT.CELL_CONTENT, {
     priority: 9.4,
@@ -784,6 +889,12 @@ export function installNumberFormatFix(
           : rawValue
       const style = location.workbook.getStyles().getStyleByCell(cell)
       const pattern = style?.n?.pattern
+      const canonical = isCanonicalDisplay()
+      const cache = canonical ? canonicalCache : displayCache
+      if (canonical && hasRegionalDisplay()) {
+        const text = canonicalNumfmtText(pattern, raw, cell.v)
+        if (text !== null && text !== cell.v) cell = { ...cell, v: text }
+      }
       // A matched CF rule's dxf number format wins over the cell xf, but the
       // CF interceptor merges styles on the Style effect chain, invisible to
       // this Value pass (and to NUMFMT) — ask the CF service directly and
@@ -945,10 +1056,37 @@ export function installNumberFormatFix(
       )
     },
   })
+  // The cell EDITOR composes its content through the BEFORE_CELL_EDIT write
+  // chain, and for date/time/custom formats Univer passes the display cell
+  // through as the edit text — committing a hashed cell unchanged (F2,
+  // Enter) would store the literal #### as text. Rebuild the edit text from
+  // the raw value at full width before Univer's own editor hook sees it.
+  const numfmtService = injector.get(INumfmtService)
+  const editorUnhash = interceptorService.writeCellInterceptor.intercept(BEFORE_CELL_EDIT, {
+    priority: 95,
+    handler: (value, context, next) => {
+      const raw = context.worksheet.getCellRaw(context.row, context.col)
+      const pattern = numfmtService.getValue(
+        context.unitId,
+        context.subUnitId,
+        context.row,
+        context.col,
+      )?.pattern
+      const formula = raw?.f != null || raw?.si != null
+      const text =
+        (formula || value?.p != null
+          ? null
+          : canonicalDateEditorText(raw?.v, pattern, isDate1904?.() === true)) ??
+        unhashedEditorText(value?.v, raw?.v, pattern)
+      return next(text === null ? value : { ...value, v: text })
+    },
+  })
   return {
     dispose() {
       valueFix.dispose()
       yenFix.dispose()
+      editorUnhash()
+      stopSeparatorWatch()
     },
   }
 }

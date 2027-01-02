@@ -1,12 +1,15 @@
 import type { PDFDocumentProxy } from 'pdfjs-dist'
+import { textUnderRect } from './region'
 import type { AgentToolCall, AgentToolDef, ToolExecution } from '@genoffice/agent-core'
 import type { OutlineNode } from '../OutlinePanel'
 import type { PageEntry, SearchIndex } from '../search'
-import { searchInIndex } from '../search'
+import { findPatternsInIndex, patternMarks, searchInIndex } from '../search'
+import { REDACT_PATTERNS } from '../redact-patterns'
+import type { RedactPattern } from '../redact-patterns'
 import { foldCase } from '@genoffice/ui'
 import { geomDispSize, pdfRectToCss, pdfToView, quadToRect, viewToPdf } from '../annotations'
 import type { PageGeom } from '../annotations'
-import { EDIT_FONTS } from '../../shared/ipc'
+import { MAX_REDACTION_REGIONS } from '../../shared/ipc'
 import type {
   CreateDocumentRequest,
   CreateDocumentResult,
@@ -18,20 +21,33 @@ import type {
   MetadataInput,
   PageImageRef,
   TextEditInput,
+  TextEditValidation,
   TextInsertInput,
 } from '../../shared/ipc'
 import { groupPageBlocks } from '../text-block'
+import { extractPageRules, type PageRule } from '../page-rules'
 import type { TextBlock } from '../text-block'
-import { joinBlockLines, measurePt, wrapText } from '../text-wrap'
-import { isScannedText } from '../ocr-layer'
+import {
+  blockParagraphGaps,
+  blockParagraphs,
+  blockText,
+  layoutBoxParagraphs,
+  measurePt,
+  paragraphGapsFromCommit,
+  paragraphsFromCommit,
+  unifyRadicals,
+  wrapText,
+} from '../text-wrap'
+import { blockLiveText, livePageEntry, type LivePageEntry } from '../pending-text'
 import { t } from '../i18n/locale'
-import { buildFormCatalog } from '../form-catalog'
+import { buildFormCatalog, type FormWidget } from '../form-catalog'
 import { flattenThread, type NoteThreadItem } from '../note-threads'
 import type { StampConfig } from '../edit-state'
-import { boldToken } from '../text-edit-preview'
-import type { LocalTextInsert } from '../text-edit-preview'
+import { boldToken, editFontCss } from '../text-edit-preview'
+import type { LocalTextEdit, LocalTextInsert } from '../text-edit-preview'
 import { DEFAULT_HEADER_FOOTER, DEFAULT_WATERMARK } from '../stamps'
 import { STATIC_FORM_MARK_SIZE } from '../static-form-fill'
+import { checkboxWidgetAt, markRectForBox, printedBoxAt } from '../form-mark-target'
 import { PAPER_SIZES, parsePageRanges } from '../view-config'
 import { DEFAULT_CUTOUT_TOLERANCE, cropRect } from '../image-bake'
 import type { CropFractions, ImageBakeOp } from '../image-bake'
@@ -61,11 +77,34 @@ export interface PdfAiDeps {
   ocrText(origIdx: number): string | null
   /** Text selection cached at mouseup (native DOM selections collapse when focus moves
       into the panel); page..lastPage is the original-page span it covers */
-  selection(): { page: number; lastPage: number; text: string } | null
+  selection(): {
+    page: number
+    lastPage: number
+    text: string
+    /** set when the scope is a dragged region (genoffice#3161) rather than a text selection */
+    region?: {
+      /** points from the page's top-left as displayed */
+      x: number
+      y: number
+      width: number
+      height: number
+      /** a picture of the region exists (it holds no extractable text) */
+      picture: boolean
+    }
+  } | null
+  /** the run about to start is limited to the selection ("Selection only", genoffice#3161) */
+  selectionOnly?(): boolean
+  /** this run's message carries the region's picture (a vision model, a picture region) */
+  regionPictureSent?(): boolean
+  /** PNG (base64) of the region in scope, when it holds no text; null otherwise */
+  regionImage?(): string | null
   /** One-line summary of this session's unsaved pending edits; '' when none */
   pendingSummary(): string
   outline(): OutlineNode[] | null
   searchIndex(): Promise<SearchIndex> | null
+  /** Pending redaction marks; the user reviews and applies them, never the AI */
+  redactionCount(): number
+  addRedactions(marks: { pageIndex: number; rect: [number, number, number, number] }[]): void
   isDeleted(origIdx: number): boolean
   /** Original page number → scroll to that page; returns false if the page was deleted */
   gotoPage(origPage: number): boolean
@@ -102,8 +141,10 @@ export interface PdfAiDeps {
   deleteMarkups(origIdx: number, keys: string[]): Promise<void>
   /** Delete a note thread root and every reply under it */
   deleteNoteThread(origIdx: number, root: NoteThreadItem): void
-  /** Queue a pending text edit (dry-run validated against the file when possible); null = accepted, string = rejection reason */
-  editText(input: TextEditInput): Promise<string | null>
+  /** Queue a pending text edit (dry-run validated against the file when possible); a string = rejection reason, anything else = accepted */
+  editText(
+    input: TextEditInput,
+  ): Promise<string | null | { substitute: NonNullable<TextEditValidation['substitute']> }>
   /** Queue a pending move of a whole paragraph by a PDF-user-space delta. Stacks onto a
       pending edit that already owns the block, so moveBy is the block's total pending
       displacement (not just this delta) */
@@ -119,11 +160,18 @@ export interface PdfAiDeps {
     kind: 'check' | 'cross',
     rect: [number, number, number, number],
   ): void
+  /** Interactive widgets on a page (PDF user space rects) */
+  formWidgets(origIdx: number): readonly FormWidget[]
+  /** Drawn-path boxes on a page (PDF user space), for fitting marks to printed check boxes */
+  pageBoxes(origIdx: number): Promise<readonly (readonly [number, number, number, number])[]>
   /** Queue a new text block; returns its pending id */
   /** Record id of the new insert; null with the reason when the edit was rejected */
   insertText(input: TextInsertInput): { id: string } | { error: string }
   /** Pending (unsaved) inserted text blocks */
   textInserts(): LocalTextInsert[]
+  textEdits(): LocalTextEdit[]
+  /** OCR-aware like searchIndex, without reading the other pages */
+  pageEntry(origIdx: number): Promise<PageEntry | undefined> | null
   /** Merge edit over the pending block's input (same record the re-edit dialog commits) */
   updateTextInsert(id: string, edit: TextInsertEdit): void
   /** New first-line baseline origin in PDF user space */
@@ -183,10 +231,13 @@ export interface PdfAiDeps {
   createDocument(request: CreateDocumentRequest): Promise<CreateDocumentResult>
   /** Inline confirmation card for a file-level operation; false when the user declines, the run is stopped, or the panel goes away */
   confirmFileOp(req: FileOpConfirm, signal?: AbortSignal): Promise<boolean>
+  /** Pending edit (undoable, saved with the document): a blank page after the given original page; null = first */
+  insertBlankPage(
+    afterOrigIdx: number | null,
+  ): { ok: true; pageIndex: number } | { ok: false; error: string }
   /** File-level page operations (below): flush unsaved edits, rewrite the file on disk or write a new
       one, reload. Irreversible, so every call must pass confirmFileOp first. Page indices are positions
       in the flushed file, i.e. visible positions. */
-  insertBlankPage(afterVisIdx: number): Promise<FileOpResult>
   setPageSize(width: number, height: number): Promise<FileOpResult>
   cropPages(visIdxs: number[], rect: CropRect): Promise<FileOpResult>
   /** main pops a native picker for the replacement PDF */
@@ -229,7 +280,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
   {
     name: 'read_pages',
     description:
-      'Read the text content of a page range (with [Page N] markers). Read the relevant pages before answering questions; at most 10 pages per call, over-long output is truncated.',
+      'Read the text content of a page range (with [Page N] markers), as the page stands now: unsaved text edits and inserted text are included. Read the relevant pages before answering questions; at most 10 pages per call, over-long output is truncated.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -245,13 +296,32 @@ export const AGENT_TOOLS: AgentToolDef[] = [
   {
     name: 'search_text',
     description:
-      'Search the full text for a string; returns the page number and a context excerpt for each hit. Prefer this when locating which page something is on.',
+      'Search the full text (as it stands now, unsaved text edits included) for a string; returns the page number and a context excerpt for each hit. Prefer this when locating which page something is on.',
     inputSchema: {
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Text to search for (case-insensitive)' },
       },
       required: ['query'],
+    },
+  },
+  {
+    name: 'find_sensitive_info',
+    description:
+      'Find phone numbers, email addresses, credit card numbers (Luhn-checked), US Social Security numbers, dates and IBANs (mod-97 checked) in the document text with deterministic matchers. Returns each hit with its page. mark=true also queues every hit as a pending redaction mark; the user must review the marks and click Apply redactions themselves — you cannot apply them. Scanned pages are covered only after OCR.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        patterns: {
+          type: 'array',
+          items: { type: 'string', enum: [...REDACT_PATTERNS] },
+          description: 'Patterns to look for; omit for all',
+        },
+        mark: {
+          type: 'boolean',
+          description: 'Queue the hits as pending redaction marks; defaults to false',
+        },
+      },
     },
   },
   {
@@ -266,7 +336,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
   {
     name: 'markup_text',
     description:
-      'Add a markup (highlight/underline/strikeout) to a text passage on the given page. text must be a verbatim fragment that actually exists on that page (confirm with read_pages or search_text first); by default only the first occurrence is marked, all=true marks every occurrence on that page.',
+      'Add a markup (highlight/underline/squiggly/strikeout) to a text passage on the given page. text must be a verbatim fragment that actually exists on that page (confirm with read_pages or search_text first); by default only the first occurrence is marked, all=true marks every occurrence on that page.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -274,7 +344,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
         text: { type: 'string', description: 'Verbatim text fragment from the page' },
         type: {
           type: 'string',
-          enum: ['highlight', 'underline', 'strikeout'],
+          enum: ['highlight', 'underline', 'squiggly', 'strikeout'],
           description: 'Markup type',
         },
         all: {
@@ -371,7 +441,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
         },
         type: {
           type: 'string',
-          enum: ['highlight', 'underline', 'strikeout'],
+          enum: ['highlight', 'underline', 'squiggly', 'strikeout'],
           description: 'Only remove markups of this kind',
         },
       },
@@ -394,7 +464,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
   {
     name: 'edit_text',
     description:
-      'Replace a short text run on a page (rewrites the PDF content; takes effect on save). old_text must be a verbatim fragment that actually exists on that page (confirm with read_pages or search_text first); only the first occurrence on the page is edited unless occurrence is given. The replacement is drawn from the original position without reflowing the page, so keep it close to the original length. An empty new_text deletes the run outright (the space it occupied stays blank; nothing moves up) — never substitute a placeholder such as "." for deletion. Alignment cannot be changed here (a run keeps its position); use edit_block with align for that.',
+      'Replace a short text run on a page (rewrites the PDF content; takes effect on save). old_text must be a verbatim fragment that actually exists on that page (confirm with read_pages or search_text first); a run you already edited is addressed by its new text, and editing it again updates that pending edit; only the first occurrence on the page is edited unless occurrence is given. The replacement is drawn from the original position without reflowing the page, so keep it close to the original length. An empty new_text deletes the run outright (the space it occupied stays blank; nothing moves up) — never substitute a placeholder such as "." for deletion. Alignment cannot be changed here (a run keeps its position); use edit_block with align for that.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -548,7 +618,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
   {
     name: 'add_form_mark',
     description:
-      'Place a check mark or cross on a page (drawn as new content; takes effect on save). Use it to tick check boxes printed on non-interactive forms — interactive check boxes are set with apply_ops setFormValue instead. Position exactly like insert_text: anchor_text (verbatim fragment, e.g. the label next to the box) plus placement, with the mark centered against that side of the anchor, or x/y as the TOP-LEFT corner of the mark in points from the page top-left as displayed.',
+      'Place a check mark or cross on a page (drawn as new content; takes effect on save). Use it to tick check boxes printed on non-interactive forms — interactive check boxes are set with apply_ops setFormValue instead. Position exactly like insert_text: anchor_text (verbatim fragment, e.g. the label next to the box) plus placement, with the mark centered against that side of the anchor, or x/y as the TOP-LEFT corner of the mark in points from the page top-left as displayed. The mark fits itself to a printed box under its center; when that spot is an interactive check box the field is ticked instead.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -918,7 +988,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
   {
     name: 'apply_ops',
     description:
-      "Apply a list of canonical pending edits as ONE transaction and ONE undo step — atomic: any invalid op rejects the whole batch and nothing is applied. This is THE tool for rotating, deleting and reordering pages, filling form fields (call list_form_fields first) and setting document properties, and for removing a pending highlight or inserted text block or rewriting a pending note; a single op is a perfectly fine batch. Everything stays unsaved until the user saves. Page numbers are the document's 1-based numbers like every other tool (to rotate every page, list them all); ids are the P… / T… ids the read tools report.\n" +
+      "Apply a list of canonical pending edits as ONE transaction and ONE undo step — atomic: any invalid op rejects the whole batch and nothing is applied. This is THE tool for rotating, deleting and reordering pages, filling form fields (call list_form_fields first), authoring new fillable fields (addFormField) and setting document properties, and for removing a pending highlight or inserted text block or rewriting a pending note; a single op is a perfectly fine batch. Everything stays unsaved until the user saves. Page numbers are the document's 1-based numbers like every other tool (to rotate every page, list them all); ids are the P… / T… ids the read tools report.\n" +
       'Set dry_run:true to validate the batch without changing anything. A failing op returns its exact signature; an unknown op name returns the full vocabulary.\n' +
       'Op reference (? marks optional fields):\n' +
       opSignatureIndex(),
@@ -942,7 +1012,7 @@ export const AGENT_TOOLS: AgentToolDef[] = [
   {
     name: 'insert_blank_page',
     description:
-      'Insert a blank page (same size as its neighbor) after the given page; after_page 0 inserts it as the first page. IRREVERSIBLE FILE OPERATION: the user is asked to confirm in a card first; on confirm every unsaved edit is saved and the file on disk is rewritten, which cannot be undone. Afterwards the document reloads and page numbers change; re-read (search_text/read_pages) before any further edit. Prefer apply_ops (deletePage / setPageOrder / rotatePages) when it suffices.',
+      'Insert a blank page (same size as its neighbor) after the given page; after_page 0 inserts it as the first page. A pending edit like rotatePages/deletePage: it shows up immediately, the user can drag or undo it, and it is written to the file when they save. Existing pages keep their original numbers; the result tells you the original page number to use when addressing the new page in later tools.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1191,6 +1261,15 @@ function resolvePage(deps: PdfAiDeps, raw: unknown): { origIdx: number } | { bad
   return { origIdx: page - 1 }
 }
 
+/** The model addresses the text it read, which is the page with unsaved edits applied */
+function liveIndex(deps: PdfAiDeps): Promise<LivePageEntry[]> | null {
+  const index = deps.searchIndex()
+  if (!index) return null
+  return index.then((pages) =>
+    pages.map((entry, i) => livePageEntry(entry, i, deps.textEdits(), deps.textInserts())),
+  )
+}
+
 async function readPages(deps: PdfAiDeps, input: Record<string, unknown>): Promise<ToolExecution> {
   const doc = deps.doc()
   if (!doc) return err('Document not ready', t('aiToolReadPages', { start: '?', end: '?' }))
@@ -1211,21 +1290,10 @@ async function readPages(deps: PdfAiDeps, input: Record<string, unknown>): Promi
   }
   let out = ''
   for (let n = start; n <= Math.min(end, doc.numPages); n++) {
-    const page = await doc.getPage(n)
-    const content = await page.getTextContent()
-    let text = ''
-    for (const item of content.items) {
-      if ('str' in item) {
-        text += item.str
-        if (item.hasEOL) text += '\n'
-      }
-    }
-    page.cleanup()
-    if (isScannedText(text)) {
-      const ocr = deps.ocrText(n - 1)
-      if (ocr && ocr.trim()) {
-        text = `(recovered by OCR; may contain recognition errors)\n${ocr}`
-      }
+    const entry = await deps.pageEntry(n - 1)
+    let text = entry ? livePageEntry(entry, n - 1, deps.textEdits(), deps.textInserts()).text : ''
+    if (deps.ocrText(n - 1)?.trim()) {
+      text = `(recovered by OCR; may contain recognition errors)\n${text}`
     }
     out += `[Page ${n}]\n${text.trim()}\n\n`
     if (out.length > READ_CHUNK_CHARS) {
@@ -1242,7 +1310,7 @@ async function readPages(deps: PdfAiDeps, input: Record<string, unknown>): Promi
 async function searchText(deps: PdfAiDeps, input: Record<string, unknown>): Promise<ToolExecution> {
   const query = String(input.query ?? '').trim()
   if (!query) return err('query must not be empty', t('aiToolSearch', { query: '', count: 0 }))
-  const indexPromise = deps.searchIndex()
+  const indexPromise = liveIndex(deps)
   if (!indexPromise) return err('Document not ready', t('aiToolSearch', { query, count: 0 }))
   const index = await indexPromise
   const matches = searchInIndex(index, query)
@@ -1265,11 +1333,62 @@ async function searchText(deps: PdfAiDeps, input: Record<string, unknown>): Prom
   }
 }
 
+async function findSensitiveInfo(
+  deps: PdfAiDeps,
+  input: Record<string, unknown>,
+): Promise<ToolExecution> {
+  const raw = input.patterns
+  const patterns = (Array.isArray(raw) && raw.length > 0 ? raw : REDACT_PATTERNS).map(String)
+  const bad = patterns.filter((p) => !REDACT_PATTERNS.includes(p as RedactPattern))
+  if (bad.length > 0)
+    return err(
+      `Unknown pattern(s): ${bad.join(', ')}; use ${REDACT_PATTERNS.join(', ')}`,
+      t('aiToolFindSensitive', { count: 0 }),
+    )
+  const mark = input.mark === true
+  if (mark && deps.readOnly()) return err(READONLY_OUTPUT, t('aiToolFindSensitive', { count: 0 }))
+  const indexPromise = deps.searchIndex()
+  if (!indexPromise) return err('Document not ready', t('aiToolFindSensitive', { count: 0 }))
+  const index = await indexPromise
+  const matches = findPatternsInIndex(index, patterns as RedactPattern[], deps.isDeleted)
+  const lines = matches
+    .slice(0, 60)
+    .map(
+      (m) =>
+        `Page ${m.pageIndex + 1} [${m.pattern}]: ${m.text.replace(/\s+/g, ' ')}${m.rotated ? ' (rotated text)' : ''}`,
+    )
+  if (matches.length > 60) lines.push(`(${matches.length} hits total; only the first 60 listed)`)
+  if (mark && matches.length > 0) {
+    const found = patternMarks(matches, MAX_REDACTION_REGIONS - deps.redactionCount())
+    if (found.marks.length > 0) deps.addRedactions(found.marks)
+    lines.push(
+      `Queued ${found.hits} hit(s) as pending redaction marks. Ask the user to review them and click Apply redactions.`,
+    )
+    if (found.rotated > 0)
+      lines.push(
+        `${found.rotated} hit(s) on rotated text were not marked; the user must mark them by hand.`,
+      )
+    if (found.capped)
+      lines.push(
+        `The redaction limit (${MAX_REDACTION_REGIONS} areas) was reached; remaining hits were not marked.`,
+      )
+  }
+  // Redaction areas need the saved file's exact boxes, which unsaved text does not have yet
+  const unscanned =
+    deps.textEdits().length + deps.textInserts().length > 0
+      ? '\nUnsaved text edits and inserted text were not scanned (the scan reads the saved file); ask the user to save, then run this again.'
+      : ''
+  return {
+    output: (lines.join('\n') || 'No matches found') + unscanned,
+    summary: t('aiToolFindSensitive', { count: matches.length }),
+  }
+}
+
 async function markupText(deps: PdfAiDeps, input: Record<string, unknown>): Promise<ToolExecution> {
   const type = String(input.type) as MarkupType
   const summary = t('aiToolMarkup', { page: Number(input.page) })
   if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  if (!['highlight', 'underline', 'strikeout'].includes(type))
+  if (!['highlight', 'underline', 'squiggly', 'strikeout'].includes(type))
     return err(`Invalid type: ${type}`, summary)
   const r = resolvePage(deps, input.page)
   if ('bad' in r) return err(r.bad, summary)
@@ -1277,7 +1396,7 @@ async function markupText(deps: PdfAiDeps, input: Record<string, unknown>): Prom
   if (!text) return err('text must not be empty', summary)
   const color = hexToRgb01(input.color)
   if (color === null) return err(`Invalid color "${String(input.color)}"; use #RRGGBB`, summary)
-  const indexPromise = deps.searchIndex()
+  const indexPromise = liveIndex(deps)
   if (!indexPromise) return err('Document not ready', summary)
   const index = await indexPromise
   const onPage = searchInIndex(index, text).filter((m) => m.pageIndex === r.origIdx)
@@ -1309,22 +1428,6 @@ const hexToRgb01 = (raw: unknown): [number, number, number] | undefined | null =
 const fmtNoteDate = (ms: number | null): string =>
   ms === null ? '' : ` (${new Date(ms).toISOString().slice(0, 10)})`
 
-/** Page text covered by a markup rect, best-effort via the search index */
-function textUnderRect(entry: PageEntry, rect: readonly [number, number, number, number]): string {
-  const [x1, y1, x2, y2] = rect
-  let out = ''
-  for (const it of entry.items) {
-    const yOverlap = Math.min(y2, it.y + it.h) - Math.max(y1, it.y)
-    if (yOverlap < it.h * 0.5) continue
-    const lo = Math.max(0, Math.min(1, (x1 - it.x) / (it.w || 1)))
-    const hi = Math.max(0, Math.min(1, (x2 - it.x) / (it.w || 1)))
-    if (hi <= lo) continue
-    const len = it.end - it.start
-    out += entry.text.slice(it.start + Math.round(len * lo), it.start + Math.round(len * hi))
-  }
-  return out.replace(/\s+/g, ' ').trim()
-}
-
 async function readAnnotations(
   deps: PdfAiDeps,
   input: Record<string, unknown>,
@@ -1336,7 +1439,7 @@ async function readAnnotations(
   if (!(start >= 1) || !(end >= start) || start > pageCount)
     return err(`Invalid page range (the document has ${pageCount} pages)`, summary)
   end = Math.min(end, pageCount)
-  const indexPromise = deps.searchIndex()
+  const indexPromise = liveIndex(deps)
   const index = indexPromise ? await indexPromise : null
   const lines: string[] = []
   let notes = 0
@@ -1399,7 +1502,7 @@ async function addNoteTool(
   let at: [number, number]
   const anchor = String(input.anchor_text ?? '').trim()
   if (anchor) {
-    const indexPromise = deps.searchIndex()
+    const indexPromise = liveIndex(deps)
     if (!indexPromise) return err('Document not ready', summary)
     const entry = (await indexPromise)[r.origIdx]
     const located = entry ? locateOccurrence(entry, anchor, 1) : null
@@ -1502,7 +1605,13 @@ function locateOccurrence(
   entry: PageEntry,
   query: string,
   occurrence: number,
-): { oldText: string; rect: [number, number, number, number]; fontSize: number } | null {
+): {
+  oldText: string
+  rect: [number, number, number, number]
+  fontSize: number
+  start: number
+  end: number
+} | null {
   const q = foldCase(query)
   let pos = -1
   let from = 0
@@ -1529,8 +1638,58 @@ function locateOccurrence(
     fontSize = Math.max(fontSize, it.h)
   }
   if (fontSize <= 0 || x2 - x1 < 0.01) return null
-  return { oldText: entry.text.slice(pos, end), rect: [x1, y1, x2, y2], fontSize }
+  return { oldText: entry.text.slice(pos, end), rect: [x1, y1, x2, y2], fontSize, start: pos, end }
 }
+
+const BLOCK_PENDING_REASON =
+  'the paragraph containing this text already has a pending move or rewrite; use edit_block on the whole paragraph (its pending position is kept)'
+
+function pendingRunAt(
+  entry: LivePageEntry,
+  start: number,
+  end: number,
+): { edit?: LocalTextEdit; at: number } | { bad: string } {
+  const spans = entry.pending.filter((p) => p.start < end && p.end > start)
+  const span = spans[0]
+  if (!span) return { at: 0 }
+  if (spans.length > 1 || start < span.start || end > span.end) {
+    return {
+      bad: 'the text runs across an unsaved edit and text outside it; edit each part on its own, or rewrite the paragraph with edit_block',
+    }
+  }
+  if (span.insert) {
+    return {
+      bad: `the text is in the pending inserted block T${span.insert.id}; change it with edit_inserted_text`,
+    }
+  }
+  if (!span.edit || span.edit.input.blockSource !== undefined) return { bad: BLOCK_PENDING_REASON }
+  return { edit: span.edit, at: start - span.start }
+}
+
+function spliceRuns<R extends { start: number; end: number }>(
+  runs: R[] | undefined,
+  at: number,
+  cut: number,
+  added: number,
+): R[] | undefined {
+  const after = (k: number) => k - cut + added
+  const out = runs
+    ?.map((r) => ({
+      ...r,
+      start: r.start <= at ? r.start : r.start >= at + cut ? after(r.start) : at + added,
+      end: r.end <= at ? r.end : r.end >= at + cut ? after(r.end) : at,
+    }))
+    .filter((r) => r.end > r.start)
+  return out?.length ? out : undefined
+}
+
+type EditTextResult = Awaited<ReturnType<PdfAiDeps['editText']>>
+
+/** The substitute face must cover everything redrawn, so the rest of the run may change too */
+const substituteNote = (res: EditTextResult): string =>
+  res && typeof res !== 'string'
+    ? ` Font note: the font of this text has no glyphs for "${res.substitute.chars}", so the new text (those characters, and possibly the rest of the run) is drawn in a substitute face (${res.substitute.face}) and will not look exactly like the original; tell the user.`
+    : ''
 
 const countOccurrences = (entry: PageEntry, query: string): number => {
   const q = foldCase(query)
@@ -1544,7 +1703,7 @@ const countOccurrences = (entry: PageEntry, query: string): number => {
 
 const HEX_COLOR = /^#?([0-9a-f]{6})$/i
 
-const MARKUP_TYPES: MarkupType[] = ['highlight', 'underline', 'strikeout']
+const MARKUP_TYPES: MarkupType[] = ['highlight', 'underline', 'squiggly', 'strikeout']
 
 async function deleteMarkupTool(
   deps: PdfAiDeps,
@@ -1767,28 +1926,21 @@ async function insertBlankPageTool(
   input: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<ToolExecution> {
+  void signal
   const after = Number(input.after_page)
-  const resolveAfterVis = (): number | { bad: string } => {
-    if (after === 0) return -1
+  let afterOrig: number | null = null
+  if (after !== 0) {
     const r = resolvePage(deps, input.after_page)
-    if ('bad' in r) return r
-    const vis = deps.pageOrder().indexOf(r.origIdx)
-    return vis < 0 ? { bad: `Page ${after} is not in the page order` } : vis
+    if ('bad' in r) return err(r.bad, t('aiToolInsertBlankPage', { pos: '?' }))
+    afterOrig = r.origIdx
   }
-  const afterVis = resolveAfterVis()
-  if (typeof afterVis !== 'number')
-    return err(afterVis.bad, t('aiToolInsertBlankPage', { pos: '?' }))
-  const pos = afterVis + 2
+  const pos = (afterOrig === null ? 0 : deps.pageOrder().indexOf(afterOrig) + 1) + 1
   const summary = t('aiToolInsertBlankPage', { pos })
   if (deps.readOnly()) return err(READONLY_OUTPUT, summary)
-  const denied = await fileOpGate(deps, { summary }, signal)
-  if (denied) return { output: denied, summary }
-  if (resolveAfterVis() !== afterVis) return { output: LAYOUT_CHANGED_OUTPUT, summary }
-  const r = await deps.insertBlankPage(afterVis)
+  const r = deps.insertBlankPage(afterOrig)
   if (!r.ok) return err(r.error, summary)
-  if ('canceled' in r) return { output: canceledOutput(r, 'operation'), summary }
   return {
-    output: `Inserted a blank page as page ${pos}; every page from there on moved down by one.${reloadedNote(r.pageCount)}`,
+    output: `Inserted a blank page as page ${pos} (pending until the user saves; undoable). Like every pending edit it is addressed by its original page number, ${r.pageIndex + 1}; existing pages keep their original numbers.`,
     mutated: true,
     summary,
   }
@@ -2076,7 +2228,7 @@ async function editText(deps: PdfAiDeps, input: Record<string, unknown>): Promis
       summary,
     )
   }
-  const indexPromise = deps.searchIndex()
+  const indexPromise = liveIndex(deps)
   if (!indexPromise) return err('Document not ready', summary)
   const index = await indexPromise
   const entry = index[r.origIdx]
@@ -2087,19 +2239,32 @@ async function editText(deps: PdfAiDeps, input: Record<string, unknown>): Promis
       summary,
     )
   }
-  const reason = await deps.editText({
-    pageIndex: r.origIdx,
-    rect: located.rect,
-    oldText: located.oldText,
-    newText,
-    fontSize: located.fontSize,
-    newFontSize,
-    newColor,
-    newFont,
-    newBold: input.bold === true ? true : undefined,
-    newItalic: input.italic === true ? true : undefined,
+  const run = pendingRunAt(entry, located.start, located.end)
+  if ('bad' in run) return err(`The edit could not be applied: ${run.bad}`, summary)
+  // A run with a pending edit keeps its file rect and oldText: those are its save key
+  const prior = run.edit?.input
+  const cut = located.end - located.start
+  const res = await deps.editText({
+    ...(prior ?? {
+      pageIndex: r.origIdx,
+      rect: located.rect,
+      oldText: located.oldText,
+      fontSize: located.fontSize,
+    }),
+    newText: prior
+      ? prior.newText.slice(0, run.at) + newText + prior.newText.slice(run.at + cut)
+      : newText,
+    newFontSize: newFontSize ?? prior?.newFontSize,
+    newColor: newColor ?? prior?.newColor,
+    newFont: newFont ?? prior?.newFont,
+    newBold: input.bold === true ? true : prior?.newBold,
+    newItalic: input.italic === true ? true : prior?.newItalic,
+    ...(prior && {
+      styleRuns: spliceRuns(prior.styleRuns, run.at, cut, newText.length),
+      colorRuns: spliceRuns(prior.colorRuns, run.at, cut, newText.length),
+    }),
   })
-  if (reason) return err(`The edit could not be applied: ${reason}`, summary)
+  if (typeof res === 'string') return err(`The edit could not be applied: ${res}`, summary)
   deps.gotoPage(r.origIdx + 1)
   const total = countOccurrences(entry, oldText)
   const note =
@@ -2108,10 +2273,18 @@ async function editText(deps: PdfAiDeps, input: Record<string, unknown>): Promis
       : ''
   const verb = newText ? 'Replaced' : 'Deleted'
   return {
-    output: `${verb} occurrence ${occurrence} of "${oldText}" on page ${r.origIdx + 1} (unsaved; the user saves with ⌘S).${note}`,
+    output: `${verb} occurrence ${occurrence} of "${oldText}" on page ${r.origIdx + 1} (unsaved; the user saves with ⌘S).${note}${substituteNote(res)}`,
     mutated: true,
     summary,
   }
+}
+
+const squash = (s: string) => s.replace(/\s+/g, '')
+
+/** A box's logical text has its radicals unified; the page text an anchor is copied from has not */
+const holdsAnchor = (text: string, anchor: string): boolean => {
+  const hay = squash(text)
+  return hay.includes(squash(anchor)) || hay.includes(squash(unifyRadicals(anchor)))
 }
 
 /** The one clustered paragraph on a page containing `anchor` (whitespace-insensitive) */
@@ -2119,16 +2292,30 @@ async function locateBlock(
   deps: PdfAiDeps,
   origIdx: number,
   anchor: string,
-): Promise<{ block: TextBlock } | { bad: string }> {
+): Promise<{ block: TextBlock; text: string; owner?: LocalTextEdit } | { bad: string }> {
   const indexPromise = deps.searchIndex()
   if (!indexPromise) return { bad: 'Document not ready' }
   const entry = (await indexPromise)[origIdx]
   if (!entry) return { bad: `Page ${origIdx + 1} has no extractable text` }
-  const squash = (s: string) => s.replace(/\s+/g, '')
-  const key = squash(anchor)
-  const hits = groupPageBlocks(entry).filter((b) =>
-    squash(b.lines.map((l) => l.text).join('')).includes(key),
-  )
+  // The same boxes the editor shows: a table's row rules split them there too, so
+  // an edit here addresses the box a click would pick
+  let rules: PageRule[] = []
+  try {
+    const doc = deps.doc()
+    if (doc) rules = await extractPageRules(await doc.getPage(origIdx + 1))
+  } catch {
+    rules = []
+  }
+  // Boxes stay the file's (their rect is a pending edit's save key), matched by current text
+  const edits = deps.textEdits().filter((e) => e.input.pageIndex === origIdx)
+  const hits = groupPageBlocks(entry, rules)
+    .map((block) => ({ block, ...blockLiveText(block, edits) }))
+    .filter(
+      (b) =>
+        holdsAnchor(b.text, anchor) ||
+        (b.text === blockText(b.block) &&
+          holdsAnchor(b.block.lines.map((l) => l.text).join(''), anchor)),
+    )
   if (hits.length === 0) {
     return {
       bad: `No paragraph on page ${origIdx + 1} contains "${anchor}"; use read_pages to verify the exact text`,
@@ -2139,7 +2326,7 @@ async function locateBlock(
       bad: `${hits.length} paragraphs on page ${origIdx + 1} contain "${anchor}"; pass a longer, unique fragment`,
     }
   }
-  return { block: hits[0]! }
+  return hits[0]!
 }
 
 /** Rewrite one clustered paragraph, reflowed within the block's original width */
@@ -2176,54 +2363,139 @@ async function editBlock(deps: PdfAiDeps, input: Record<string, unknown>): Promi
   }
   const located = await locateBlock(deps, r.origIdx, anchor)
   if ('bad' in located) return err(located.bad, summary)
-  const { block } = located
-  const size = newFontSize ?? block.fontSize
-  const widthPt = block.rect[2] - block.rect[0]
+  const { block, owner } = located
+  // A pending rewrite is what the page shows: start from its paragraphs and look
+  const shown = owner && !owner.input.translate ? owner.input : undefined
+  const fontSize = newFontSize ?? shown?.newFontSize
+  const font = newFont ?? shown?.newFont
+  // A box can stack several paragraphs (an address, lines set one under another):
+  // the tool rewrites the one paragraph the anchor falls in and keeps the others
+  const boxParas = located.text.split('\n')
+  const hit = boxParas.flatMap((p, i) => (holdsAnchor(p, anchor) ? [i] : []))
+  if (boxParas.length > 1 && hit.length !== 1) {
+    return err(
+      hit.length === 0
+        ? `"${anchor}" runs across paragraphs on page ${r.origIdx + 1}; pass a fragment from inside one paragraph`
+        : `${hit.length} paragraphs on page ${r.origIdx + 1} contain "${anchor}"; pass a longer, unique fragment`,
+      summary,
+    )
+  }
+  const k = boxParas.length > 1 ? hit[0]! : 0
+  const newParts = newText ? newText.split('\n') : []
+  const parts = [...boxParas.slice(0, k), ...newParts, ...boxParas.slice(k + 1)]
+  const boxText = parts.join('\n')
+  const shownSize = shown?.newFontSize ?? block.fontSize
+  const size = fontSize ?? block.fontSize
+  const widthPt = owner?.boxWidth ?? block.rect[2] - block.rect[0]
   // Measure with the face that will actually be embedded: an explicit font choice
   // wraps in that face's CSS family (same as the UI commit path), else the body font
-  const cssFamily =
-    (newFont ? EDIT_FONTS.find((f) => f.id === newFont)?.css : undefined) ??
-    getComputedStyle(document.body).fontFamily
-  const bold = input.bold === true ? true : undefined
-  const italic = input.italic === true ? true : undefined
+  const cssFamily = editFontCss(font) ?? getComputedStyle(document.body).fontFamily
+  const bold = input.bold === true ? true : shown?.newBold
+  const italic = input.italic === true ? true : shown?.newItalic
   // bold on the document's own face is a stroke with regular advances (boldToken)
-  const cssStyle = `${italic ? 'italic ' : ''}${boldToken(bold, !!newFont)}`.trim()
-  const align = input.align === undefined ? block.align : String(input.align)
+  const cssStyle = `${italic ? 'italic ' : ''}${boldToken(bold, !!font)}`.trim()
+  const shownAlign = shown ? (shown.align ?? 'left') : block.align
+  const align = input.align === undefined ? shownAlign : String(input.align)
   if (align !== 'left' && align !== 'center' && align !== 'right') {
     return err('align must be one of left, center, right', summary)
   }
-  const lines = newText
-    .split('\n')
-    .flatMap((p) => (p.trim() ? wrapText(p, widthPt, size, cssFamily, cssStyle) : []))
-  const reason = await deps.editText({
+  const wrap = (p: string) => wrapText(p, widthPt, size, cssFamily, cssStyle)
+  const lineLeading = block.lineHeight * (size / block.fontSize)
+  // A box of several paragraphs keeps each paragraph at its own spacing, and the
+  // ones the edit does not touch on their own lines (unless the size, face,
+  // weight or alignment of the whole box changes)
+  const sameLook =
+    size === shownSize &&
+    align === shownAlign &&
+    font === shown?.newFont &&
+    bold === shown?.newBold &&
+    italic === shown?.newItalic
+  const base = shown
+    ? {
+        texts: boxParas,
+        gaps:
+          paragraphGapsFromCommit(
+            located.text,
+            shown.newText,
+            shown.lineBaselines,
+            shown.lineLeading ?? lineLeading,
+          ) ?? [],
+        lines: paragraphsFromCommit(
+          located.text,
+          shown.newText,
+          shown.lineBaselines,
+          shown.lineXOffsets,
+        )?.map((p) => p.lines),
+      }
+    : {
+        texts: blockText(block).split('\n'),
+        gaps: blockParagraphGaps(block),
+        lines: blockParagraphs(block).map((p) => p.lines),
+      }
+  let lines: string[]
+  let xs: (number | null)[] | undefined
+  let lineBaselines: number[] | undefined
+  if (base.gaps.length > 0) {
+    const laid = layoutBoxParagraphs(
+      parts,
+      {
+        texts: base.texts,
+        gaps: base.gaps.map((g) => (g * size) / shownSize),
+        lines: sameLook ? base.lines : undefined,
+      },
+      wrap,
+      block.lines[0]!.y,
+      lineLeading,
+      // The anchor named the paragraph: the new text continues it, the rest stay
+      base.texts.length === boxParas.length
+        ? [
+            ...boxParas.slice(0, k).map((_, i) => i),
+            ...newParts.map((_, j) => (j === 0 ? k : undefined)),
+            ...boxParas.slice(k + 1).map((_, i) => k + 1 + i),
+          ]
+        : undefined,
+    )
+    lines = laid.lines
+    xs = laid.xs
+    lineBaselines = laid.baselines
+  } else {
+    lines = parts.flatMap((p) => (p.trim() ? wrap(p) : []))
+  }
+  const res = await deps.editText({
     pageIndex: r.origIdx,
     rect: block.rect,
-    oldText: joinBlockLines(block.lines.map((l) => l.text)),
+    oldText: blockText(block),
     newText: lines.join('\n'),
     fontSize: block.fontSize,
-    newFontSize,
-    newColor,
-    newFont,
+    newFontSize: fontSize,
+    newColor: newColor ?? shown?.newColor,
+    newFont: font,
     newBold: bold,
     newItalic: italic,
     origin: [block.rect[0], block.lines[0]!.y],
-    lineLeading: block.lineHeight * (size / block.fontSize),
+    lineLeading,
+    ...(lineBaselines ? { lineBaselines } : {}),
     lineXOffsets:
-      align === 'left'
+      align === 'left' && !xs?.some((x) => x)
         ? undefined
-        : lines.map((l) => {
+        : lines.map((l, i) => {
+            const kept = xs?.[i]
+            if (kept !== undefined && kept !== null) return kept
+            if (align === 'left') return 0
             const slack = widthPt - measurePt(l, size, cssFamily, cssStyle)
             return Math.max(0, align === 'center' ? slack / 2 : slack)
           }),
     align: align === 'left' ? undefined : align,
-    blockSource: newText,
+    blockSource: boxText,
   })
-  if (reason) return err(`The edit could not be applied: ${reason}`, summary)
+  if (typeof res === 'string') return err(`The edit could not be applied: ${res}`, summary)
   deps.gotoPage(r.origIdx + 1)
   return {
-    output: newText
-      ? `Replaced the paragraph containing "${anchor}" on page ${r.origIdx + 1} with ${lines.length} reflowed line(s) (unsaved; the user saves with ⌘S).`
-      : `Deleted the paragraph containing "${anchor}" on page ${r.origIdx + 1}; its area stays blank (unsaved; the user saves with ⌘S).`,
+    output:
+      (newText
+        ? `Replaced the paragraph containing "${anchor}" on page ${r.origIdx + 1} with ${lines.length} reflowed line(s) (unsaved; the user saves with ⌘S).`
+        : `Deleted the paragraph containing "${anchor}" on page ${r.origIdx + 1}; its area stays blank (unsaved; the user saves with ⌘S).`) +
+      substituteNote(res),
     mutated: true,
     summary,
   }
@@ -2250,7 +2522,7 @@ async function addFormMarkTool(
   let ty: number
   const anchor = String(input.anchor_text ?? '').trim()
   if (anchor) {
-    const indexPromise = deps.searchIndex()
+    const indexPromise = liveIndex(deps)
     if (!indexPromise) return err('Document not ready', summary)
     const entry = (await indexPromise)[r.origIdx]
     const located = entry ? locateOccurrence(entry, anchor, 1) : null
@@ -2287,10 +2559,26 @@ async function addFormMarkTool(
   ty = Math.min(Math.max(ty, 0), Math.max(disp.height - size, 0))
 
   if (signal?.aborted) return err('stopped by the user; nothing was changed', summary)
-  deps.addFormMark(r.origIdx, kind, dispToPdfRect(geom, tx, ty, size, size))
+  const [px, py] = viewToPdf(geom, tx + size / 2, ty + size / 2)
+  const widget = checkboxWidgetAt(deps.formWidgets(r.origIdx), px, py, size / 2)
+  if (widget) {
+    deps.applyOps([
+      { op: 'setFormValue', value: { name: widget.fieldName, kind: 'checkbox', checked: true } },
+    ])
+    deps.gotoPage(r.origIdx + 1)
+    return {
+      output: `That position is the interactive check box "${widget.fieldName}"; set it to checked instead of drawing a mark (unsaved; save with ⌘S).`,
+      mutated: true,
+      summary,
+    }
+  }
+  const box = printedBoxAt(await deps.pageBoxes(r.origIdx), px, py, size / 2)
+  const rect = box ? markRectForBox(box) : dispToPdfRect(geom, tx, ty, size, size)
+  deps.addFormMark(r.origIdx, kind, rect)
   deps.gotoPage(r.origIdx + 1)
+  const placed = box ? `fitted to the ${fmt(rect[2] - rect[0])} pt printed box` : `${fmt(size)} pt`
   return {
-    output: `Placed a ${kind === 'check' ? 'check mark' : 'cross'} on page ${r.origIdx + 1}: ${fmt(size)} pt at x=${fmt(tx)}, y=${fmt(ty)} (unsaved; the user can drag/resize it, undo with ⌘Z, save with ⌘S).`,
+    output: `Placed a ${kind === 'check' ? 'check mark' : 'cross'} on page ${r.origIdx + 1}: ${placed} at x=${fmt(tx)}, y=${fmt(ty)} (unsaved; the user can drag/resize it, undo with ⌘Z, save with ⌘S).`,
     mutated: true,
     summary,
   }
@@ -2399,7 +2687,7 @@ async function insertTextTool(
   let ty: number
   const anchor = String(input.anchor_text ?? '').trim()
   if (anchor) {
-    const indexPromise = deps.searchIndex()
+    const indexPromise = liveIndex(deps)
     if (!indexPromise) return err('Document not ready', summary)
     const entry = (await indexPromise)[r.origIdx]
     const located = entry ? locateOccurrence(entry, anchor, 1) : null
@@ -2468,9 +2756,7 @@ async function insertTextTool(
 /** CSS face insert_text measures and previews with; the engine embeds the matching file */
 function faceCss(font: string | undefined, bold: boolean | undefined, italic: boolean | undefined) {
   return {
-    cssFamily:
-      (font ? EDIT_FONTS.find((f) => f.id === font)?.css : undefined) ??
-      getComputedStyle(document.body).fontFamily,
+    cssFamily: editFontCss(font) ?? getComputedStyle(document.body).fontFamily,
     cssStyle: `${italic ? 'italic ' : ''}${boldToken(bold, !!font)}`.trim(),
   }
 }
@@ -2835,7 +3121,7 @@ async function insertImageTool(
   let ty: number
   const anchor = String(input.anchor_text ?? '').trim()
   if (anchor) {
-    const indexPromise = deps.searchIndex()
+    const indexPromise = liveIndex(deps)
     if (!indexPromise) return err('Document not ready', summary)
     const entry = (await indexPromise)[r.origIdx]
     const located = entry ? locateOccurrence(entry, anchor, 1) : null
@@ -3409,6 +3695,41 @@ async function applyOpsTool(
         ops.push({ op: o.op, metadata: { ...meta } })
         break
       }
+      case 'addFormField': {
+        const f = (o.field ?? {}) as Record<string, unknown>
+        const r = resolvePage(deps, f.page)
+        if ('bad' in r) {
+          bad(r.bad)
+          continue
+        }
+        const geom = deps.pageGeom(r.origIdx)
+        const nums = ['x', 'y', 'width', 'height'].map((k) => Number(f[k]))
+        if (!geom || nums.some((n) => !Number.isFinite(n)) || nums[2]! <= 0 || nums[3]! <= 0) {
+          bad(
+            'field needs x, y (top-left, points from the page top-left) and positive width, height',
+          )
+          continue
+        }
+        const [x, y, w, h] = nums as [number, number, number, number]
+        const a = viewToPdf(geom, x, y)
+        const b = viewToPdf(geom, x + w, y + h)
+        const { page: _page, x: _x, y: _y, width: _w, height: _h, ...rest } = f
+        focusPage ??= Number(f.page)
+        ops.push({
+          op: o.op,
+          field: {
+            ...rest,
+            pageIndex: r.origIdx,
+            rect: [
+              Math.min(a[0], b[0]),
+              Math.min(a[1], b[1]),
+              Math.max(a[0], b[0]),
+              Math.max(a[1], b[1]),
+            ],
+          },
+        })
+        break
+      }
       default:
         ops.push(o)
     }
@@ -3493,6 +3814,8 @@ export async function executePdfTool(
       return readPages(deps, input)
     case 'search_text':
       return searchText(deps, input)
+    case 'find_sensitive_info':
+      return findSensitiveInfo(deps, input)
     case 'goto_page': {
       const summary = t('aiToolGoto', { page: Number(input.page) })
       const r = resolvePage(deps, input.page)

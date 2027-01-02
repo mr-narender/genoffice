@@ -13,7 +13,7 @@ import {
 import { CliError, EXIT, type CommandResult } from '../result'
 import { didYouMean } from '../suggest'
 
-const DOMAINS: readonly GuideDomain[] = ['slides', 'docs', 'sheets']
+const DOMAINS: readonly GuideDomain[] = ['slides', 'docs', 'sheets', 'whiteboard']
 
 /**
  * Every op reference is generated from the definition the executor validates against (the pptx-ops
@@ -23,13 +23,14 @@ const DOMAINS: readonly GuideDomain[] = ['slides', 'docs', 'sheets']
 export const guideCommand: CommandDef = {
   name: 'guide',
   summary: 'Print the op reference and design guides an agent needs before writing ops or specs.',
-  usage: 'guide <slides|docs|sheets> [group|op|design|spec] [--index] [--fingerprint]',
+  usage:
+    'guide <slides|docs|sheets|whiteboard> [group|op|design|spec|narration] [--index] [--fingerprint]',
   options: [
     { name: 'index', description: 'one-line signature of every op instead of a group guide' },
     {
       name: 'fingerprint',
       description:
-        'only the catalog fingerprint (changes with any op or field); no domain = all three',
+        'only the catalog fingerprint (changes with any op or field); no domain = every domain',
     },
   ],
   async run(args) {
@@ -41,15 +42,15 @@ export const guideCommand: CommandDef = {
     if (!isDomain(domain)) {
       throw new CliError(
         EXIT.usage,
-        'guides available for: slides, docs, sheets',
-        { usage: 'genoffice guide slides | genoffice guide docs | genoffice guide sheets' },
+        `guides available for: ${DOMAINS.join(', ')}`,
+        { usage: DOMAINS.map((d) => `genoffice guide ${d}`).join(' | ') },
         {
           reason: domain === undefined ? 'missing_argument' : 'invalid_argument',
-          suggestion: 'run `genoffice guide slides|docs|sheets`',
+          suggestion: `run \`genoffice guide ${DOMAINS.join('|')}\``,
         },
       )
     }
-    if (domain === 'slides' && (topic === 'design' || topic === 'spec')) {
+    if (domain === 'slides' && (topic === 'design' || topic === 'spec' || topic === 'narration')) {
       const { SLIDES_GUIDES } = await import('@genoffice/pipelines/slides')
       return { summary: SLIDES_GUIDES[topic].content }
     }
@@ -105,6 +106,17 @@ async function load(
   index: boolean,
 ): Promise<Loaded> {
   if (domain === 'sheets') return { catalog: sheetCatalog(), text: sheetGuideText }
+  if (domain === 'whiteboard') {
+    const { whiteboardCatalog, WHITEBOARD_GUIDE_NOTES } = await import('../formats/whiteboard')
+    const catalog = whiteboardCatalog()
+    return {
+      catalog,
+      text: (group) =>
+        index
+          ? catalog.ops.map((entry) => `${entry.op} ${entry.signature}`).join('\n')
+          : [...WHITEBOARD_GUIDE_NOTES, '', ...renderGroups(catalog, group)].join('\n'),
+    }
+  }
   if (domain === 'docs') {
     const { catalog, htmlRules } = await docsCatalog()
     return { catalog, text: (group) => docsGuideText(catalog, htmlRules, group) }
@@ -120,7 +132,8 @@ async function load(
         'Op groups (genoffice guide slides <group> prints one; genoffice guide slides <op> prints one op):',
         docs.opGuideCatalog(),
         '',
-        'Building a new deck: `genoffice guide slides design` (the staged workflow: style sheet, outline, one page file at a time, build, QC) and `genoffice guide slides spec` (the outline and page spec JSON for `genoffice slides check` and `genoffice create --type pptx --spec`).',
+        'Building a new deck: `genoffice guide slides design` (the staged workflow: deck style, outline, one page file at a time, build, QC) and `genoffice guide slides spec` (the outline and page spec JSON for `genoffice slides check` and `genoffice create --type pptx --spec`).',
+        "Narrating a deck: `genoffice guide slides narration` (writing each slide's script, linking sentences to elements, pacing, voicing).",
         '',
         'Every op: { "op": "<name>", "target": { "slide": <index|"s_n">, "el"?: "e_*" }, ...fields }.',
         'Units are EMU (914400 per inch; suffixes in/cm/mm/pt/px accepted); font sizes are pt. `genoffice slides read <file>` lists ids and geometry.',
@@ -148,7 +161,7 @@ function slidesCatalog(docs: SlidesOpDocs): OpCatalog {
 function docsGuideText(catalog: OpCatalog, htmlRules: string, group?: string): string {
   const lines = [
     'Word ops (genoffice docs apply --ops): a JSON array; every entry has "op".',
-    'Targets: { "blockIndexes": [..] } or { "nodeType": "docHeading"|"docParagraph"|"docListItem"|"image", "headingLevel"? }; get indexes from `genoffice docs read`.',
+    'Targets: { "blockIndexes": [..] } or { "nodeType": "docHeading"|"docParagraph"|"docListItem"|"image", "headingLevel"? }; get indexes from `genoffice docs read`. findReplace alone also takes { "scope": "headers"|"footers"|"comments" } or a list of them with "document".',
     'Field notation: bare = string, n = number, bool = boolean, ? = optional, a|b = one of.',
     '',
     ...renderGroups(catalog, group),

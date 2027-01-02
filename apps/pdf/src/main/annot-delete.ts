@@ -6,14 +6,22 @@ import type { AnnotDeleteInput } from '../shared/ipc'
 const SUBTYPE_CODE: Record<AnnotDeleteInput['subtype'], number> = {
   highlight: 9,
   underline: 10,
+  squiggly: 11,
   strikeout: 12,
   note: 1, // FPDF_ANNOT_TEXT (sticky-note comments)
+  line: 4,
+  square: 5,
+  circle: 6,
+  polygon: 7,
+  caret: 14,
+  ink: 15,
+  stamp: 13,
 }
 
 /** Match tolerance for the rect fallback (float32 round-trips only; rects travel unchanged) */
 const RECT_TOL = 2
 
-function annotRect(m: Pdfium, annot: number): [number, number, number, number] | null {
+export function annotRect(m: Pdfium, annot: number): [number, number, number, number] | null {
   // FS_RECTF: four float32 {left, top, right, bottom}
   const ptr = m._malloc(16)
   try {
@@ -79,7 +87,29 @@ function annotMatches(m: Pdfium, annot: number, d: AnnotDeleteInput): boolean {
   if (m._FPDFAnnot_GetSubtype(annot) !== SUBTYPE_CODE[d.subtype]) return false
   const rect = annotRect(m, annot)
   if (!rect) return false
-  if (d.subtype === 'note' ? !cornersClose(rect, d.rect) : !rectsClose(rect, d.rect)) return false
+  if (d.quadPoints?.length) {
+    if (
+      d.quadPoints.some((value) => !Number.isFinite(value)) ||
+      d.quadPoints.length % 8 ||
+      m._FPDFAnnot_CountAttachmentPoints(annot) !== d.quadPoints.length / 8
+    )
+      return false
+    const ptr = m._malloc(32)
+    try {
+      for (let index = 0; index < d.quadPoints.length / 8; index++) {
+        if (!m._FPDFAnnot_GetAttachmentPoints(annot, index, ptr)) return false
+        for (let point = 0; point < 8; point++) {
+          if (
+            Math.abs(m.HEAPF32[(ptr >> 2) + point]! - d.quadPoints[index * 8 + point]!) > RECT_TOL
+          )
+            return false
+        }
+      }
+    } finally {
+      m._free(ptr)
+    }
+  } else if (d.subtype === 'note' ? !cornersClose(rect, d.rect) : !rectsClose(rect, d.rect))
+    return false
   return d.contents === undefined || annotContents(m, annot) === d.contents
 }
 
@@ -139,6 +169,23 @@ export function applyAnnotDeletes(
       return removed > 0 ? saveDoc(m, doc) : bytes
     })
   })
+}
+
+/** The annotation `d` names, open: the caller closes it. 0 when the page has none. */
+export function openMatchingAnnot(m: Pdfium, page: number, d: AnnotDeleteInput): number {
+  const byNumber = m._EPDFPage_GetAnnotByObjectNumber(page, d.objNum)
+  if (byNumber) {
+    if (annotMatches(m, byNumber, d)) return byNumber
+    m._FPDFPage_CloseAnnot(byNumber)
+  }
+  const count = m._FPDFPage_GetAnnotCount(page)
+  for (let i = 0; i < count; i++) {
+    const annot = m._FPDFPage_GetAnnot(page, i)
+    if (!annot) continue
+    if (annotMatches(m, annot, d)) return annot
+    m._FPDFPage_CloseAnnot(annot)
+  }
+  return 0
 }
 
 /** Remove annotations on an already-loaded page for the live preview. The preview may

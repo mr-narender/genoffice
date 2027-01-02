@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { xlsxSidecarPath } from '../src/resources'
 import { run, tempDir } from './helpers'
 
+const HELPERS = join(__dirname, '../../..', 'packages/docx-engine/tests/helpers/build-docx')
 const INCH = 914400
 const sidecar = Boolean(xlsxSidecarPath())
 
@@ -55,27 +56,24 @@ async function templateDocx(dir: string): Promise<string> {
 }
 
 describe('genoffice merge', () => {
-  it('fills a docx template, keeps table cells and reports split and unknown placeholders', async () => {
+  it('fills a docx template including a placeholder split over runs, keeps table cells and reports unknown placeholders', async () => {
     const dir = tempDir()
     const template = await templateDocx(dir)
     const out = join(dir, 'invoice.docx')
     const r = await run(['merge', template, '--data', dataFile(dir, DATA), '--out', out, '--json'])
     expect(r.code).toBe(0)
     const j = r.json()
-    expect(j.summary).toBe('4 placeholders filled, 3 unresolved')
+    expect(j.summary).toBe('5 placeholders filled, 2 unresolved')
     expect(j.detail).toMatchObject({
       format: 'docx',
-      filled: 4,
+      filled: 5,
       used_keys: ['name', 'amount', 'due.date', 'item'],
       unused_keys: ['extra'],
     })
+    // the {{na**me**}} marker the converter split over three runs fills like
+    // any other (the slides engine already does); only markers
+    // no flat match can reach stay behind, reported with their reason
     expect(j.detail.unresolved_placeholders).toEqual([
-      {
-        placeholder: '{{name}}',
-        key: 'name',
-        reason: 'split_placeholder',
-        location: { block: 2 },
-      },
       { placeholder: '{{missing}}', key: 'missing', reason: 'no_key', location: { block: 3 } },
       { placeholder: '{{absent}}', key: 'absent', reason: 'no_key', location: { block: 4 } },
     ])
@@ -90,11 +88,30 @@ describe('genoffice merge', () => {
     const texts = read.json().detail.items.map((b: { text: string }) => b.text)
     expect(texts[0]).toBe('Invoice for Ada')
     expect(texts[1]).toBe('Amount due: 12.5 by 2026-10-01.')
-    expect(texts[2]).toBe('Ref {{name}} is split.')
+    expect(texts[2]).toBe('Ref Ada is split.')
     expect(texts[3]).toContain('Widget')
     expect(texts[3]).toContain('{{missing}}')
     expect(read.json().detail.items[3].table.rows).toBe(2)
     expect(texts[4]).toContain('{{absent}}')
+  })
+
+  it('fills the cell that holds the placeholder in a row with cells merged by w:hMerge', async () => {
+    const dir = tempDir()
+    const template = join(dir, 'invoice.docx')
+    const cell = (text: string, tcPr = '') =>
+      `<w:tc><w:tcPr>${tcPr}</w:tcPr><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`
+    const bodyXml =
+      `<w:tbl><w:tblPr/><w:tblGrid>${'<w:gridCol w:w="2000"/>'.repeat(4)}</w:tblGrid><w:tr>` +
+      cell('Total', '<w:hMerge w:val="restart"/>') +
+      cell('', '<w:hMerge/>') +
+      `${cell('88')}${cell('{{name}}')}</w:tr></w:tbl>`
+    const { buildDocx } = await import(HELPERS)
+    writeFileSync(template, await buildDocx({ bodyXml }))
+    const out = join(dir, 'filled.docx')
+    const r = await run(['merge', template, '--data', dataFile(dir, DATA), '--out', out, '--json'])
+    expect(r.json().summary).toBe('1 placeholders filled, 0 unresolved')
+    const texts = [...(await documentXml(out)).matchAll(/<w:t(?: [^>]*)?>([^<]*)/g)]
+    expect(texts.map((m) => m[1])).toEqual(['Total', '', '88', 'Ada'])
   })
 
   it('refuses to write with --strict, takes inline data and flattens nested objects', async () => {
@@ -113,7 +130,7 @@ describe('genoffice merge', () => {
     ])
     expect(strict.code).toBe(1)
     expect(strict.json()).toMatchObject({ status: 'error', error: 'unresolved_placeholder' })
-    expect(strict.json().detail.unresolved_placeholders).toHaveLength(3)
+    expect(strict.json().detail.unresolved_placeholders).toHaveLength(2)
     expect(existsSync(out)).toBe(false)
 
     const full = { ...DATA, missing: 'now here', absent: 'here too', name: 'Grace' }
@@ -127,14 +144,40 @@ describe('genoffice merge', () => {
       '--json',
     ])
     expect(ok.code).toBe(0)
-    expect(ok.json().detail.unresolved_placeholders).toEqual([
-      expect.objectContaining({ key: 'name', reason: 'split_placeholder' }),
-    ])
+    expect(ok.json().detail.unresolved_placeholders).toEqual([])
     expect(ok.json().detail.used_keys).toContain('missing')
 
     const again = await run(['merge', template, '--data', JSON.stringify(full), '--out', out])
     expect(again.code).toBe(2)
     expect(again.stderr).toContain('output exists')
+  })
+
+  it('fills a cell with a tracked change of its shading, which can then be accepted or rejected', async () => {
+    const dir = tempDir()
+    const template = join(dir, 'offer.docx')
+    const shade = '<w:shd w:val="clear" w:color="auto" w:fill="FFFF00"/>'
+    const change =
+      '<w:tcPrChange w:id="7" w:author="Ann" w:date="2026-01-01T00:00:00Z"><w:tcPr><w:vAlign w:val="center"/></w:tcPr></w:tcPrChange>'
+    const cell = (text: string) =>
+      `<w:tc><w:tcPr>${shade}${change}</w:tcPr><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`
+    const bodyXml = `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr>${cell('{{name}}')}</w:tr></w:tbl>`
+    const { buildDocx } = await import(HELPERS)
+    writeFileSync(template, await buildDocx({ bodyXml }))
+    const out = join(dir, 'filled.docx')
+    const r = await run(['merge', template, '--data', dataFile(dir, DATA), '--out', out, '--json'])
+    expect(r.code).toBe(0)
+    expect(await documentXml(out)).toContain(cell('Ada'))
+    for (const op of ['accept_changes', 'reject_changes']) {
+      const copy = join(dir, `${op}.docx`)
+      writeFileSync(copy, readFileSync(out))
+      const ops = join(dir, 'ops.json')
+      writeFileSync(ops, JSON.stringify([{ op, all: true }]))
+      expect((await run(['docs', 'apply', copy, '--ops', ops, '--json'])).code).toBe(0)
+      const xml = await documentXml(copy)
+      expect(xml).toContain('Ada')
+      expect(xml).not.toContain('tcPrChange')
+      expect(xml.includes('FFFF00')).toBe(op === 'accept_changes')
+    }
   })
 
   it('treats placeholder-shaped text inside a value as output, in every format', async () => {
@@ -240,6 +283,23 @@ describe('genoffice merge', () => {
     expect(xml).not.toContain('{{')
   })
 
+  it('leaves a text box alone', async () => {
+    const dir = tempDir()
+    const { buildDocx } = await import(HELPERS)
+    const template = join(dir, 'box.docx')
+    const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`
+    const box =
+      '<w:p><w:r><w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:shape style="width:120pt;height:40pt">' +
+      `<v:textbox><w:txbxContent>${paragraph('{{day}}')}</w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p>`
+    writeFileSync(template, await buildDocx({ bodyXml: box + paragraph('On {{day}}') }))
+    const out = join(dir, 'box-out.docx')
+    const data = JSON.stringify({ day: 'Friday\n9 am' })
+    expect((await run(['merge', template, '--data', data, '--out', out])).code).toBe(0)
+    const xml = await documentXml(out)
+    expect(xml).toContain(box)
+    expect(xml).toContain('9 am')
+  })
+
   it('keeps a multi-line value literal when its text names a placeholder filled elsewhere', async () => {
     const dir = tempDir()
     const md = join(dir, 'routes.md')
@@ -254,7 +314,8 @@ describe('genoffice merge', () => {
     expect(r.json().detail.used_keys).toEqual(['addr', 'name'])
     const read = await run(['docs', 'read', out, '--full', '--json'])
     const texts = read.json().detail.items.map((b: { text: string }) => b.text)
-    expect(texts[0]).toMatch(/^A.?B \{\{name\}\}$/)
+    // the value's line break round-trips as a <w:br/>, read back as a plain newline
+    expect(texts[0]).toBe('A\nB {{name}}')
     expect(texts[1]).toBe('X')
     expect(await documentXml(out)).toContain('<w:br/>')
   })
